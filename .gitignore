@@ -1,0 +1,48 @@
+# Secrets, credentials, tokens, and local configuration
+.env
+.env.*
+*.env
+*credentials*.json
+*secret*.json
+*token*.json
+*cookies*.txt
+cookies.*
+*.cookie
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Build artifacts and caches
+/build/
+/build*/
+/dist/
+/out/
+/target/
+/bin/
+/obj/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.pdb
+*.dmp
+*.log
+
+# Language and package caches
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
