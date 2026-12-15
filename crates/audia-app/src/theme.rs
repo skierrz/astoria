@@ -3,7 +3,7 @@
 //! warm amber + phosphor mint LCD telemetry, sharp 2px hardware corners).
 
 use iced::widget::{button, container, slider, text_input};
-use iced::{Border, Color, Shadow, Vector};
+use iced::{Border, Color, Shadow};
 
 pub const CHASSIS_BG: Color = Color::from_rgb(0.090, 0.098, 0.114); // #17191D
 pub const PANEL_BG: Color = Color::from_rgb(0.118, 0.129, 0.149);   // #1E2126
@@ -76,7 +76,7 @@ pub fn lcd_well_style(_theme: &iced::Theme) -> container::Style {
 
 pub fn classic_backdrop_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgba(0.03, 0.035, 0.045, 0.62).into()),
+        background: None,
         text_color: Some(TEXT_PRIMARY),
         border: Border::default(),
         shadow: Shadow::default(),
@@ -86,18 +86,28 @@ pub fn classic_backdrop_style(_theme: &iced::Theme) -> container::Style {
 
 pub fn classic_menu_card_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(Color::from_rgba(0.086, 0.094, 0.110, 0.97).into()),
+        background: Some(CHASSIS_BG.into()),
         text_color: Some(TEXT_PRIMARY),
         border: Border {
             color: AMBER,
             width: 1.0,
             radius: 2.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 8.0,
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn classic_card_frame_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgb(0.020, 0.024, 0.031).into()),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 3.0.into(),
         },
+        shadow: Shadow::default(),
         snap: true,
     }
 }
@@ -261,5 +271,93 @@ pub fn search_input_style(
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
         selection: Color::from_rgba(0.949, 0.718, 0.286, 0.35),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::Background;
+
+    #[test]
+    fn all_styles_have_zero_shadow_and_classic_overlay_is_opaque_unshaded() {
+        let theme = iced::Theme::Dark;
+
+        // Every container style must have zero shadow alpha to avoid iced_tiny_skia's
+        // unclipped Quad::shadow draw path darkening partial-damage regions.
+        let container_styles = [
+            ("chassis_style", chassis_style(&theme)),
+            ("transparent_style", transparent_style(&theme)),
+            ("panel_style", panel_style(&theme)),
+            ("lcd_well_style", lcd_well_style(&theme)),
+            ("classic_backdrop_style", classic_backdrop_style(&theme)),
+            ("classic_menu_card_style", classic_menu_card_style(&theme)),
+            ("classic_card_frame_style", classic_card_frame_style(&theme)),
+        ];
+        for (name, style) in container_styles {
+            assert_eq!(
+                style.shadow.color.a, 0.0,
+                "{name} must not emit a non-zero shadow"
+            );
+        }
+
+        // Every button style across all states and statuses must have zero shadow alpha.
+        let statuses = [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ];
+        for active in [false, true] {
+            let keycap = keycap_style(active);
+            let tab = tab_style(active);
+            for status in statuses {
+                assert_eq!(
+                    keycap(&theme, status).shadow.color.a,
+                    0.0,
+                    "keycap_style({active}) status={status:?} must have zero shadow"
+                );
+                assert_eq!(
+                    tab(&theme, status).shadow.color.a,
+                    0.0,
+                    "tab_style({active}) status={status:?} must have zero shadow"
+                );
+            }
+        }
+        for is_current in [false, true] {
+            for odd in [false, true] {
+                let row = row_style(is_current, odd);
+                for status in statuses {
+                    assert_eq!(
+                        row(&theme, status).shadow.color.a,
+                        0.0,
+                        "row_style({is_current}, {odd}) status={status:?} must have zero shadow"
+                    );
+                }
+            }
+        }
+
+        // Classic backdrop must be completely transparent (no darkening of the .wsz skin).
+        assert!(
+            classic_backdrop_style(&theme).background.is_none(),
+            "classic_backdrop_style must have background: None"
+        );
+
+        // Classic menu card and its outer frame must be 100% opaque.
+        match classic_menu_card_style(&theme).background {
+            Some(Background::Color(c)) => {
+                assert_eq!(c.a, 1.0, "classic_menu_card_style must be opaque (a == 1.0)");
+            }
+            other => panic!("classic_menu_card_style must use solid opaque color, got {other:?}"),
+        }
+        match classic_card_frame_style(&theme).background {
+            Some(Background::Color(c)) => {
+                assert_eq!(
+                    c.a, 1.0,
+                    "classic_card_frame_style must be opaque (a == 1.0)"
+                );
+            }
+            other => panic!("classic_card_frame_style must use solid opaque color, got {other:?}"),
+        }
     }
 }

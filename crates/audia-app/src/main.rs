@@ -51,9 +51,10 @@ use settings::{
 };
 use skin_museum::{default_base_skin_path, MuseumSkinEntry};
 use theme::{
-    chassis_style, classic_backdrop_style, classic_menu_card_style, eq_fader_style,
-    hw_slider_style, keycap_style, lcd_well_style, panel_style, row_style, search_input_style,
-    tab_style, transparent_style, AMBER, CHASSIS_BG, MINT, PEAK_RED, TEXT_MUTED, TEXT_PRIMARY,
+    chassis_style, classic_backdrop_style, classic_card_frame_style, classic_menu_card_style,
+    eq_fader_style, hw_slider_style, keycap_style, lcd_well_style, panel_style, row_style,
+    search_input_style, tab_style, transparent_style, AMBER, CHASSIS_BG, MINT, PEAK_RED,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 use widgets::{visualizer_canvas, ClassicViewport};
 
@@ -4494,6 +4495,10 @@ impl AudiaApp {
             .padding(5)
             .style(classic_menu_card_style);
 
+        let framed_card = container(menu_card)
+            .padding(1)
+            .style(classic_card_frame_style);
+
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
@@ -4503,11 +4508,15 @@ impl AudiaApp {
         .on_press(Message::CloseClassicOverlay)
         .on_right_press(Message::CloseClassicOverlay);
 
-        let centered_card = container(mouse_area(menu_card).on_press(Message::Noop))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
+        let centered_card = container(
+            mouse_area(framed_card)
+                .on_press(Message::Noop)
+                .on_right_press(Message::Noop),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
 
         stack![skin_layer, vis_overlay, backdrop, centered_card]
             .width(Length::Fill)
