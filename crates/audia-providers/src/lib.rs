@@ -189,3 +189,33 @@ fn collect_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<T
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_quality_is_highest() {
+        assert_eq!(QualityTier::default(), QualityTier::Highest);
+        assert_eq!(QualityTier::ALL.len(), 4);
+    }
+
+    #[test]
+    fn parses_local_track_artist_and_title() {
+        let track = track_from_local_path(PathBuf::from("Music/Boards of Canada - Roygbiv.flac"));
+        assert_eq!(track.artist, "Boards of Canada");
+        assert_eq!(track.title, "Roygbiv");
+        assert_eq!(track.album, "Music");
+        assert_eq!(track.display_line(), "Boards of Canada - Roygbiv");
+        assert_eq!(track.provider, ProviderId::Local);
+    }
+
+    #[test]
+    fn recognizes_audio_and_wsz_extensions() {
+        assert!(is_supported_audio_path(Path::new("song.FLAC")));
+        assert!(is_supported_audio_path(Path::new("track.m4a")));
+        assert!(!is_supported_audio_path(Path::new("skin.wsz")));
+        assert!(is_wsz_path(Path::new("Pika_Amp.WSZ")));
+        assert!(!is_wsz_path(Path::new("notes.txt")));
+    }
+}
