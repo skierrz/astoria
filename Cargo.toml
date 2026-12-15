@@ -4,6 +4,7 @@ members = [
     "crates/audia-audio",
     "crates/audia-providers",
     "crates/audia-spotify",
+    "crates/audia-youtube",
     "crates/audia-app",
 ]
 resolver = "2"

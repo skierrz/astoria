@@ -1,15 +1,15 @@
 //! Custom iced Canvas widgets for Audia:
 //! 1. Live FFT spectrum / oscilloscope instrument display (Modernized mode).
-//! 2. Clickable Classic Winamp `.wsz` composite viewport with static cached skin layer +
-//!    direct 30fps live `VISCOLOR.TXT` visualizer overlay and selectable Crisp/Smooth filter.
+//! 2. Interactive Classic Winamp `.wsz` composite viewport with static cached skin layer,
+//!    authentic mouse press/release state, smooth slider dragging, right-click menu trigger,
+//!    playlist scroll wheel, and direct 30fps live `VISCOLOR.TXT` visualizer overlay.
 
 use std::sync::Arc;
 
 use audia_audio::{NUM_BARS, OSC_SAMPLES};
-use audia_wsz::{ClassicHit, ClassicRenderState, ClassicVisMode, WszSkin};
+use audia_wsz::{ClassicHit, ClassicRenderState, ClassicVisMode, WszSkin, EQ_HEIGHT, MAIN_HEIGHT};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, Stroke};
-use iced::widget::image;
 use iced::{Color, Element, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::theme::{AMBER, MINT, PEAK_RED, WELL_BG};
@@ -34,7 +34,7 @@ impl canvas::Program<crate::Message> for VisualizerWidget {
     ) -> Option<canvas::Action<crate::Message>> {
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
             if cursor.is_over(bounds) {
-                return Some(canvas::Action::publish((self.on_click)()));
+                return Some(canvas::Action::publish((self.on_click)()).and_capture());
             }
         }
         None
@@ -51,7 +51,7 @@ impl canvas::Program<crate::Message> for VisualizerWidget {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), WELL_BG);
 
-        let grid_col = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
+        let grid_col = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
         let mut gx = 4.0;
         while gx < bounds.width {
             let mut gy = 4.0;
@@ -147,15 +147,23 @@ pub fn visualizer_canvas<'a>(
     .into()
 }
 
-/// Interactive Classic Winamp `.wsz` viewport.
-/// Renders the static skin layer from a cached `image::Handle` (rebuilt only on control/second changes)
-/// and overlays the 30fps live `VISCOLOR.TXT` spectrum/oscilloscope directly on canvas for ultra-low CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassicDragControl {
+    Seek,
+    Volume,
+    Balance,
+    EqPreamp,
+    EqBand(usize),
+}
+
+/// Interactive Classic Winamp `.wsz` overlay viewport.
+/// Layered above the static cached `iced::widget::image` skin layer inside `stack![]` so
+/// `iced_tiny_skia` composites the 30fps live `VISCOLOR.TXT` spectrum/oscilloscope bars
+/// strictly on top of the skin while handling all mouse/drag/wheel events.
 pub struct ClassicViewport {
-    pub handle: image::Handle,
     pub skin: Arc<WszSkin>,
     pub state: ClassicRenderState,
     pub scale: u32,
-    pub smooth_filter: bool,
     pub bars: [f32; NUM_BARS],
     pub peaks: [f32; NUM_BARS],
     pub osc: [f32; OSC_SAMPLES],
@@ -163,11 +171,50 @@ pub struct ClassicViewport {
 
 #[derive(Default)]
 pub struct ClassicViewportState {
-    dragging: bool,
+    drag_control: Option<ClassicDragControl>,
+    pressed_button: Option<ClassicHit>,
 }
 
 fn rgba_to_color(c: [u8; 4]) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], c[3] as f32 / 255.0)
+}
+
+fn drag_control_for(hit: ClassicHit) -> Option<ClassicDragControl> {
+    match hit {
+        ClassicHit::Seek(_) => Some(ClassicDragControl::Seek),
+        ClassicHit::Volume(_) => Some(ClassicDragControl::Volume),
+        ClassicHit::Balance(_) => Some(ClassicDragControl::Balance),
+        ClassicHit::EqPreamp(_) => Some(ClassicDragControl::EqPreamp),
+        ClassicHit::EqBand(b, _) => Some(ClassicDragControl::EqBand(b)),
+        _ => None,
+    }
+}
+
+fn compute_drag_hit(ctrl: ClassicDragControl, lx: f32, ly: f32) -> ClassicHit {
+    match ctrl {
+        ClassicDragControl::Seek => {
+            let frac = ((lx - 16.0) / 248.0).clamp(0.0, 1.0);
+            ClassicHit::Seek(frac)
+        }
+        ClassicDragControl::Volume => {
+            let frac = ((lx - 107.0) / 68.0).clamp(0.0, 1.0);
+            ClassicHit::Volume(frac)
+        }
+        ClassicDragControl::Balance => {
+            let frac = (((lx - 177.0) / 38.0).clamp(0.0, 1.0) * 2.0) - 1.0;
+            ClassicHit::Balance(frac)
+        }
+        ClassicDragControl::EqPreamp => {
+            let ey = ly - MAIN_HEIGHT as f32;
+            let db = (1.0 - ((ey - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+            ClassicHit::EqPreamp(db)
+        }
+        ClassicDragControl::EqBand(band) => {
+            let ey = ly - MAIN_HEIGHT as f32;
+            let db = (1.0 - ((ey - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+            ClassicHit::EqBand(band, db)
+        }
+    }
 }
 
 impl canvas::Program<crate::Message> for ClassicViewport {
@@ -180,37 +227,115 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<crate::Message>> {
-        let pos = cursor.position_in(bounds)?;
         let scale = self.scale.max(1) as f32;
+
+        // Always handle left release even if cursor moved outside the window bounds so no sprite sticks pressed.
+        if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
+            if local.drag_control.take().is_some() {
+                return Some(
+                    canvas::Action::publish(crate::Message::ClassicPress(None)).and_capture(),
+                );
+            }
+            if let Some(pressed) = local.pressed_button.take() {
+                let activate = cursor.position_in(bounds).and_then(|pos| {
+                    let lx = pos.x / scale;
+                    let ly = pos.y / scale;
+                    let current = self.skin.hit_test(&self.state, lx, ly)?;
+                    let same = match (pressed, current) {
+                        (ClassicHit::PlaylistScroll(_), ClassicHit::PlaylistScroll(_)) => true,
+                        (a, b) => a == b,
+                    };
+                    if same {
+                        Some(pressed)
+                    } else {
+                        None
+                    }
+                });
+                return Some(
+                    canvas::Action::publish(crate::Message::ClassicRelease(activate)).and_capture(),
+                );
+            }
+            return None;
+        }
+
+        // Smooth axis-clamped dragging for seek, volume, balance, and EQ faders.
+        if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event {
+            if let Some(ctrl) = local.drag_control {
+                if let Some(pos) = cursor.position_from(bounds.position()) {
+                    let hit = compute_drag_hit(ctrl, pos.x / scale, pos.y / scale);
+                    return Some(
+                        canvas::Action::publish(crate::Message::ClassicDrag(hit)).and_capture(),
+                    );
+                }
+            }
+            return None;
+        }
+
+        let pos = cursor.position_in(bounds)?;
         let lx = pos.x / scale;
         let ly = pos.y / scale;
 
         match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                return Some(
+                    canvas::Action::publish(crate::Message::ToggleClassicMenu).and_capture(),
+                );
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if !self.state.shade_mode && self.state.show_pl {
+                    let pl_top =
+                        MAIN_HEIGHT as f32 + if self.state.show_eq { EQ_HEIGHT as f32 } else { 0.0 };
+                    if ly >= pl_top {
+                        let lines = match delta {
+                            mouse::ScrollDelta::Lines { y, .. } => {
+                                if *y > 0.0 {
+                                    -1
+                                } else if *y < 0.0 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            mouse::ScrollDelta::Pixels { y, .. } => {
+                                if *y > 4.0 {
+                                    -1
+                                } else if *y < -4.0 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        if lines != 0 {
+                            return Some(
+                                canvas::Action::publish(crate::Message::ClassicPlaylistScroll(
+                                    lines,
+                                ))
+                                .and_capture(),
+                            );
+                        }
+                    }
+                }
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                local.dragging = true;
                 if let Some(hit) = self.skin.hit_test(&self.state, lx, ly) {
                     if matches!(hit, ClassicHit::DragWindow) {
-                        local.dragging = false;
+                        return Some(
+                            canvas::Action::publish(crate::Message::DragWindow).and_capture(),
+                        );
                     }
-                    return Some(canvas::Action::publish(crate::Message::ClassicHit(hit)));
-                }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if local.dragging => {
-                if let Some(hit) = self.skin.hit_test(&self.state, lx, ly) {
-                    if matches!(
-                        hit,
-                        ClassicHit::Seek(_)
-                            | ClassicHit::Volume(_)
-                            | ClassicHit::Balance(_)
-                            | ClassicHit::EqPreamp(_)
-                            | ClassicHit::EqBand(_, _)
-                    ) {
-                        return Some(canvas::Action::publish(crate::Message::ClassicHit(hit)));
+                    if let Some(ctrl) = drag_control_for(hit) {
+                        local.drag_control = Some(ctrl);
+                        return Some(
+                            canvas::Action::publish(crate::Message::ClassicDrag(hit)).and_capture(),
+                        );
                     }
+                    local.pressed_button = Some(hit);
+                    return Some(
+                        canvas::Action::publish(crate::Message::ClassicPress(Some(hit)))
+                            .and_capture(),
+                    );
                 }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                local.dragging = false;
             }
             _ => {}
         }
@@ -225,17 +350,13 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        // Draw live 76x16 visualizer directly over (24, 43) when not shaded.
+        // The static skin image renders on the layer below inside `stack![]`.
+        if self.state.shade_mode {
+            return Vec::new();
+        }
         let mut frame = Frame::new(renderer, bounds.size());
-        let filter = if self.smooth_filter {
-            image::FilterMethod::Linear
-        } else {
-            image::FilterMethod::Nearest
-        };
-        let img = canvas::Image::new(self.handle.clone()).filter_method(filter);
-        frame.draw_image(Rectangle::new(Point::ORIGIN, bounds.size()), img);
-
-        // Draw live 76x16 visualizer directly over (24, 43) when not shaded
-        if !self.state.shade_mode {
+        {
             let s = self.scale.max(1) as f32;
             let vis_x = 24.0 * s;
             let vis_y = 43.0 * s;
@@ -268,7 +389,9 @@ impl canvas::Program<crate::Message> for ClassicViewport {
                 }
                 ClassicVisMode::Oscilloscope => {
                     for (i, &sample) in self.osc.iter().enumerate() {
-                        let y_off = ((1.0 - sample.clamp(-1.0, 1.0)) * 7.5).round().clamp(0.0, 15.0);
+                        let y_off = ((1.0 - sample.clamp(-1.0, 1.0)) * 7.5)
+                            .round()
+                            .clamp(0.0, 15.0);
                         let dist = (sample.abs() * 4.0).round() as usize;
                         let col = rgba_to_color(vc[18 + dist.min(4)]);
                         frame.fill_rectangle(
