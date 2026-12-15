@@ -1,0 +1,15 @@
+[package]
+name = "audia-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "audia"
+path = "src/main.rs"
+
+[dependencies]
+audia-audio = { path = "../audia-audio" }
+audia-providers = { path = "../audia-providers" }
+audia-wsz = { path = "../audia-wsz" }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio", "x11", "wayland"] }
+rfd = "0.15"
