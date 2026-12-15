@@ -175,22 +175,42 @@ impl RgbaImage {
         }
         let nw = self.width * f;
         let nh = self.height * f;
-        let mut out = RgbaImage::new(nw, nh, [0, 0, 0, 0]);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let px = self.get_pixel(x, y);
-                let ox = x * f;
-                let oy = y * f;
-                for dy in 0..f {
-                    let row = ((oy + dy) as usize) * (nw as usize) * 4;
-                    for dx in 0..f {
-                        let idx = row + ((ox + dx) as usize) * 4;
-                        out.pixels[idx..idx + 4].copy_from_slice(&px);
-                    }
+        let f_usize = f as usize;
+        let src_w = self.width as usize;
+        let dst_row_bytes = (nw as usize) * 4;
+        let mut pixels = vec![0u8; dst_row_bytes * (nh as usize)];
+
+        for y in 0..self.height as usize {
+            let src_row_off = y * src_w * 4;
+            let dst_first_row_off = (y * f_usize) * dst_row_bytes;
+            let first_row = &mut pixels[dst_first_row_off..dst_first_row_off + dst_row_bytes];
+            for x in 0..src_w {
+                let s = src_row_off + x * 4;
+                let px = [
+                    self.pixels[s],
+                    self.pixels[s + 1],
+                    self.pixels[s + 2],
+                    self.pixels[s + 3],
+                ];
+                let d_base = x * f_usize * 4;
+                for dx in 0..f_usize {
+                    let d = d_base + dx * 4;
+                    first_row[d..d + 4].copy_from_slice(&px);
                 }
             }
+            for dy in 1..f_usize {
+                let dst_dup_off = dst_first_row_off + dy * dst_row_bytes;
+                pixels.copy_within(
+                    dst_first_row_off..dst_first_row_off + dst_row_bytes,
+                    dst_dup_off,
+                );
+            }
         }
-        out
+        RgbaImage {
+            width: nw,
+            height: nh,
+            pixels,
+        }
     }
 }
 

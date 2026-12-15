@@ -2,6 +2,7 @@
 
 pub mod bmp;
 pub mod clean_default;
+pub(crate) mod font;
 pub mod render;
 pub mod text_configs;
 pub mod zip_loader;
@@ -35,6 +36,7 @@ pub struct WszSkin {
     pub pledit_config: PleditConfig,
     pub regions: RegionMasks,
     pub region_mask_normal: Option<Vec<u8>>,
+    pub region_mask_shade: Option<Vec<u8>>,
     pub region_mask_eq: Option<Vec<u8>>,
     pub warnings: Vec<String>,
 }

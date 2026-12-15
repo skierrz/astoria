@@ -142,8 +142,18 @@ impl WszSkin {
         if let Some(raw) = entries.get("region.txt") {
             let txt = String::from_utf8_lossy(raw);
             skin.regions = RegionMasks::parse(&txt);
-            skin.region_mask_normal = skin.regions.normal.rasterize(crate::WINAMP_WIDTH, crate::MAIN_HEIGHT);
-            skin.region_mask_eq = skin.regions.equalizer.rasterize(crate::WINAMP_WIDTH, crate::EQ_HEIGHT);
+            skin.region_mask_normal = skin
+                .regions
+                .normal
+                .rasterize(crate::WINAMP_WIDTH, crate::MAIN_HEIGHT);
+            skin.region_mask_shade = skin
+                .regions
+                .window_shade
+                .rasterize(crate::WINAMP_WIDTH, crate::SHADE_HEIGHT);
+            skin.region_mask_eq = skin
+                .regions
+                .equalizer
+                .rasterize(crate::WINAMP_WIDTH, crate::EQ_HEIGHT);
         }
 
         if !loaded_any_bmp {
