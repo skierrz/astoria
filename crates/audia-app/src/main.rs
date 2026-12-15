@@ -28,7 +28,9 @@ use audia_providers::{
     is_supported_audio_path, is_wsz_path, scan_local_folder, track_from_local_path, ProviderId,
     QualityTier, Track, TrackSource,
 };
-use audia_spotify::{SpotifyAuthState, SpotifyManager, SpotifySnapshot};
+use audia_spotify::{
+    SoloistStatus, SpotifyAuthState, SpotifyManager, SpotifyShutdownHandle, SpotifySnapshot,
+};
 use audia_wsz::{
     ClassicHit, ClassicPlayState, ClassicRenderState, ClassicTrackRow, ClassicVisMode, WszSkin,
     EQ_HEIGHT, MAIN_HEIGHT, PL_HEIGHT, WINAMP_WIDTH,
@@ -78,6 +80,7 @@ struct ReactiveBridge {
 }
 
 static REACTIVE_BRIDGE: OnceLock<Mutex<Option<ReactiveBridge>>> = OnceLock::new();
+static EXIT_SHUTDOWN_HOOK: OnceLock<Mutex<Option<SpotifyShutdownHandle>>> = OnceLock::new();
 
 fn reactive_event_stream() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(32, async |mut output| {
@@ -148,6 +151,7 @@ pub enum SpotifyPanelView {
     Tracks,
     Playlists,
     Devices,
+    Engine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +249,14 @@ pub enum Message {
     SpotifyStartRadio,
     SpotifyRefreshDevices,
     SpotifyTransferDevice(String),
+    SpotifySoloistKeyInput(String),
+    SpotifySoloistSaveAndStart,
+    SpotifySoloistDownload,
+    SpotifySoloistBrowseBinary,
+    SpotifySoloistStart,
+    SpotifySoloistStop,
+    SpotifySoloistClearKey,
+    SpotifySoloistOpenDocs,
     // YouTube & YouTube Music messages
     YouTubeSignIn,
     YouTubeCancelSignIn,
@@ -359,6 +371,7 @@ struct AudiaApp {
     last_sp_finished_seq: u64,
     last_sp_autoplay_seq: u64,
     sp_search_query: String,
+    sp_soloist_key_input: String,
     sp_view: SpotifyPanelView,
 
     youtube: YouTubeManager,
@@ -434,7 +447,18 @@ impl AudiaApp {
         } else {
             OsMediaControls::new(None)
         };
-        let spotify = SpotifyManager::start(audio.shared_bus());
+        let spotify = SpotifyManager::start_with_config(
+            audio.shared_bus(),
+            saved.quality,
+            saved.normalize,
+            saved.volume,
+        );
+        if let Ok(mut g) = EXIT_SHUTDOWN_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *g = Some(spotify.shutdown_handle());
+        }
         let youtube = YouTubeManager::start(audio.shared_bus());
 
         let bridge = ReactiveBridge {
@@ -547,8 +571,6 @@ impl AudiaApp {
         audio.set_balance(saved.balance);
         audio.set_normalize(saved.normalize);
         audio.set_eq(eq);
-        spotify.set_quality(saved.quality);
-        spotify.set_normalize(saved.normalize);
         spotify.set_autoplay(saved.autoplay);
         spotify.set_shuffle(saved.shuffle);
         spotify.set_repeat(saved.repeat, false);
@@ -567,6 +589,7 @@ impl AudiaApp {
             last_sp_finished_seq: 0,
             last_sp_autoplay_seq: 0,
             sp_search_query: String::new(),
+            sp_soloist_key_input: String::new(),
             sp_view: SpotifyPanelView::Playlists,
             youtube,
             yt_snap: initial_yt_snap,
@@ -812,7 +835,7 @@ impl AudiaApp {
                 self.local_snap.channels,
             ),
             ActiveBackend::Spotify => (
-                "VORBIS".to_string(),
+                self.sp_snap.codec.clone(),
                 self.sp_snap.bitrate_kbps,
                 44.1,
                 2,
@@ -1141,6 +1164,9 @@ impl AudiaApp {
         let prev_sp_auth = self.sp_snap.auth.clone();
         let prev_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let prev_sp_pl_len = self.sp_snap.playlists.len();
+        let prev_sp_soloist = self.sp_snap.soloist_status.clone();
+        let prev_sp_codec = self.sp_snap.codec.clone();
+        let prev_sp_blocked = self.sp_snap.audio_key_blocked;
         let prev_yt_auth = self.yt_snap.auth.clone();
         let prev_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let prev_yt_count = self.yt_snap.active_tracks.len();
@@ -1233,6 +1259,19 @@ impl AudiaApp {
             }
         }
 
+        if !prev_sp_blocked
+            && self.sp_snap.audio_key_blocked
+            && self.sp_snap.soloist_status != SoloistStatus::Ready
+        {
+            self.shade_mode = false;
+            self.sp_view = SpotifyPanelView::Engine;
+            if self.ui_mode == UiMode::Classic {
+                self.classic_overlay = ClassicOverlay::Spotify;
+            } else {
+                self.drawer_tab = DrawerTab::Spotify;
+            }
+        }
+
         let new_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let new_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
 
@@ -1241,6 +1280,9 @@ impl AudiaApp {
             || prev_sp_uri != new_sp_uri
             || prev_yt_uri != new_yt_uri
             || prev_sp_pl_len != self.sp_snap.playlists.len()
+            || prev_sp_soloist != self.sp_snap.soloist_status
+            || prev_sp_codec != self.sp_snap.codec
+            || prev_sp_blocked != self.sp_snap.audio_key_blocked
     }
 
     fn advance_next(&mut self) {
@@ -1426,10 +1468,22 @@ impl AudiaApp {
                 MacMenuCommand::ToggleRepeat => return self.update(Message::ToggleRepeat),
             },
             Message::SyncProviders => {
+                let prev_overlay = self.classic_overlay;
+                let prev_tab = self.drawer_tab;
+                let prev_shade = self.shade_mode;
                 let visual_changed = self.pull_provider_snapshots();
                 self.sync_os_media_controls();
+                if self.shade_mode != prev_shade {
+                    self.sync_mac_menu();
+                }
                 if self.ui_mode == UiMode::Classic && visual_changed {
                     self.rebuild_classic_static_frame();
+                }
+                if self.classic_overlay != prev_overlay
+                    || self.drawer_tab != prev_tab
+                    || self.shade_mode != prev_shade
+                {
+                    return self.sync_window_size();
                 }
             }
             Message::DragWindow => return window::latest().and_then(window::drag),
@@ -1440,9 +1494,13 @@ impl AudiaApp {
                 if self.settings_dirty {
                     self.persist_settings_now();
                 }
+                self.spotify.shutdown();
                 return window::latest().and_then(window::close);
             }
             Message::Tick => {
+                let prev_overlay = self.classic_overlay;
+                let prev_tab = self.drawer_tab;
+                let prev_shade = self.shade_mode;
                 let visual_changed = self.pull_provider_snapshots();
 
                 // Poll OS Media Keys (Windows SMTC, macOS Now Playing, Linux MPRIS2)
@@ -1507,6 +1565,15 @@ impl AudiaApp {
                     {
                         self.rebuild_classic_static_frame();
                     }
+                }
+                if self.shade_mode != prev_shade {
+                    self.sync_mac_menu();
+                }
+                if self.classic_overlay != prev_overlay
+                    || self.drawer_tab != prev_tab
+                    || self.shade_mode != prev_shade
+                {
+                    return self.sync_window_size();
                 }
             }
             Message::ToggleMode => {
@@ -1819,6 +1886,7 @@ impl AudiaApp {
             Message::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
                 self.audio.set_volume(self.volume);
+                self.spotify.set_volume(self.volume);
                 self.mark_settings_dirty();
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
@@ -2195,6 +2263,15 @@ impl AudiaApp {
             Message::SpotifyPlayTrackFromList(idx) => {
                 let tracks = self.sp_snap.active_tracks.clone();
                 if idx < tracks.len() {
+                    if self.sp_snap.audio_key_blocked
+                        || matches!(
+                            self.sp_snap.soloist_status,
+                            SoloistStatus::NeedsPairing | SoloistStatus::BuildExpired
+                        )
+                    {
+                        self.sp_view = SpotifyPanelView::Engine;
+                        return Task::none();
+                    }
                     self.queue = tracks;
                     self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(idx, true);
@@ -2206,6 +2283,15 @@ impl AudiaApp {
             Message::SpotifyQueueAllActive => {
                 let tracks = self.sp_snap.active_tracks.clone();
                 if !tracks.is_empty() {
+                    if self.sp_snap.audio_key_blocked
+                        || matches!(
+                            self.sp_snap.soloist_status,
+                            SoloistStatus::NeedsPairing | SoloistStatus::BuildExpired
+                        )
+                    {
+                        self.sp_view = SpotifyPanelView::Engine;
+                        return Task::none();
+                    }
                     self.queue = tracks;
                     self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(0, true);
@@ -2244,6 +2330,52 @@ impl AudiaApp {
             Message::SpotifyTransferDevice(device_id) => {
                 self.spotify.transfer_playback(device_id);
                 self.status_line = "Transferring Spotify Connect playback...".to_string();
+            }
+            Message::SpotifySoloistKeyInput(val) => {
+                self.sp_soloist_key_input = val;
+            }
+            Message::SpotifySoloistSaveAndStart => {
+                let key = self.sp_soloist_key_input.trim().to_string();
+                if key.is_empty() {
+                    self.status_line = "Paste your Spotify Soloist API key first.".to_string();
+                } else {
+                    self.sp_soloist_key_input.clear();
+                    self.spotify.save_soloist_api_key(key);
+                    self.status_line = "Saving Soloist API key and starting engine...".to_string();
+                }
+            }
+            Message::SpotifySoloistDownload => {
+                self.spotify.download_soloist();
+                self.status_line = "Downloading official Spotify Soloist binary...".to_string();
+            }
+            Message::SpotifySoloistBrowseBinary => {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Select Official Spotify Soloist Executable");
+                #[cfg(target_os = "windows")]
+                {
+                    dialog = dialog.add_filter("Soloist Executable", &["exe"]);
+                }
+                if let Some(file) = dialog.pick_file() {
+                    self.spotify.set_soloist_binary_path(file);
+                    self.status_line = "Saved Spotify Soloist binary path.".to_string();
+                }
+            }
+            Message::SpotifySoloistStart => {
+                self.spotify.start_soloist();
+                self.status_line = "Starting official Spotify Soloist engine...".to_string();
+            }
+            Message::SpotifySoloistStop => {
+                self.spotify.stop_soloist();
+                self.status_line = "Stopped Spotify Soloist engine.".to_string();
+            }
+            Message::SpotifySoloistClearKey => {
+                self.sp_soloist_key_input.clear();
+                self.spotify.clear_soloist_api_key();
+                self.status_line = "Cleared saved Soloist API key.".to_string();
+            }
+            Message::SpotifySoloistOpenDocs => {
+                self.spotify.open_soloist_docs();
+                self.status_line = "Opened Spotify Soloist docs in browser.".to_string();
             }
             // YouTube & YouTube Music actions
             Message::YouTubeSignIn => {
@@ -3076,9 +3208,9 @@ impl AudiaApp {
                     };
 
                 column![
-                    text("SPOTIFY PREMIUM (NATIVE 320K)").size(9).color(AMBER),
+                    text("SPOTIFY PREMIUM (SOLOIST LOSSLESS FLAC)").size(9).color(AMBER),
                     msg_el,
-                    text("Plays through Audia's 10-band EQ + FFT and registers 'Audia' as a Spotify Connect speaker.")
+                    text("Browse your Spotify library natively and play 24-bit/44.1 kHz Lossless FLAC via official Spotify Soloist.")
                         .size(8)
                         .color(TEXT_MUTED),
                     button(text("SIGN IN WITH SPOTIFY").size(9))
@@ -3108,15 +3240,16 @@ impl AudiaApp {
             .spacing(6)
             .into(),
             SpotifyAuthState::Connected { username } => {
+                let rate_tag = if self.sp_snap.soloist_status == SoloistStatus::Ready {
+                    format!("{} {}k", self.sp_snap.codec, self.sp_snap.bitrate_kbps)
+                } else {
+                    format!("{}k", self.sp_snap.bitrate_kbps)
+                };
                 let top = row![
-                    text(format!(
-                        "{} | {}k",
-                        truncate_ascii(username, 14),
-                        self.sp_snap.bitrate_kbps
-                    ))
-                    .size(8)
-                    .color(MINT)
-                    .width(Length::Fill),
+                    text(format!("{} | {}", truncate_ascii(username, 11), rate_tag))
+                        .size(8)
+                        .color(MINT)
+                        .width(Length::Fill),
                     button(text(if self.autoplay { "AUTO" } else { "AUTO-" }).size(7))
                         .padding([1, 4])
                         .style(keycap_style(self.autoplay))
@@ -3133,36 +3266,48 @@ impl AudiaApp {
                 .spacing(2)
                 .align_y(Alignment::Center);
 
+                let eng_label = match self.sp_snap.soloist_status {
+                    SoloistStatus::Ready => "ENG*",
+                    SoloistStatus::NeedsPairing | SoloistStatus::BuildExpired => "ENG!",
+                    _ if self.sp_snap.audio_key_blocked => "ENG!",
+                    _ => "ENG",
+                };
+
                 let sub_tabs = row![
-                    button(text(format!("PL({})", self.sp_snap.playlists.len())).size(8))
+                    button(text(format!("PL({})", self.sp_snap.playlists.len())).size(7))
                         .width(Length::Fill)
-                        .padding([2, 3])
+                        .padding([2, 2])
                         .style(keycap_style(self.sp_view == SpotifyPanelView::Playlists))
                         .on_press(Message::SpotifySelectView(SpotifyPanelView::Playlists)),
-                    button(text("LIKED").size(8))
+                    button(text("LIKE").size(7))
                         .width(Length::Fill)
-                        .padding([2, 3])
+                        .padding([2, 2])
                         .style(keycap_style(
                             self.sp_view == SpotifyPanelView::Tracks
                                 && self.sp_snap.active_tracks_label == "Liked Songs"
                         ))
                         .on_press(Message::SpotifyLoadLiked),
-                    button(text("REC").size(8))
+                    button(text("REC").size(7))
                         .width(Length::Fill)
-                        .padding([2, 3])
+                        .padding([2, 2])
                         .style(keycap_style(
                             self.sp_view == SpotifyPanelView::Tracks
                                 && self.sp_snap.active_tracks_label == "Recently Played"
                         ))
                         .on_press(Message::SpotifyLoadRecent),
-                    button(text("TRACKS").size(8))
+                    button(text("TRK").size(7))
                         .width(Length::Fill)
-                        .padding([2, 3])
+                        .padding([2, 2])
                         .style(keycap_style(self.sp_view == SpotifyPanelView::Tracks))
                         .on_press(Message::SpotifySelectView(SpotifyPanelView::Tracks)),
-                    button(text("DEV").size(8))
+                    button(text(eng_label).size(7))
                         .width(Length::Fill)
-                        .padding([2, 3])
+                        .padding([2, 2])
+                        .style(keycap_style(self.sp_view == SpotifyPanelView::Engine))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Engine)),
+                    button(text("DEV").size(7))
+                        .width(Length::Fill)
+                        .padding([2, 2])
                         .style(keycap_style(self.sp_view == SpotifyPanelView::Devices))
                         .on_press(Message::SpotifySelectView(SpotifyPanelView::Devices)),
                 ]
@@ -3252,7 +3397,7 @@ impl AudiaApp {
                         }
                         if self.sp_snap.active_tracks.is_empty() {
                             col = col.push(
-                                text("Pick a playlist, click LIKED / REC, or search above.")
+                                text("Pick a playlist, click LIKE / REC, or search above.")
                                     .size(8)
                                     .color(TEXT_MUTED),
                             );
@@ -3325,21 +3470,239 @@ impl AudiaApp {
                         }
                         scrollable(col).height(Length::Fill).into()
                     }
+                    SpotifyPanelView::Engine => {
+                        let (status_txt, status_col) = match &self.sp_snap.soloist_status {
+                            SoloistStatus::Ready => (
+                                format!(
+                                    "READY ({} {}k)",
+                                    self.sp_snap.codec, self.sp_snap.bitrate_kbps
+                                ),
+                                MINT,
+                            ),
+                            SoloistStatus::NeedsPairing => {
+                                ("PAIR 'AUDIA' IN SPOTIFY APP".to_string(), AMBER)
+                            }
+                            SoloistStatus::Starting => ("STARTING ENGINE...".to_string(), AMBER),
+                            SoloistStatus::Downloading => {
+                                ("DOWNLOADING BINARY...".to_string(), AMBER)
+                            }
+                            SoloistStatus::BuildExpired => {
+                                ("BUILD EXPIRED (CLICK DOWNLOAD)".to_string(), PEAK_RED)
+                            }
+                            SoloistStatus::Error(e) => {
+                                (format!("ERR: {}", truncate_ascii(e, 34)), PEAK_RED)
+                            }
+                            SoloistStatus::Stopped => ("STOPPED".to_string(), TEXT_MUTED),
+                            SoloistStatus::NotConfigured => {
+                                ("NOT CONFIGURED".to_string(), TEXT_MUTED)
+                            }
+                        };
+
+                        let bin_lbl = if self.sp_snap.soloist_binary_installed {
+                            ("1. BINARY: INSTALLED", MINT)
+                        } else {
+                            ("1. BINARY: MISSING", TEXT_MUTED)
+                        };
+                        let key_lbl = if self.sp_snap.soloist_has_api_key {
+                            ("2. API KEY: SAVED", MINT)
+                        } else {
+                            ("2. API KEY: REQUIRED", TEXT_MUTED)
+                        };
+
+                        let dl_busy =
+                            self.sp_snap.soloist_status == SoloistStatus::Downloading;
+                        let mut dl_btn = button(
+                            text(if dl_busy { "GETTING..." } else { "DOWNLOAD" }).size(7),
+                        )
+                        .padding([2, 5])
+                        .style(keycap_style(!self.sp_snap.soloist_binary_installed && !dl_busy));
+                        if self.sp_snap.soloist_supported_platform && !dl_busy {
+                            dl_btn = dl_btn.on_press(Message::SpotifySoloistDownload);
+                        }
+
+                        let bin_row = row![
+                            text(bin_lbl.0).size(8).color(bin_lbl.1).width(Length::Fill),
+                            dl_btn,
+                            button(text("BROWSE").size(7))
+                                .padding([2, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::SpotifySoloistBrowseBinary),
+                        ]
+                        .spacing(2)
+                        .align_y(Alignment::Center);
+
+                        let mut key_hdr = row![
+                            text(key_lbl.0).size(8).color(key_lbl.1).width(Length::Fill),
+                            button(text("GET KEY").size(7))
+                                .padding([2, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::SpotifySoloistOpenDocs),
+                        ]
+                        .spacing(2)
+                        .align_y(Alignment::Center);
+                        if self.sp_snap.soloist_has_api_key {
+                            key_hdr = key_hdr.push(
+                                button(text("CLR").size(7))
+                                    .padding([2, 4])
+                                    .style(keycap_style(false))
+                                    .on_press(Message::SpotifySoloistClearKey),
+                            );
+                        }
+
+                        let key_input_row = row![
+                            text_input("Paste Soloist API key...", &self.sp_soloist_key_input)
+                                .secure(true)
+                                .on_input(Message::SpotifySoloistKeyInput)
+                                .on_submit(Message::SpotifySoloistSaveAndStart)
+                                .padding([2, 4])
+                                .size(8)
+                                .style(search_input_style)
+                                .width(Length::Fill),
+                            button(text("SAVE").size(7))
+                                .padding([2, 5])
+                                .style(keycap_style(!self.sp_soloist_key_input.trim().is_empty()))
+                                .on_press(Message::SpotifySoloistSaveAndStart),
+                        ]
+                        .spacing(2)
+                        .align_y(Alignment::Center);
+
+                        let is_running = matches!(
+                            self.sp_snap.soloist_status,
+                            SoloistStatus::Ready
+                                | SoloistStatus::NeedsPairing
+                                | SoloistStatus::Starting
+                        );
+                        let ctrl_row = row![
+                            button(
+                                text(if is_running { "RESTART" } else { "START" }).size(7)
+                            )
+                            .width(Length::Fill)
+                            .padding([2, 4])
+                            .style(keycap_style(
+                                self.sp_snap.soloist_binary_installed
+                                    && self.sp_snap.soloist_has_api_key
+                                    && !is_running
+                            ))
+                            .on_press(Message::SpotifySoloistStart),
+                            button(text("STOP").size(7))
+                                .width(Length::Fill)
+                                .padding([2, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::SpotifySoloistStop),
+                        ]
+                        .spacing(3);
+
+                        let hint_el: Element<'_, Message> = match &self.sp_snap.soloist_status {
+                            SoloistStatus::NeedsPairing => text(
+                                "Open Spotify app (desktop/phone) -> Devices -> select 'Audia' once to pair.",
+                            )
+                            .size(8)
+                            .color(AMBER)
+                            .into(),
+                            SoloistStatus::Ready => text(
+                                "Official 24-bit/44.1 kHz Lossless FLAC active. Pick any track to play.",
+                            )
+                            .size(8)
+                            .color(MINT)
+                            .into(),
+                            _ if self.sp_snap.audio_key_blocked => text(
+                                "Spotify blocked legacy playback on this account. Download Soloist + paste your personal API key.",
+                            )
+                            .size(8)
+                            .color(AMBER)
+                            .into(),
+                            _ => text(
+                                "Official headless Spotify engine (Lossless FLAC). Free key at developer.spotify.com.",
+                            )
+                            .size(8)
+                            .color(TEXT_MUTED)
+                            .into(),
+                        };
+
+                        let col = column![
+                            text("OFFICIAL SPOTIFY SOLOIST (FLAC)").size(8).color(AMBER),
+                            text(format!("STATUS: {status_txt}")).size(8).color(status_col),
+                            bin_row,
+                            key_hdr,
+                            key_input_row,
+                            ctrl_row,
+                            hint_el,
+                        ]
+                        .spacing(4);
+
+                        scrollable(col).height(Length::Fill).into()
+                    }
                 };
 
-                column![
-                    top,
-                    sub_tabs,
-                    search_row,
-                    container(body)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding(3)
-                        .style(lcd_well_style),
-                ]
-                .spacing(3)
-                .height(Length::Fill)
-                .into()
+                let mut panel_col = column![top, sub_tabs].spacing(3);
+                if self.sp_view != SpotifyPanelView::Engine {
+                    panel_col = panel_col.push(search_row);
+                    if self.sp_snap.soloist_status == SoloistStatus::NeedsPairing {
+                        panel_col = panel_col.push(
+                            row![
+                                text("PAIR 'AUDIA' IN SPOTIFY APP")
+                                    .size(7)
+                                    .color(AMBER)
+                                    .width(Length::Fill),
+                                button(text("ENG").size(7))
+                                    .padding([1, 4])
+                                    .style(keycap_style(true))
+                                    .on_press(Message::SpotifySelectView(
+                                        SpotifyPanelView::Engine,
+                                    )),
+                            ]
+                            .spacing(3)
+                            .align_y(Alignment::Center),
+                        );
+                    } else if self.sp_snap.soloist_status == SoloistStatus::BuildExpired {
+                        panel_col = panel_col.push(
+                            row![
+                                text("SOLOIST EXPIRED - UPDATE")
+                                    .size(7)
+                                    .color(PEAK_RED)
+                                    .width(Length::Fill),
+                                button(text("UPDATE").size(7))
+                                    .padding([1, 4])
+                                    .style(keycap_style(true))
+                                    .on_press(Message::SpotifySelectView(
+                                        SpotifyPanelView::Engine,
+                                    )),
+                            ]
+                            .spacing(3)
+                            .align_y(Alignment::Center),
+                        );
+                    } else if self.sp_snap.audio_key_blocked
+                        && self.sp_snap.soloist_status != SoloistStatus::Ready
+                    {
+                        panel_col = panel_col.push(
+                            row![
+                                text("PLAY BLOCKED - ENABLE SOLOIST")
+                                    .size(7)
+                                    .color(AMBER)
+                                    .width(Length::Fill),
+                                button(text("SETUP").size(7))
+                                    .padding([1, 4])
+                                    .style(keycap_style(true))
+                                    .on_press(Message::SpotifySelectView(
+                                        SpotifyPanelView::Engine,
+                                    )),
+                            ]
+                            .spacing(3)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                }
+
+                panel_col
+                    .push(
+                        container(body)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .padding(3)
+                            .style(lcd_well_style),
+                    )
+                    .height(Length::Fill)
+                    .into()
             }
         }
     }
@@ -4210,6 +4573,13 @@ fn main() -> iced::Result {
     if let Some(ms) = cli.exit_after_ms {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
+            if let Some(hook) = EXIT_SHUTDOWN_HOOK
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut g| g.take())
+            {
+                hook.shutdown();
+            }
             std::process::exit(0);
         });
     }
