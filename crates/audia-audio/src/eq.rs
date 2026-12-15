@@ -100,6 +100,9 @@ impl Default for EqSettings {
 pub struct Equalizer {
     sample_rate: f32,
     settings: EqSettings,
+    normalize: bool,
+    track_gain_db: Option<f32>,
+    normalize_gain: f32,
     preamp_gain: f32,
     coeffs: [BiquadCoeffs; 10],
     left: [BiquadState; 10],
@@ -111,6 +114,9 @@ impl Equalizer {
         let mut eq = Self {
             sample_rate: sample_rate.max(8000.0),
             settings: EqSettings::default(),
+            normalize: true,
+            track_gain_db: None,
+            normalize_gain: 1.0,
             preamp_gain: 1.0,
             coeffs: [BiquadCoeffs::default(); 10],
             left: [BiquadState::default(); 10],
@@ -136,12 +142,55 @@ impl Equalizer {
         }
     }
 
+    pub fn settings(&self) -> EqSettings {
+        self.settings
+    }
+
+    /// Enables or disables ReplayGain / loudness normalization.
+    pub fn set_normalize(&mut self, enabled: bool) {
+        if self.normalize != enabled {
+            self.normalize = enabled;
+            self.recompute_normalize_gain();
+        }
+    }
+
+    pub fn normalize_enabled(&self) -> bool {
+        self.normalize
+    }
+
+    /// Sets optional per-track ReplayGain / loudness gain in dB (clamped to [-18, +12] dB).
+    /// Pass `None` to reset to unity (0 dB).
+    pub fn set_track_gain_db(&mut self, gain_db: Option<f32>) {
+        let sanitized = gain_db.filter(|g| g.is_finite());
+        if self.track_gain_db != sanitized {
+            self.track_gain_db = sanitized;
+            self.recompute_normalize_gain();
+        }
+    }
+
+    pub fn track_gain_db(&self) -> Option<f32> {
+        self.track_gain_db
+    }
+
+    /// Returns the effective linear gain currently applied by loudness normalization.
+    pub fn effective_normalize_gain(&self) -> f32 {
+        self.normalize_gain
+    }
+
     pub fn reset_state(&mut self) {
         self.left = [BiquadState::default(); 10];
         self.right = [BiquadState::default(); 10];
     }
 
+    fn recompute_normalize_gain(&mut self) {
+        self.normalize_gain = match (self.normalize, self.track_gain_db) {
+            (true, Some(db)) if db.abs() >= 0.01 => 10.0_f32.powf(db.clamp(-18.0, 12.0) / 20.0),
+            _ => 1.0,
+        };
+    }
+
     fn recompute(&mut self) {
+        self.recompute_normalize_gain();
         self.preamp_gain = 10.0_f32.powf(self.settings.preamp_db.clamp(-12.0, 12.0) / 20.0);
         for i in 0..10 {
             self.coeffs[i] = BiquadCoeffs::peaking(
@@ -161,6 +210,10 @@ impl Equalizer {
         volume: f32,
         balance: f32,
     ) -> (f32, f32) {
+        if self.normalize && (self.normalize_gain - 1.0).abs() > 1e-6 {
+            l *= self.normalize_gain;
+            r *= self.normalize_gain;
+        }
         if self.settings.enabled {
             l *= self.preamp_gain;
             r *= self.preamp_gain;
@@ -178,11 +231,21 @@ impl Equalizer {
     }
 }
 
+/// Smooth C1-continuous soft-clipper: bit-exact passthrough up to +/-0.90,
+/// smoothly saturating toward +/-0.999 above threshold to avoid 0 dBFS DAC rail clipping.
 #[inline]
 fn soft_clip(x: f32) -> f32 {
-    if x.abs() <= 0.98 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.90;
+    const CEILING: f32 = 0.999;
+    let ax = x.abs();
+    if ax <= KNEE {
         x
     } else {
-        x.tanh()
+        let headroom = CEILING - KNEE;
+        let compressed = KNEE + headroom * ((ax - KNEE) / headroom).tanh();
+        compressed.copysign(x)
     }
 }

@@ -13,11 +13,13 @@ use crate::eq::{EqSettings, Equalizer};
 use crate::fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
 use crate::{open_output, resample_linear_stereo, OutputSink};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SharedDspParams {
     pub volume: f32,
     pub balance: f32,
     pub eq: EqSettings,
+    pub normalize: bool,
+    pub track_gain_db: Option<f32>,
 }
 
 impl Default for SharedDspParams {
@@ -26,6 +28,8 @@ impl Default for SharedDspParams {
             volume: 0.80,
             balance: 0.0,
             eq: EqSettings::default(),
+            normalize: true,
+            track_gain_db: None,
         }
     }
 }
@@ -87,6 +91,30 @@ impl SharedAudioBus {
         }
     }
 
+    pub fn set_normalize(&self, normalize: bool) {
+        if let Ok(mut d) = self.dsp.lock() {
+            d.normalize = normalize;
+        }
+    }
+
+    pub fn normalize(&self) -> bool {
+        self.dsp.lock().map(|d| d.normalize).unwrap_or(true)
+    }
+
+    pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
+        if let Ok(mut d) = self.dsp.lock() {
+            d.track_gain_db = gain_db.filter(|g| g.is_finite());
+        }
+    }
+
+    pub fn track_gain_db(&self) -> Option<f32> {
+        self.dsp.lock().ok().and_then(|d| d.track_gain_db)
+    }
+
+    pub fn dsp_snapshot(&self) -> SharedDspParams {
+        self.dsp.lock().map(|d| *d).unwrap_or_default()
+    }
+
     pub fn vis_snapshot(&self) -> LiveVisData {
         self.vis.lock().map(|v| v.clone()).unwrap_or_default()
     }
@@ -116,6 +144,10 @@ impl ExternalPcmSink {
             resampled: Vec::with_capacity(4096),
             last_vis_publish: Instant::now(),
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.sink.is_some()
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -156,6 +188,8 @@ impl ExternalPcmSink {
         }
         let params = self.bus.dsp.lock().map(|d| *d).unwrap_or_default();
         self.eq.set_settings(params.eq);
+        self.eq.set_normalize(params.normalize);
+        self.eq.set_track_gain_db(params.track_gain_db);
 
         resample_linear_stereo(samples, src_sample_rate, self.out_rate, &mut self.resampled);
 

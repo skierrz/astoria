@@ -6,6 +6,7 @@ pub mod decoder;
 pub mod eq;
 pub mod external_pcm;
 pub mod fft;
+pub mod media_controls;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,10 +18,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
-use decoder::DecodedStream;
+pub use decoder::{DecodedStream, MediaSource, ReadOnlySource, StreamMeta};
 pub use eq::{EqSettings, Equalizer, EQ_BAND_FREQS, EQ_BAND_LABELS};
 pub use external_pcm::{ExternalPcmSink, LiveVisData, SharedAudioBus, SharedDspParams};
 pub use fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
+pub use media_controls::{MediaCommand, MediaTrackMeta, OsMediaControls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -74,6 +76,8 @@ enum EngineCmd {
     SetVolume(f32),
     SetBalance(f32),
     SetEq(EqSettings),
+    SetNormalize(bool),
+    SetTrackGainDb(Option<f32>),
     Shutdown,
 }
 
@@ -146,6 +150,16 @@ impl AudioEngine {
     pub fn set_eq(&self, eq: EqSettings) {
         self.shared_bus.set_eq(eq);
         let _ = self.tx.send(EngineCmd::SetEq(eq));
+    }
+
+    pub fn set_normalize(&self, enabled: bool) {
+        self.shared_bus.set_normalize(enabled);
+        let _ = self.tx.send(EngineCmd::SetNormalize(enabled));
+    }
+
+    pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
+        self.shared_bus.set_track_gain_db(gain_db);
+        let _ = self.tx.send(EngineCmd::SetTrackGainDb(gain_db));
     }
 }
 
@@ -355,6 +369,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                     match DecodedStream::open_path(&path) {
                         Ok(dec) => {
                             let meta = dec.meta.clone();
+                            eq.set_track_gain_db(meta.replaygain_track_gain_db);
                             stream = Some(dec);
                             play_state = if autoplay {
                                 PlayState::Playing
@@ -437,6 +452,12 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 EngineCmd::SetBalance(b) => balance = b,
                 EngineCmd::SetEq(s) => {
                     eq.set_settings(s);
+                }
+                EngineCmd::SetNormalize(enabled) => {
+                    eq.set_normalize(enabled);
+                }
+                EngineCmd::SetTrackGainDb(gain_db) => {
+                    eq.set_track_gain_db(gain_db);
                 }
             }
             continue;

@@ -1,17 +1,21 @@
 //! Streaming audio decoder backed by `symphonia` (FLAC, MP3, Vorbis, AAC/M4A, ALAC, WAV, AIFF).
+//!
+//! Supports both local file paths (`open_path`) and arbitrary in-memory or streaming byte readers
+//! (`open_reader` / `open_bytes`) with zero temporary files on disk.
 
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
     CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC,
-    CODEC_TYPE_MP3, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
+    CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS,
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+pub use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
+use symphonia::core::meta::{MetadataOptions, MetadataRevision};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
@@ -22,6 +26,7 @@ pub struct StreamMeta {
     pub channels: u16,
     pub bitrate_kbps: u32,
     pub duration_secs: f64,
+    pub replaygain_track_gain_db: Option<f32>,
 }
 
 pub struct DecodedStream {
@@ -52,24 +57,101 @@ fn codec_label(codec: CodecType) -> &'static str {
     }
 }
 
+/// Parses a ReplayGain dB tag value (e.g. `"-6.42 dB"`, `"+1.5 dB"`, `"-3.0"`).
+pub fn parse_replaygain_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_unit = trimmed
+        .strip_suffix("dB")
+        .or_else(|| trimmed.strip_suffix("DB"))
+        .or_else(|| trimmed.strip_suffix("db"))
+        .or_else(|| trimmed.strip_suffix("Db"))
+        .unwrap_or(trimmed)
+        .trim();
+    let val = without_unit.parse::<f32>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some(val.clamp(-24.0, 24.0))
+}
+
+fn extract_replaygain_from_revision(rev: &MetadataRevision) -> Option<f32> {
+    let mut r128_gain: Option<f32> = None;
+    for tag in rev.tags() {
+        let key = tag.key.trim().to_ascii_uppercase();
+        if key == "REPLAYGAIN_TRACK_GAIN" || key == "TXXX:REPLAYGAIN_TRACK_GAIN" {
+            if let Some(db) = parse_replaygain_db(&tag.value.to_string()) {
+                return Some(db);
+            }
+        } else if key == "R128_TRACK_GAIN" {
+            if let Ok(q78) = tag.value.to_string().trim().parse::<i32>() {
+                // RFC 7845 Q7.8 dB relative to -23 LUFS; shift +5 dB toward ReplayGain -18 LUFS ref.
+                let db = (q78 as f32 / 256.0) + 5.0;
+                if db.is_finite() {
+                    r128_gain = Some(db.clamp(-24.0, 24.0));
+                }
+            }
+        }
+    }
+    r128_gain
+}
+
 impl DecodedStream {
+    /// Opens and probes a local audio file from disk.
     pub fn open_path(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let ext = path.extension().and_then(|s| s.to_str());
+        Self::open_reader(Box::new(file), ext)
+    }
+
+    /// Opens and probes any in-memory or streaming `MediaSource` (WAV, M4A/AAC, FLAC, MP3, OGG, etc.)
+    /// without creating temporary files on disk.
+    ///
+    /// Pass `ext_hint` (such as `Some("m4a")`, `Some("wav")`, `Some("flac")`) when known,
+    /// or `None` to auto-detect from stream headers.
+    pub fn open_reader(source: Box<dyn MediaSource>, ext_hint: Option<&str>) -> Result<Self, String> {
+        let byte_len = source.byte_len().unwrap_or(0);
+        let mss = MediaSourceStream::new(source, Default::default());
 
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-            hint.with_extension(ext);
+        if let Some(ext) = ext_hint {
+            let clean = ext.trim().trim_start_matches('.');
+            if !clean.is_empty() {
+                hint.with_extension(clean);
+            }
         }
 
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        let fmt_opts = FormatOptions {
+            enable_gapless: true,
+            ..FormatOptions::default()
+        };
+        let mut probed = symphonia::default::get_probe()
+            .format(&hint, mss, &fmt_opts, &MetadataOptions::default())
             .map_err(|e| format!("probe failed: {e}"))?;
 
-        let format = probed.format;
+        let mut replaygain_track_gain_db = probed
+            .metadata
+            .get()
+            .and_then(|m| m.current().and_then(extract_replaygain_from_revision));
+
+        let mut format = probed.format;
+        if replaygain_track_gain_db.is_none() {
+            replaygain_track_gain_db = format
+                .metadata()
+                .current()
+                .and_then(extract_replaygain_from_revision);
+        }
+
         let track = format
             .default_track()
+            .or_else(|| {
+                format
+                    .tracks()
+                    .iter()
+                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            })
             .ok_or_else(|| "no playable audio track found".to_string())?;
         let track_id = track.id;
         let params = track.codec_params.clone();
@@ -84,8 +166,8 @@ impl DecodedStream {
             (Some(frames), Some(sr)) if sr > 0 => frames as f64 / sr as f64,
             _ => 0.0,
         };
-        let bitrate_kbps = if duration_secs > 0.5 && file_bytes > 0 {
-            ((file_bytes as f64 * 8.0) / duration_secs / 1000.0).round() as u32
+        let bitrate_kbps = if duration_secs > 0.5 && byte_len > 0 {
+            ((byte_len as f64 * 8.0) / duration_secs / 1000.0).round() as u32
         } else {
             0
         };
@@ -105,10 +187,16 @@ impl DecodedStream {
                 channels,
                 bitrate_kbps,
                 duration_secs,
+                replaygain_track_gain_db,
             },
             sample_buf: None,
             position_secs: 0.0,
         })
+    }
+
+    /// Convenience helper to decode an in-memory byte buffer directly via `Cursor<Vec<u8>>`.
+    pub fn open_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Self, String> {
+        Self::open_reader(Box::new(Cursor::new(bytes)), ext_hint)
     }
 
     pub fn seek_secs(&mut self, secs: f64) -> Result<(), String> {
@@ -158,16 +246,20 @@ impl DecodedStream {
 
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
+                    let frames = decoded.frames();
+                    if frames == 0 {
+                        continue;
+                    }
                     let spec = *decoded.spec();
                     let ch = spec.channels.count().max(1);
-                    let frames = decoded.frames();
                     let need_alloc = self
                         .sample_buf
                         .as_ref()
                         .map(|b| b.capacity() < frames * ch)
                         .unwrap_or(true);
                     if need_alloc {
-                        self.sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                        self.sample_buf =
+                            Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
                     }
                     let buf = self.sample_buf.as_mut().unwrap();
                     buf.copy_interleaved_ref(decoded);
