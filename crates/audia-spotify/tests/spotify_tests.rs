@@ -10,9 +10,10 @@ use audia_spotify::oauth::{
     pkce_code_challenge, wait_for_callback_code, CallbackParseResult, OAuthError,
 };
 use audia_spotify::{
-    encode_query_component, extract_radio_track_uris, parse_devices_json, parse_playlists_json,
-    parse_retry_after_secs, parse_search_tracks_json, parse_track_wrapper_page_json,
-    quality_to_bitrate_kbps, SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
+    encode_query_component, extract_radio_track_uris, extract_spotify_uris,
+    parse_connect_cluster_json, parse_devices_json, parse_playlists_json, parse_retry_after_secs,
+    parse_search_tracks_json, parse_track_wrapper_page_json, quality_to_bitrate_kbps,
+    SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
 };
 
 #[test]
@@ -342,4 +343,60 @@ fn oauth_loopback_listener_supports_cancel_timeout_port_conflict_and_favicon_ski
         .expect("receive OAuth code");
     client.join().unwrap();
     assert_eq!(code, "my_auth_code");
+}
+
+#[test]
+fn spclient_uri_extraction_and_connect_cluster_parsing() {
+    // Raw protobuf-like bytes containing duplicate playlist URIs, track URIs, and short junk
+    let raw = b"\x0a\x28spotify:playlist:37i9dQZF1DXcBWIGoYBM5M\x12\x00spotify:playlist:short\x0a\x28spotify:playlist:37i9dQZF1DXcBWIGoYBM5M\x0a\x28spotify:playlist:5ABHKGoOzxkaa28ttQV9sE\x0a\x25spotify:track:4cOdK2wGLETKBW3PvgPWqT";
+    let playlists = extract_spotify_uris(raw, "playlist", 10);
+    assert_eq!(
+        playlists,
+        vec![
+            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".to_string(),
+            "spotify:playlist:5ABHKGoOzxkaa28ttQV9sE".to_string(),
+        ]
+    );
+    let tracks = extract_spotify_uris(raw, "track", 10);
+    assert_eq!(
+        tracks,
+        vec!["spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()]
+    );
+
+    // Connect cluster JSON from /connect-state/v1/cluster
+    let cluster = r#"{
+        "active_device_id": "dev_avr",
+        "devices": {
+            "dev_audia": {
+                "device_id": "dev_audia",
+                "name": "Audia",
+                "device_type": "COMPUTER",
+                "volume": 32768,
+                "can_play": true
+            },
+            "dev_avr": {
+                "device_id": "dev_avr",
+                "name": "HiFi DAC",
+                "device_type": "AVR",
+                "volume": 65535,
+                "can_play": true
+            },
+            "dev_hidden": {
+                "device_id": "dev_hidden",
+                "name": "NoPlay",
+                "device_type": "CAST",
+                "can_play": false
+            }
+        }
+    }"#;
+    let (devices, active_id) = parse_connect_cluster_json(cluster).expect("parse cluster");
+    assert_eq!(active_id.as_deref(), Some("dev_avr"));
+    assert_eq!(devices.len(), 2);
+    // Active device sorts first
+    assert_eq!(devices[0].id, "dev_avr");
+    assert!(devices[0].is_active);
+    assert_eq!(devices[0].volume_percent, Some(100));
+    assert_eq!(devices[1].id, "dev_audia");
+    assert!(!devices[1].is_active);
+    assert_eq!(devices[1].volume_percent, Some(50));
 }

@@ -5,11 +5,11 @@
 //!   with local credential caching and pre-flight port checks
 //! - Native Ogg Vorbis playback (320 / 160 / 96 kbps) piped directly through `audia-audio`'s
 //!   10-band biquad EQ and live FFT spectrum/oscilloscope analyzer
-//! - Spotify Connect receiver (`Spirc`) named "Audia" plus Connect device discovery & transfer
-//!   so Audia can act as a lightweight remote for external lossless Spotify Connect devices
-//! - Live Jam / Connect state mirroring (shuffle, repeat, autoplay, active controller client)
-//! - Library browsing with pagination (Playlists, Liked Songs, Recently Played), Search,
-//!   Track Radio, and Autoplay context resolution with bounded 429/5xx HTTP retries
+//! - Native first-party `spclient` (`login5` + `client-token` + `librespot-metadata`) for
+//!   Playlists, Playlist Tracks, Liked Songs, Recently Played, Search, Track Radio, Autoplay,
+//!   and Connect device discovery/transfer (no third-party Web API rate-limit bottlenecks)
+//! - Spotify Connect receiver (`Spirc`) named "Audia" plus live Jam/Connect state mirroring
+//! - Push-based snapshot notification channel so UI updates immediately without idle polling
 
 pub mod oauth;
 pub mod web_api;
@@ -30,7 +30,7 @@ use librespot_core::config::{DeviceType, SessionConfig};
 use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
 use librespot_metadata::audio::UniqueFields;
-use librespot_metadata::{Metadata, Track as MetaTrack};
+use librespot_metadata::{Metadata, Playlist as MetaPlaylist, Track as MetaTrack};
 use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
 use librespot_playback::config::{Bitrate, PlayerConfig};
 use librespot_playback::convert::Converter;
@@ -40,12 +40,14 @@ use librespot_playback::player::{Player, PlayerEvent};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
 use reqwest::Method;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::task::JoinSet;
 
 pub use oauth::{encode_query_component, OAuthError, DEFAULT_OAUTH_TIMEOUT};
 pub use web_api::{
-    extract_radio_track_uris, parse_devices_json, parse_playlists_json, parse_retry_after_secs,
-    parse_search_tracks_json, parse_track_wrapper_page_json, SpotifyDevice,
+    extract_radio_track_uris, extract_spotify_uris, parse_connect_cluster_json, parse_devices_json,
+    parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
+    parse_track_wrapper_page_json, SpotifyDevice,
 };
 
 const OAUTH_SCOPES: &[&str] = &[
@@ -68,12 +70,12 @@ const OAUTH_SCOPES: &[&str] = &[
     "user-top-read",
 ];
 
-const WEB_API_SCOPES: &str =
-    "playlist-read-private,playlist-read-collaborative,user-library-read,user-read-recently-played,user-top-read,user-read-playback-state,user-modify-playback-state";
-
-const MAX_API_RETRIES: usize = 3;
-const MAX_PLAYLIST_PAGES: usize = 4;
-const MAX_TRACK_PAGES: usize = 3;
+const MAX_PLAYLIST_COUNT: usize = 80;
+const MAX_PLAYLIST_TRACKS: usize = 80;
+const MAX_LIKED_TRACKS: usize = 60;
+const MAX_SEARCH_TRACKS: usize = 25;
+const MAX_RECENT_TRACKS: usize = 25;
+const METADATA_CONCURRENCY: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotifyAuthState {
@@ -186,9 +188,20 @@ enum SpotifyCmd {
     Shutdown,
 }
 
+fn mutate_snap<F>(snap: &Arc<Mutex<SpotifySnapshot>>, notify: &watch::Sender<u64>, f: F)
+where
+    F: FnOnce(&mut SpotifySnapshot),
+{
+    if let Ok(mut guard) = snap.lock() {
+        f(&mut guard);
+    }
+    notify.send_modify(|seq| *seq = seq.wrapping_add(1));
+}
+
 pub struct SpotifyManager {
     tx: UnboundedSender<SpotifyCmd>,
     snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
     oauth_cancel: Arc<AtomicBool>,
 }
 
@@ -196,8 +209,10 @@ impl SpotifyManager {
     pub fn start(audio_bus: SharedAudioBus) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let snap = Arc::new(Mutex::new(SpotifySnapshot::default()));
+        let (update_tx, _update_rx) = watch::channel(0u64);
         let oauth_cancel = Arc::new(AtomicBool::new(false));
         let snap_clone = Arc::clone(&snap);
+        let update_clone = update_tx.clone();
         let cancel_clone = Arc::clone(&oauth_cancel);
 
         thread::Builder::new()
@@ -208,17 +223,30 @@ impl SpotifyManager {
                     .enable_all()
                     .build()
                     .expect("spotify tokio runtime");
-                rt.block_on(run_spotify_worker(rx, snap_clone, audio_bus, cancel_clone));
+                rt.block_on(run_spotify_worker(
+                    rx,
+                    snap_clone,
+                    update_clone,
+                    audio_bus,
+                    cancel_clone,
+                ));
             })
             .expect("spawn spotify worker");
 
         let mgr = Self {
             tx,
             snap,
+            update_tx,
             oauth_cancel,
         };
         mgr.try_auto_sign_in();
         mgr
+    }
+
+    /// Returns a reactive watcher that fires whenever `SpotifySnapshot` changes, enabling
+    /// instant UI updates with zero idle polling timers.
+    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
+        self.update_tx.subscribe()
     }
 
     pub fn snapshot(&self) -> SpotifySnapshot {
@@ -234,6 +262,11 @@ impl SpotifyManager {
     }
 
     pub fn sign_in_oauth_with_timeout(&self, timeout: Duration) {
+        mutate_snap(&self.snap, &self.update_tx, |s| {
+            s.auth = SpotifyAuthState::WaitingForBrowser;
+            s.busy_message =
+                Some("Opening browser for Spotify sign-in (or click Cancel)...".to_string());
+        });
         let _ = self.tx.send(SpotifyCmd::SignInOAuth { timeout });
     }
 
@@ -294,9 +327,9 @@ impl SpotifyManager {
     }
 
     pub fn set_autoplay(&self, enabled: bool) {
-        if let Ok(mut s) = self.snap.lock() {
+        mutate_snap(&self.snap, &self.update_tx, |s| {
             s.autoplay_enabled = enabled;
-        }
+        });
         let _ = self.tx.send(SpotifyCmd::SetAutoplay(enabled));
     }
 
@@ -307,12 +340,12 @@ impl SpotifyManager {
             .unwrap_or(true)
     }
 
-    /// Queries `/v1/me/player/devices` to populate `SpotifySnapshot::devices`.
+    /// Queries native `spclient` `/connect-state/v1/cluster` to populate `SpotifySnapshot::devices`.
     pub fn load_devices(&self) {
         let _ = self.tx.send(SpotifyCmd::LoadDevices);
     }
 
-    /// Transfers Spotify playback to `device_id` via `PUT /v1/me/player`.
+    /// Transfers Spotify playback to `device_id` via native `spclient.transfer`.
     /// Works for routing back to `"Audia"` or to an external lossless Spotify Connect device.
     pub fn transfer_playback(&self, device_id: String) {
         let _ = self.tx.send(SpotifyCmd::TransferPlayback(device_id));
@@ -460,34 +493,11 @@ struct LiveSpotify {
     session: Session,
     player: Arc<Player>,
     spirc: Option<Spirc>,
-    oauth_token: Option<(String, Instant)>,
-    http: reqwest::Client,
     local_device_id: String,
     external_target_device_id: Arc<Mutex<Option<String>>>,
 }
 
 impl LiveSpotify {
-    async fn bearer_token(&mut self) -> Result<String, String> {
-        if let Some((ref tok, exp)) = self.oauth_token {
-            if Instant::now() + Duration::from_secs(60) < exp {
-                return Ok(tok.clone());
-            }
-        }
-        let tok = self
-            .session
-            .token_provider()
-            .get_token(WEB_API_SCOPES)
-            .await
-            .map_err(|e| format!("Spotify token refresh failed: {e}"))?;
-        let exp = Instant::now() + tok.expires_in;
-        self.oauth_token = Some((tok.access_token.clone(), exp));
-        Ok(tok.access_token)
-    }
-
-    fn invalidate_bearer_token(&mut self) {
-        self.oauth_token = None;
-    }
-
     fn active_external_device(&self) -> Option<String> {
         self.external_target_device_id
             .lock()
@@ -499,6 +509,24 @@ impl LiveSpotify {
         if let Ok(mut g) = self.external_target_device_id.lock() {
             *g = target;
         }
+    }
+
+    async fn send_connect_command(
+        &self,
+        target_device_id: &str,
+        command: serde_json::Value,
+    ) -> Result<(), String> {
+        let ep = format!(
+            "/connect-state/v1/player/command/from/{}/to/{}",
+            self.local_device_id, target_device_id
+        );
+        let body = serde_json::json!({ "command": command }).to_string();
+        self.session
+            .spclient()
+            .request_as_json(&Method::POST, &ep, None, Some(&body))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Connect command failed: {e}"))
     }
 
     async fn shutdown(self) {
@@ -551,11 +579,11 @@ fn non_empty_opt(s: String) -> Option<String> {
 
 async fn establish_session(
     creds: Credentials,
-    oauth_token: Option<(String, Instant)>,
     bitrate: Bitrate,
     normalisation: bool,
     audio_bus: SharedAudioBus,
     snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
     pos_tracker: Arc<Mutex<PositionTracker>>,
     play_notify: Arc<Notify>,
 ) -> Result<LiveSpotify, String> {
@@ -590,6 +618,7 @@ async fn establish_session(
     // Spawn player event listener updating SpotifySnapshot live
     let mut ev_rx = player.get_player_event_channel();
     let snap_ev = Arc::clone(&snap);
+    let update_ev = update_tx.clone();
     let pos_ev = Arc::clone(&pos_tracker);
     let notify_ev = Arc::clone(&play_notify);
     let ext_ev = Arc::clone(&external_target_device_id);
@@ -613,7 +642,7 @@ async fn establish_session(
                             album.clone().unwrap_or_default(),
                         ),
                     };
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.now_playing = Some(SpotifyNowPlaying {
                             uri: audio_item.uri.clone(),
                             title: audio_item.name.clone(),
@@ -621,10 +650,9 @@ async fn establish_session(
                             album,
                             duration_secs: audio_item.duration_ms as f64 / 1000.0,
                         });
-                    }
+                    });
                 }
                 PlayerEvent::Playing { position_ms, .. } => {
-                    // Local player started playing: Audia is now the active Connect playback target.
                     if let Ok(mut ext) = ext_ev.lock() {
                         *ext = None;
                     }
@@ -632,12 +660,12 @@ async fn establish_session(
                     if let Ok(mut p) = pos_ev.lock() {
                         p.set(true, secs);
                     }
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.play_state = PlayState::Playing;
                         s.position_secs = secs;
                         s.active_device_id = Some(local_id_ev.clone());
                         s.active_device_name = Some("Audia".to_string());
-                    }
+                    });
                     notify_ev.notify_one();
                 }
                 PlayerEvent::Paused { position_ms, .. } => {
@@ -645,19 +673,19 @@ async fn establish_session(
                     if let Ok(mut p) = pos_ev.lock() {
                         p.set(false, secs);
                     }
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.play_state = PlayState::Paused;
                         s.position_secs = secs;
-                    }
+                    });
                 }
                 PlayerEvent::Stopped { .. } => {
                     if let Ok(mut p) = pos_ev.lock() {
                         p.set(false, 0.0);
                     }
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.play_state = PlayState::Stopped;
                         s.position_secs = 0.0;
-                    }
+                    });
                 }
                 PlayerEvent::Seeked { position_ms, .. }
                 | PlayerEvent::PositionCorrection { position_ms, .. } => {
@@ -666,40 +694,40 @@ async fn establish_session(
                         let playing = p.playing;
                         p.set(playing, secs);
                     }
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.position_secs = secs;
-                    }
+                    });
                 }
                 PlayerEvent::EndOfTrack { .. } => {
                     finish_seq = finish_seq.wrapping_add(1);
                     if let Ok(mut p) = pos_ev.lock() {
                         p.set(false, 0.0);
                     }
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.play_state = PlayState::Stopped;
                         s.track_finished_seq = finish_seq;
-                    }
+                    });
                 }
                 PlayerEvent::Unavailable { .. } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.busy_message = Some("Track is unavailable on Spotify.".to_string());
-                    }
+                    });
                 }
                 PlayerEvent::ShuffleChanged { shuffle } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.shuffle = shuffle;
-                    }
+                    });
                 }
                 PlayerEvent::RepeatChanged { context, track } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.repeat_context = context;
                         s.repeat_track = track;
-                    }
+                    });
                 }
                 PlayerEvent::AutoPlayChanged { auto_play } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.autoplay_enabled = auto_play;
-                    }
+                    });
                 }
                 PlayerEvent::SessionClientChanged {
                     client_name,
@@ -707,18 +735,18 @@ async fn establish_session(
                     client_model_name,
                     ..
                 } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.session_client_name = non_empty_opt(client_name);
                         s.session_client_brand = non_empty_opt(client_brand_name);
                         s.session_client_model = non_empty_opt(client_model_name);
-                    }
+                    });
                 }
                 PlayerEvent::SessionDisconnected { .. } => {
-                    if let Ok(mut s) = snap_ev.lock() {
+                    mutate_snap(&snap_ev, &update_ev, |s| {
                         s.session_client_name = None;
                         s.session_client_brand = None;
                         s.session_client_model = None;
-                    }
+                    });
                 }
                 _ => {}
             }
@@ -743,225 +771,48 @@ async fn establish_session(
         }
     };
 
-    if let Ok(mut s) = snap.lock() {
+    mutate_snap(&snap, &update_tx, |s| {
         s.auth = SpotifyAuthState::Connected { username };
+        s.active_device_id = Some(local_device_id.clone());
+        s.active_device_name = Some("Audia".to_string());
         s.busy_message = None;
-    }
-
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
+    });
 
     Ok(LiveSpotify {
         session,
         player,
         spirc,
-        oauth_token,
-        http,
         local_device_id,
         external_target_device_id,
     })
 }
 
-/// Executes a Spotify Web API request with bounded retry on HTTP 429 (`Retry-After`),
-/// transient 5xx, network errors, and a single automatic token refresh on HTTP 401.
-async fn api_request_text_with_retry(
-    live: &mut LiveSpotify,
-    method: Method,
-    url: &str,
-    json_body: Option<&serde_json::Value>,
-) -> Result<String, String> {
-    let mut refreshed_on_401 = false;
+async fn resolve_track_uris_concurrent(
+    session: &Session,
+    uris: &[String],
+    limit: usize,
+) -> Vec<Track> {
+    let sem = Arc::new(Semaphore::new(METADATA_CONCURRENCY));
+    let mut set = JoinSet::new();
 
-    for attempt in 0..=MAX_API_RETRIES {
-        let token = live.bearer_token().await?;
-        let mut req = live.http.request(method.clone(), url).bearer_auth(&token);
-        if let Some(body) = json_body {
-            req = req.json(body);
-        }
-
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    return resp
-                        .text()
-                        .await
-                        .map_err(|e| format!("response read failed: {e}"));
-                }
-
-                if status.as_u16() == 401 && !refreshed_on_401 {
-                    refreshed_on_401 = true;
-                    live.invalidate_bearer_token();
-                    continue;
-                }
-
-                if status.as_u16() == 429 && attempt < MAX_API_RETRIES {
-                    let wait_secs = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_retry_after_secs)
-                        .unwrap_or_else(|| (1u64 << attempt).min(8));
-                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                    continue;
-                }
-
-                if status.is_server_error() && attempt < MAX_API_RETRIES {
-                    let backoff_ms = match attempt {
-                        0 => 300,
-                        1 => 800,
-                        _ => 1600,
-                    };
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    continue;
-                }
-
-                return Err(format!("Spotify API HTTP {status}"));
-            }
-            Err(e) => {
-                if attempt < MAX_API_RETRIES {
-                    let backoff_ms = match attempt {
-                        0 => 300,
-                        1 => 800,
-                        _ => 1600,
-                    };
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    continue;
-                }
-                return Err(format!("request failed: {e}"));
-            }
-        }
-    }
-
-    Err("Spotify API request exhausted retries".to_string())
-}
-
-async fn refresh_playlists_into(live: &mut LiveSpotify, snap: &Arc<Mutex<SpotifySnapshot>>) {
-    let mut all = Vec::new();
-    let mut next_url = Some("https://api.spotify.com/v1/me/playlists?limit=50".to_string());
-
-    for _ in 0..MAX_PLAYLIST_PAGES {
-        let Some(url) = next_url.take() else { break };
-        match api_request_text_with_retry(live, Method::GET, &url, None).await {
-            Ok(raw) => match parse_playlists_json(&raw) {
-                Ok((page_items, next)) => {
-                    all.extend(page_items);
-                    next_url = next;
-                }
-                Err(e) => {
-                    if all.is_empty() {
-                        if let Ok(mut s) = snap.lock() {
-                            s.busy_message = Some(format!("Playlists: {e}"));
-                        }
-                        return;
-                    }
-                    break;
-                }
-            },
-            Err(e) => {
-                if all.is_empty() {
-                    if let Ok(mut s) = snap.lock() {
-                        s.busy_message = Some(format!("Playlists: {e}"));
-                    }
-                    return;
-                }
-                break;
-            }
-        }
-    }
-
-    if let Ok(mut s) = snap.lock() {
-        s.playlists = all;
-        s.busy_message = None;
-    }
-}
-
-async fn refresh_devices_into(live: &mut LiveSpotify, snap: &Arc<Mutex<SpotifySnapshot>>) {
-    match api_request_text_with_retry(
-        live,
-        Method::GET,
-        "https://api.spotify.com/v1/me/player/devices",
-        None,
-    )
-    .await
-    {
-        Ok(raw) => match parse_devices_json(&raw) {
-            Ok(devices) => {
-                let active = devices.iter().find(|d| d.is_active);
-                let active_id = active.map(|d| d.id.clone());
-                let active_name = active.map(|d| d.name.clone());
-
-                if let Some(d) = active {
-                    if d.id == live.local_device_id || d.name.eq_ignore_ascii_case("Audia") {
-                        live.set_external_device(None);
-                    } else {
-                        live.set_external_device(Some(d.id.clone()));
-                    }
-                }
-
-                if let Ok(mut s) = snap.lock() {
-                    s.devices = devices;
-                    if active_id.is_some() {
-                        s.active_device_id = active_id;
-                        s.active_device_name = active_name;
-                    }
-                    s.busy_message = None;
-                }
-            }
-            Err(e) => {
-                if let Ok(mut s) = snap.lock() {
-                    s.busy_message = Some(format!("Devices: {e}"));
-                }
-            }
-        },
-        Err(e) => {
-            if let Ok(mut s) = snap.lock() {
-                s.busy_message = Some(format!("Devices: {e}"));
-            }
-        }
-    }
-}
-
-async fn fetch_paginated_track_wrappers(
-    live: &mut LiveSpotify,
-    first_url: &str,
-    max_pages: usize,
-) -> Result<Vec<Track>, String> {
-    let mut all = Vec::new();
-    let mut next_url = Some(first_url.to_string());
-    for _ in 0..max_pages {
-        let Some(url) = next_url.take() else { break };
-        let raw = match api_request_text_with_retry(live, Method::GET, &url, None).await {
-            Ok(r) => r,
-            Err(e) => {
-                if all.is_empty() {
-                    return Err(e);
-                }
-                break;
-            }
-        };
-        let (items, next) = parse_track_wrapper_page_json(&raw)?;
-        all.extend(items);
-        next_url = next;
-    }
-    Ok(all)
-}
-
-async fn resolve_track_uris(session: &Session, uris: &[String], limit: usize) -> Vec<Track> {
-    let mut tracks = Vec::with_capacity(uris.len().min(limit));
-    for u in uris.iter().take(limit) {
-        if let Ok(sp_uri) = SpotifyUri::from_uri(u) {
-            if let Ok(mt) = MetaTrack::get(session, &sp_uri).await {
-                let artist_names = mt
-                    .artists_with_role
-                    .0
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                tracks.push(Track {
+    for (idx, uri) in uris.iter().take(limit).enumerate() {
+        let sess = session.clone();
+        let u = uri.clone();
+        let permit_sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok()?;
+            let sp_uri = SpotifyUri::from_uri(&u).ok()?;
+            let mt = MetaTrack::get(&sess, &sp_uri).await.ok()?;
+            let artist_names = mt
+                .artists_with_role
+                .0
+                .iter()
+                .map(|a| a.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some((
+                idx,
+                Track {
                     id: u.clone(),
                     title: mt.name,
                     artist: artist_names,
@@ -970,13 +821,162 @@ async fn resolve_track_uris(session: &Session, uris: &[String], limit: usize) ->
                     provider: ProviderId::Spotify,
                     source: TrackSource::RemoteUri {
                         provider: ProviderId::Spotify,
-                        uri: u.clone(),
+                        uri: u,
                     },
-                });
-            }
+                },
+            ))
+        });
+    }
+
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(item)) = res {
+            indexed.push(item);
         }
     }
-    tracks
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, tr)| tr).collect()
+}
+
+async fn refresh_playlists_into(
+    live: &LiveSpotify,
+    snap: &Arc<Mutex<SpotifySnapshot>>,
+    update_tx: &watch::Sender<u64>,
+) {
+    let bytes = match live
+        .session
+        .spclient()
+        .get_rootlist(0, Some(MAX_PLAYLIST_COUNT))
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            mutate_snap(snap, update_tx, |s| {
+                s.busy_message = Some(format!("Playlists load failed: {e}"));
+            });
+            return;
+        }
+    };
+
+    let uris = extract_spotify_uris(&bytes, "playlist", MAX_PLAYLIST_COUNT);
+    if uris.is_empty() {
+        mutate_snap(snap, update_tx, |s| {
+            s.playlists.clear();
+            s.busy_message = None;
+        });
+        return;
+    }
+
+    let sem = Arc::new(Semaphore::new(METADATA_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for (idx, uri) in uris.into_iter().enumerate() {
+        let sess = live.session.clone();
+        let permit_sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok()?;
+            let sp_uri = SpotifyUri::from_uri(&uri).ok()?;
+            let pl = MetaPlaylist::get(&sess, &sp_uri).await.ok()?;
+            let id = pl.id.to_id().ok().unwrap_or_else(|| {
+                uri.strip_prefix("spotify:playlist:")
+                    .unwrap_or(&uri)
+                    .to_string()
+            });
+            let owner = match &pl.id {
+                SpotifyUri::Playlist { user: Some(u), .. } if !u.trim().is_empty() => u.clone(),
+                _ => "Spotify".to_string(),
+            };
+            let name = {
+                let raw = pl.name().trim();
+                if raw.is_empty() {
+                    "Untitled Playlist".to_string()
+                } else {
+                    raw.to_string()
+                }
+            };
+            Some((
+                idx,
+                SpotifyPlaylistSummary {
+                    id,
+                    name,
+                    owner,
+                    track_count: pl.length.max(0) as u32,
+                },
+            ))
+        });
+    }
+
+    let mut resolved = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(item)) = res {
+            resolved.push(item);
+        }
+    }
+    resolved.sort_by_key(|(idx, _)| *idx);
+    let playlists: Vec<SpotifyPlaylistSummary> = resolved.into_iter().map(|(_, p)| p).collect();
+
+    mutate_snap(snap, update_tx, |s| {
+        s.playlists = playlists;
+        s.busy_message = None;
+    });
+}
+
+async fn refresh_devices_into(
+    live: &LiveSpotify,
+    snap: &Arc<Mutex<SpotifySnapshot>>,
+    update_tx: &watch::Sender<u64>,
+) {
+    match live
+        .session
+        .spclient()
+        .request_as_json(&Method::GET, "/connect-state/v1/cluster", None, None)
+        .await
+    {
+        Ok(bytes) => {
+            let raw = String::from_utf8_lossy(&bytes);
+            match parse_connect_cluster_json(&raw) {
+                Ok((devices, active_id)) => {
+                    let active_name = active_id.as_ref().and_then(|aid| {
+                        devices
+                            .iter()
+                            .find(|d| &d.id == aid)
+                            .map(|d| d.name.clone())
+                    });
+
+                    if let Some(ref aid) = active_id {
+                        let is_local = aid == &live.local_device_id
+                            || active_name
+                                .as_deref()
+                                .map(|n| n.eq_ignore_ascii_case("Audia"))
+                                .unwrap_or(false);
+                        if is_local {
+                            live.set_external_device(None);
+                        } else {
+                            live.set_external_device(Some(aid.clone()));
+                        }
+                    }
+
+                    mutate_snap(snap, update_tx, |s| {
+                        s.devices = devices;
+                        if active_id.is_some() {
+                            s.active_device_id = active_id;
+                            s.active_device_name = active_name;
+                        }
+                        s.busy_message = None;
+                    });
+                }
+                Err(e) => {
+                    mutate_snap(snap, update_tx, |s| {
+                        s.busy_message = Some(format!("Devices: {e}"));
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            mutate_snap(snap, update_tx, |s| {
+                s.busy_message = Some(format!("Devices: {e}"));
+            });
+        }
+    }
 }
 
 async fn resolve_autoplay_uris(
@@ -1012,7 +1012,6 @@ async fn resolve_autoplay_uris(
             }
         }
         Err(e) => {
-            // Fall back to track radio when autoplay context is unavailable for a standalone track.
             if let Ok(seed_uri) = SpotifyUri::from_uri(context_uri) {
                 if let Ok(bytes) = session.spclient().get_radio_for_track(&seed_uri).await {
                     let radio = extract_radio_track_uris(&bytes, Some(context_uri), limit);
@@ -1036,9 +1035,50 @@ async fn resolve_autoplay_uris(
     Ok(collected)
 }
 
+async fn load_liked_tracks_into(
+    live: &LiveSpotify,
+    snap: &Arc<Mutex<SpotifySnapshot>>,
+    update_tx: &watch::Sender<u64>,
+) {
+    let user = live.session.username();
+    let col_uri = format!("spotify:user:{user}:collection");
+    match live.session.spclient().get_context(&col_uri).await {
+        Ok(ctx) => {
+            let mut uris = Vec::new();
+            let mut seen = HashSet::new();
+            for page in &ctx.pages {
+                for tr in &page.tracks {
+                    let u = tr.uri();
+                    if u.starts_with("spotify:track:") && seen.insert(u.to_string()) {
+                        uris.push(u.to_string());
+                        if uris.len() >= MAX_LIKED_TRACKS {
+                            break;
+                        }
+                    }
+                }
+                if uris.len() >= MAX_LIKED_TRACKS {
+                    break;
+                }
+            }
+            let tracks = resolve_track_uris_concurrent(&live.session, &uris, MAX_LIKED_TRACKS).await;
+            mutate_snap(snap, update_tx, |s| {
+                s.active_tracks_label = "Liked Songs".to_string();
+                s.active_tracks = tracks;
+                s.busy_message = None;
+            });
+        }
+        Err(e) => {
+            mutate_snap(snap, update_tx, |s| {
+                s.busy_message = Some(format!("Liked Songs failed: {e}"));
+            });
+        }
+    }
+}
+
 async fn run_spotify_worker(
     mut rx: UnboundedReceiver<SpotifyCmd>,
     snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
     audio_bus: SharedAudioBus,
     oauth_cancel: Arc<AtomicBool>,
 ) {
@@ -1063,9 +1103,9 @@ async fn run_spotify_worker(
                 if let Ok(p) = pos_tracker.lock() {
                     if p.playing {
                         let secs = p.current_secs();
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.position_secs = secs;
-                        }
+                        });
                     }
                 }
             }
@@ -1080,52 +1120,53 @@ async fn run_spotify_worker(
 
                 match oauth_res {
                     Ok(token) => {
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.auth = SpotifyAuthState::Connecting;
                             s.busy_message = Some("Connecting Spotify session...".to_string());
-                        }
+                        });
                         let creds = Credentials::with_access_token(&token.access_token);
                         let (br, kbps) = quality_to_bitrate(active_tier);
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.bitrate_kbps = kbps;
-                        }
+                        });
                         match establish_session(
                             creds,
-                            Some((token.access_token, token.expires_at)),
                             br,
                             normalize_enabled,
                             audio_bus.clone(),
                             Arc::clone(&snap),
+                            update_tx.clone(),
                             Arc::clone(&pos_tracker),
                             Arc::clone(&play_notify),
                         )
                         .await
                         {
-                            Ok(mut l) => {
-                                refresh_playlists_into(&mut l, &snap).await;
-                                refresh_devices_into(&mut l, &snap).await;
+                            Ok(l) => {
+                                refresh_playlists_into(&l, &snap, &update_tx).await;
+                                load_liked_tracks_into(&l, &snap, &update_tx).await;
+                                refresh_devices_into(&l, &snap, &update_tx).await;
                                 live = Some(l);
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.auth = SpotifyAuthState::Error(e.clone());
                                     s.busy_message = Some(e);
-                                }
+                                });
                             }
                         }
                     }
                     Err(OAuthError::Cancelled) => {
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.auth = SpotifyAuthState::SignedOut;
                             s.busy_message = Some("Spotify sign-in cancelled.".to_string());
-                        }
+                        });
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.auth = SpotifyAuthState::Error(msg.clone());
                             s.busy_message = Some(msg);
-                        }
+                        });
                     }
                 }
             }
@@ -1150,45 +1191,43 @@ async fn run_spotify_worker(
                         let dir = cache_dir();
                         if let Ok(cache) = Cache::new(Some(dir), None, None, None) {
                             if let Some(creds) = cache.credentials() {
-                                if let Ok(mut s) = snap.lock() {
-                                    s.auth = SpotifyAuthState::Connecting;
-                                    s.busy_message = Some("Reconnecting to Spotify...".to_string());
-                                }
                                 let (br, kbps) = quality_to_bitrate(active_tier);
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.auth = SpotifyAuthState::Connecting;
                                     s.bitrate_kbps = kbps;
-                                }
+                                    s.busy_message = Some("Reconnecting to Spotify...".to_string());
+                                });
                                 match establish_session(
                                     creds,
-                                    None,
                                     br,
                                     normalize_enabled,
                                     audio_bus.clone(),
                                     Arc::clone(&snap),
+                                    update_tx.clone(),
                                     Arc::clone(&pos_tracker),
                                     Arc::clone(&play_notify),
                                 )
                                 .await
                                 {
-                                    Ok(mut l) => {
-                                        refresh_playlists_into(&mut l, &snap).await;
-                                        refresh_devices_into(&mut l, &snap).await;
+                                    Ok(l) => {
+                                        refresh_playlists_into(&l, &snap, &update_tx).await;
+                                        load_liked_tracks_into(&l, &snap, &update_tx).await;
+                                        refresh_devices_into(&l, &snap, &update_tx).await;
                                         live = Some(l);
                                     }
                                     Err(e) => {
-                                        if let Ok(mut s) = snap.lock() {
+                                        mutate_snap(&snap, &update_tx, |s| {
                                             s.auth = SpotifyAuthState::SignedOut;
                                             s.busy_message = Some(format!(
                                                 "Cached login expired ({e}) - click Sign In."
                                             ));
-                                        }
+                                        });
                                     }
                                 }
                             }
                         }
                     }
                     SpotifyCmd::SignInOAuth { timeout } => {
-                        // Cancel any prior in-flight login attempt and give it a brief beat to drop its socket.
                         if let Some(prev_cancel) = active_oauth_cancel.take() {
                             prev_cancel.store(true, Ordering::Relaxed);
                             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1205,21 +1244,19 @@ async fn run_spotify_worker(
                         let attempt_cancel = Arc::new(AtomicBool::new(false));
                         active_oauth_cancel = Some(Arc::clone(&attempt_cancel));
 
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.auth = SpotifyAuthState::WaitingForBrowser;
                             s.busy_message = Some(
                                 "Complete Spotify login in your browser (or click Cancel)...".to_string(),
                             );
-                        }
+                        });
 
                         let client_id = SessionConfig::default().client_id;
                         let done_tx = oauth_done_tx.clone();
                         let shared_cancel = Arc::clone(&oauth_cancel);
                         let task_cancel = Arc::clone(&attempt_cancel);
 
-                        // Spawn non-blocking OAuth flow so CancelSignIn and Shutdown work immediately.
                         tokio::spawn(async move {
-                            // Propagate manager-level cancel_sign_in() into this attempt's flag.
                             let bridge_cancel = Arc::clone(&task_cancel);
                             let bridge_shared = Arc::clone(&shared_cancel);
                             let bridge = tokio::spawn(async move {
@@ -1250,12 +1287,12 @@ async fn run_spotify_worker(
                             c.store(true, Ordering::Relaxed);
                         }
                         active_oauth_id = None;
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             if matches!(s.auth, SpotifyAuthState::WaitingForBrowser) {
                                 s.auth = SpotifyAuthState::SignedOut;
                                 s.busy_message = Some("Spotify sign-in cancelled.".to_string());
                             }
-                        }
+                        });
                     }
                     SpotifyCmd::SignOut => {
                         oauth_cancel.store(true, Ordering::Relaxed);
@@ -1270,25 +1307,26 @@ async fn run_spotify_worker(
                         if let Ok(mut p) = pos_tracker.lock() {
                             p.set(false, 0.0);
                         }
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             *s = SpotifySnapshot::default();
                             s.busy_message = Some("Signed out of Spotify.".to_string());
-                        }
+                        });
                     }
                     SpotifyCmd::PlayUri(uri) => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/play?device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let body = serde_json::json!({ "uris": [uri] });
-                            if let Err(e) =
-                                api_request_text_with_retry(l, Method::PUT, &url, Some(&body)).await
-                            {
-                                if let Ok(mut s) = snap.lock() {
-                                    s.busy_message = Some(format!("Remote play failed: {e}"));
+                            let cmd = serde_json::json!({
+                                "endpoint": "play",
+                                "context": {
+                                    "uri": uri,
+                                    "url": format!("context://{uri}"),
+                                    "pages": [{ "tracks": [{ "uri": uri }] }]
                                 }
+                            });
+                            if let Err(e) = l.send_connect_command(&ext_id, cmd).await {
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.busy_message = Some(format!("Remote play failed: {e}"));
+                                });
                             }
                             continue;
                         }
@@ -1297,32 +1335,28 @@ async fn run_spotify_worker(
                                 l.player.load(track_uri, true, 0);
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Invalid Spotify URI: {e}"));
-                                }
+                                });
                             }
                         }
                     }
                     SpotifyCmd::Play => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/play?device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let _ = api_request_text_with_retry(l, Method::PUT, &url, None).await;
+                            let _ = l
+                                .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "resume" }))
+                                .await;
                         } else {
                             l.player.play();
                         }
                     }
                     SpotifyCmd::Pause => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/pause?device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let _ = api_request_text_with_retry(l, Method::PUT, &url, None).await;
+                            let _ = l
+                                .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "pause" }))
+                                .await;
                         }
                         l.player.pause();
                     }
@@ -1332,37 +1366,40 @@ async fn run_spotify_worker(
                         }
                     }
                     SpotifyCmd::SeekMs(ms) => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/seek?position_ms={ms}&device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let _ = api_request_text_with_retry(l, Method::PUT, &url, None).await;
+                            let _ = l
+                                .send_connect_command(
+                                    &ext_id,
+                                    serde_json::json!({ "endpoint": "seek_to", "value": ms }),
+                                )
+                                .await;
                         } else {
                             l.player.seek(ms);
                         }
                     }
                     SpotifyCmd::NextConnect => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/next?device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let _ = api_request_text_with_retry(l, Method::POST, &url, None).await;
+                            let _ = l
+                                .send_connect_command(
+                                    &ext_id,
+                                    serde_json::json!({ "endpoint": "skip_next" }),
+                                )
+                                .await;
                         } else if let Some(spirc) = l.spirc.as_ref() {
                             let _ = spirc.next();
                         }
                     }
                     SpotifyCmd::PrevConnect => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         if let Some(ext_id) = l.active_external_device() {
-                            let url = format!(
-                                "https://api.spotify.com/v1/me/player/previous?device_id={}",
-                                encode_query_component(&ext_id)
-                            );
-                            let _ = api_request_text_with_retry(l, Method::POST, &url, None).await;
+                            let _ = l
+                                .send_connect_command(
+                                    &ext_id,
+                                    serde_json::json!({ "endpoint": "skip_prev" }),
+                                )
+                                .await;
                         } else if let Some(spirc) = l.spirc.as_ref() {
                             let _ = spirc.prev();
                         }
@@ -1371,76 +1408,66 @@ async fn run_spotify_worker(
                         let (prev_br, _) = quality_to_bitrate(active_tier);
                         active_tier = tier;
                         let (br, kbps) = quality_to_bitrate(tier);
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.bitrate_kbps = kbps;
-                        }
+                        });
                         if prev_br == br {
                             continue;
                         }
                         if let Some(old) = live.take() {
-                            let saved_tok = old.oauth_token.clone();
                             if let Ok(mut p) = pos_tracker.lock() {
                                 p.set(false, 0.0);
                             }
-                            if let Ok(mut s) = snap.lock() {
+                            mutate_snap(&snap, &update_tx, |s| {
                                 s.auth = SpotifyAuthState::Connecting;
                                 s.play_state = PlayState::Stopped;
                                 s.busy_message =
                                     Some(format!("Switching Spotify quality to {kbps} kbps..."));
-                            }
+                            });
                             old.shutdown().await;
 
                             let creds = Cache::new(Some(cache_dir()), None, None, None)
                                 .ok()
-                                .and_then(|cache| cache.credentials())
-                                .or_else(|| {
-                                    saved_tok.as_ref().and_then(|(tok, exp)| {
-                                        if Instant::now() < *exp {
-                                            Some(Credentials::with_access_token(tok))
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                });
+                                .and_then(|cache| cache.credentials());
 
                             match creds {
                                 Some(creds) => {
                                     match establish_session(
                                         creds,
-                                        saved_tok,
                                         br,
                                         normalize_enabled,
                                         audio_bus.clone(),
                                         Arc::clone(&snap),
+                                        update_tx.clone(),
                                         Arc::clone(&pos_tracker),
                                         Arc::clone(&play_notify),
                                     )
                                     .await
                                     {
-                                        Ok(mut new_live) => {
-                                            refresh_devices_into(&mut new_live, &snap).await;
+                                        Ok(new_live) => {
+                                            refresh_devices_into(&new_live, &snap, &update_tx).await;
                                             live = Some(new_live);
                                         }
                                         Err(e) => {
                                             let msg =
                                                 format!("Reconnect failed after quality switch: {e}");
-                                            if let Ok(mut s) = snap.lock() {
+                                            mutate_snap(&snap, &update_tx, |s| {
                                                 s.auth = SpotifyAuthState::Error(msg.clone());
                                                 s.play_state = PlayState::Stopped;
                                                 s.busy_message = Some(msg);
-                                            }
+                                            });
                                         }
                                     }
                                 }
                                 None => {
-                                    if let Ok(mut s) = snap.lock() {
+                                    mutate_snap(&snap, &update_tx, |s| {
                                         s.auth = SpotifyAuthState::SignedOut;
                                         s.play_state = PlayState::Stopped;
                                         s.busy_message = Some(
                                             "Spotify credentials unavailable after quality switch - click Sign In."
                                                 .to_string(),
                                         );
-                                    }
+                                    });
                                 }
                             }
                         }
@@ -1450,40 +1477,50 @@ async fn run_spotify_worker(
                         audio_bus.set_normalize(enabled);
                     }
                     SpotifyCmd::SetShuffle(enabled) => {
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.shuffle = enabled;
-                        }
-                        if let Some(l) = live.as_mut() {
+                        });
+                        if let Some(l) = live.as_ref() {
                             if let Some(ext_id) = l.active_external_device() {
-                                let url = format!(
-                                    "https://api.spotify.com/v1/me/player/shuffle?state={enabled}&device_id={}",
-                                    encode_query_component(&ext_id)
-                                );
-                                let _ = api_request_text_with_retry(l, Method::PUT, &url, None).await;
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({
+                                            "endpoint": "set_shuffling_context",
+                                            "value": enabled
+                                        }),
+                                    )
+                                    .await;
                             } else if let Some(spirc) = l.spirc.as_ref() {
                                 let _ = spirc.shuffle(enabled);
                             }
                         }
                     }
                     SpotifyCmd::SetRepeat { context, track } => {
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.repeat_context = context;
                             s.repeat_track = track;
-                        }
-                        if let Some(l) = live.as_mut() {
+                        });
+                        if let Some(l) = live.as_ref() {
                             if let Some(ext_id) = l.active_external_device() {
-                                let state = if track {
-                                    "track"
-                                } else if context {
-                                    "context"
-                                } else {
-                                    "off"
-                                };
-                                let url = format!(
-                                    "https://api.spotify.com/v1/me/player/repeat?state={state}&device_id={}",
-                                    encode_query_component(&ext_id)
-                                );
-                                let _ = api_request_text_with_retry(l, Method::PUT, &url, None).await;
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({
+                                            "endpoint": "set_repeating_context",
+                                            "value": context
+                                        }),
+                                    )
+                                    .await;
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({
+                                            "endpoint": "set_repeating_track",
+                                            "value": track
+                                        }),
+                                    )
+                                    .await;
                             } else if let Some(spirc) = l.spirc.as_ref() {
                                 let _ = spirc.repeat(context);
                                 let _ = spirc.repeat_track(track);
@@ -1491,51 +1528,49 @@ async fn run_spotify_worker(
                         }
                     }
                     SpotifyCmd::SetAutoplay(enabled) => {
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.autoplay_enabled = enabled;
-                        }
+                        });
                     }
                     SpotifyCmd::LoadDevices => {
-                        if let Some(l) = live.as_mut() {
-                            if let Ok(mut s) = snap.lock() {
+                        if let Some(l) = live.as_ref() {
+                            mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Refreshing Connect devices...".to_string());
-                            }
-                            refresh_devices_into(l, &snap).await;
+                            });
+                            refresh_devices_into(l, &snap, &update_tx).await;
                         }
                     }
                     SpotifyCmd::TransferPlayback(device_id) => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         let trimmed = device_id.trim().to_string();
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let target_name = snap
+                        let (from_id, target_name) = snap
                             .lock()
                             .ok()
-                            .and_then(|s| {
-                                s.devices
+                            .map(|s| {
+                                let from = s
+                                    .active_device_id
+                                    .clone()
+                                    .unwrap_or_else(|| l.local_device_id.clone());
+                                let name = s
+                                    .devices
                                     .iter()
                                     .find(|d| d.id == trimmed)
                                     .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| "Connect device".to_string());
+                                (from, name)
                             })
-                            .unwrap_or_else(|| "Connect device".to_string());
+                            .unwrap_or_else(|| {
+                                (l.local_device_id.clone(), "Connect device".to_string())
+                            });
 
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some(format!("Transferring playback to {target_name}..."));
-                        }
-
-                        let body = serde_json::json!({
-                            "device_ids": [&trimmed],
-                            "play": true
                         });
-                        match api_request_text_with_retry(
-                            l,
-                            Method::PUT,
-                            "https://api.spotify.com/v1/me/player",
-                            Some(&body),
-                        )
-                        .await
-                        {
+
+                        match l.session.spclient().transfer(&from_id, &trimmed, None).await {
                             Ok(_) => {
                                 let is_local = trimmed == l.local_device_id
                                     || target_name.eq_ignore_ascii_case("Audia");
@@ -1545,147 +1580,214 @@ async fn run_spotify_worker(
                                     l.player.pause();
                                     l.set_external_device(Some(trimmed.clone()));
                                 }
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.active_device_id = Some(trimmed);
                                     s.active_device_name = Some(target_name);
                                     s.busy_message = None;
-                                }
+                                });
                                 tokio::time::sleep(Duration::from_millis(350)).await;
-                                refresh_devices_into(l, &snap).await;
+                                refresh_devices_into(l, &snap, &update_tx).await;
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Transfer failed: {e}"));
-                                }
+                                });
                             }
                         }
                     }
                     SpotifyCmd::RefreshPlaylists => {
-                        if let Some(l) = live.as_mut() {
-                            if let Ok(mut s) = snap.lock() {
+                        if let Some(l) = live.as_ref() {
+                            mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Loading playlists...".to_string());
-                            }
-                            refresh_playlists_into(l, &snap).await;
+                            });
+                            refresh_playlists_into(l, &snap, &update_tx).await;
                         }
                     }
                     SpotifyCmd::LoadPlaylistTracks { id, name } => {
-                        let Some(l) = live.as_mut() else { continue };
-                        if let Ok(mut s) = snap.lock() {
+                        let Some(l) = live.as_ref() else { continue };
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some(format!("Loading {name}..."));
-                        }
-                        let url = format!(
-                            "https://api.spotify.com/v1/playlists/{}/tracks?limit=100",
-                            encode_query_component(&id)
-                        );
-                        match fetch_paginated_track_wrappers(l, &url, MAX_TRACK_PAGES).await {
-                            Ok(tracks) => {
-                                if let Ok(mut s) = snap.lock() {
+                        });
+                        let full_uri = if id.starts_with("spotify:") {
+                            id
+                        } else {
+                            format!("spotify:playlist:{id}")
+                        };
+                        let Ok(sp_uri) = SpotifyUri::from_uri(&full_uri) else {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Invalid Spotify playlist URI.".to_string());
+                            });
+                            continue;
+                        };
+                        match MetaPlaylist::get(&l.session, &sp_uri).await {
+                            Ok(pl) => {
+                                let uris: Vec<String> = pl
+                                    .tracks()
+                                    .filter_map(|u| match u {
+                                        SpotifyUri::Track { .. } => {
+                                            u.to_id().ok().map(|id| format!("spotify:track:{id}"))
+                                        }
+                                        _ => None,
+                                    })
+                                    .take(MAX_PLAYLIST_TRACKS)
+                                    .collect();
+                                let tracks = resolve_track_uris_concurrent(
+                                    &l.session,
+                                    &uris,
+                                    MAX_PLAYLIST_TRACKS,
+                                )
+                                .await;
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.active_tracks_label = name;
                                     s.active_tracks = tracks;
                                     s.busy_message = None;
-                                }
+                                });
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Playlist load failed: {e}"));
-                                }
+                                });
                             }
                         }
                     }
                     SpotifyCmd::LoadLikedSongs => {
-                        let Some(l) = live.as_mut() else { continue };
-                        if let Ok(mut s) = snap.lock() {
-                            s.busy_message = Some("Loading Liked Songs...".to_string());
-                        }
-                        match fetch_paginated_track_wrappers(
-                            l,
-                            "https://api.spotify.com/v1/me/tracks?limit=50",
-                            MAX_TRACK_PAGES,
-                        )
-                        .await
-                        {
-                            Ok(tracks) => {
-                                if let Ok(mut s) = snap.lock() {
-                                    s.active_tracks_label = "Liked Songs".to_string();
-                                    s.active_tracks = tracks;
-                                    s.busy_message = None;
-                                }
-                            }
-                            Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
-                                    s.busy_message = Some(format!("Liked Songs failed: {e}"));
-                                }
-                            }
+                        if let Some(l) = live.as_ref() {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Loading Liked Songs...".to_string());
+                            });
+                            load_liked_tracks_into(l, &snap, &update_tx).await;
                         }
                     }
                     SpotifyCmd::LoadRecentlyPlayed => {
-                        let Some(l) = live.as_mut() else { continue };
-                        if let Ok(mut s) = snap.lock() {
+                        let Some(l) = live.as_ref() else { continue };
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some("Loading Recently Played...".to_string());
-                        }
-                        match api_request_text_with_retry(
-                            l,
-                            Method::GET,
-                            "https://api.spotify.com/v1/me/player/recently-played?limit=40",
-                            None,
-                        )
-                        .await
-                        .and_then(|raw| parse_track_wrapper_page_json(&raw))
-                        {
-                            Ok((tracks, _)) => {
-                                if let Ok(mut s) = snap.lock() {
+                        });
+                        let user = l.session.username();
+                        let ep = format!(
+                            "/recently-played/v3/user/{user}/recently-played?limit=25&filter=default,collection-new-episodes"
+                        );
+                        match l.session.spclient().request(&Method::GET, &ep, None, None).await {
+                            Ok(bytes) => {
+                                let mut track_uris =
+                                    extract_spotify_uris(&bytes, "track", MAX_RECENT_TRACKS);
+                                let mut seen: HashSet<String> =
+                                    track_uris.iter().cloned().collect();
+
+                                if track_uris.len() < MAX_RECENT_TRACKS {
+                                    let mut ctx_uris = extract_spotify_uris(&bytes, "playlist", 4);
+                                    ctx_uris.extend(extract_spotify_uris(&bytes, "album", 4));
+                                    ctx_uris.extend(extract_spotify_uris(&bytes, "artist", 3));
+
+                                    for ctx_uri in ctx_uris.into_iter().take(5) {
+                                        if track_uris.len() >= MAX_RECENT_TRACKS {
+                                            break;
+                                        }
+                                        if let Ok(ctx) = l.session.spclient().get_context(&ctx_uri).await {
+                                            let mut added_from_ctx = 0usize;
+                                            for page in &ctx.pages {
+                                                for tr in &page.tracks {
+                                                    let u = tr.uri();
+                                                    if u.starts_with("spotify:track:")
+                                                        && seen.insert(u.to_string())
+                                                    {
+                                                        track_uris.push(u.to_string());
+                                                        added_from_ctx += 1;
+                                                        if added_from_ctx >= 5
+                                                            || track_uris.len() >= MAX_RECENT_TRACKS
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if added_from_ctx >= 5
+                                                    || track_uris.len() >= MAX_RECENT_TRACKS
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let tracks = resolve_track_uris_concurrent(
+                                    &l.session,
+                                    &track_uris,
+                                    MAX_RECENT_TRACKS,
+                                )
+                                .await;
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.active_tracks_label = "Recently Played".to_string();
                                     s.active_tracks = tracks;
                                     s.busy_message = None;
-                                }
+                                });
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Recently Played failed: {e}"));
-                                }
+                                });
                             }
                         }
                     }
                     SpotifyCmd::Search(query) => {
-                        let Some(l) = live.as_mut() else { continue };
+                        let Some(l) = live.as_ref() else { continue };
                         let trimmed = query.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some(format!("Searching Spotify: {trimmed}..."));
-                        }
+                        });
                         let encoded = encode_query_component(trimmed);
-                        let url = format!(
-                            "https://api.spotify.com/v1/search?q={encoded}&type=track&limit=30"
-                        );
-                        match api_request_text_with_retry(l, Method::GET, &url, None)
-                            .await
-                            .and_then(|raw| parse_search_tracks_json(&raw))
-                        {
-                            Ok(tracks) => {
-                                if let Ok(mut s) = snap.lock() {
+                        let ctx_uri = format!("spotify:search:{encoded}");
+                        match l.session.spclient().get_context(&ctx_uri).await {
+                            Ok(ctx) => {
+                                let mut uris = Vec::new();
+                                let mut seen = HashSet::new();
+                                for page in &ctx.pages {
+                                    for tr in &page.tracks {
+                                        let u = tr.uri();
+                                        if u.starts_with("spotify:track:")
+                                            && seen.insert(u.to_string())
+                                        {
+                                            uris.push(u.to_string());
+                                            if uris.len() >= MAX_SEARCH_TRACKS {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if uris.len() >= MAX_SEARCH_TRACKS {
+                                        break;
+                                    }
+                                }
+                                let tracks = resolve_track_uris_concurrent(
+                                    &l.session,
+                                    &uris,
+                                    MAX_SEARCH_TRACKS,
+                                )
+                                .await;
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.active_tracks_label = format!("Search: {trimmed}");
                                     s.active_tracks = tracks;
                                     s.busy_message = None;
-                                }
+                                });
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Search failed: {e}"));
-                                }
+                                });
                             }
                         }
                     }
                     SpotifyCmd::StartTrackRadio { uri, title } => {
                         let Some(l) = live.as_ref() else { continue };
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some(format!("Starting Radio for {title}..."));
-                        }
+                        });
                         let Ok(seed_uri) = SpotifyUri::from_uri(&uri) else {
-                            if let Ok(mut s) = snap.lock() {
+                            mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Invalid track URI for Radio.".to_string());
-                            }
+                            });
                             continue;
                         };
                         let mut uris = match l.session.spclient().get_radio_for_track(&seed_uri).await {
@@ -1699,8 +1801,8 @@ async fn run_spotify_worker(
                                 uris = ap;
                             }
                         }
-                        let tracks = resolve_track_uris(&l.session, &uris, 25).await;
-                        if let Ok(mut s) = snap.lock() {
+                        let tracks = resolve_track_uris_concurrent(&l.session, &uris, 25).await;
+                        mutate_snap(&snap, &update_tx, |s| {
                             if tracks.is_empty() {
                                 s.busy_message = Some("No Radio recommendations returned.".to_string());
                             } else {
@@ -1708,7 +1810,7 @@ async fn run_spotify_worker(
                                 s.active_tracks = tracks;
                                 s.busy_message = None;
                             }
-                        }
+                        });
                     }
                     SpotifyCmd::FetchAutoplayNext {
                         context_uri,
@@ -1719,23 +1821,24 @@ async fn run_spotify_worker(
                         if !enabled {
                             continue;
                         }
-                        if let Ok(mut s) = snap.lock() {
+                        mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some("Loading Spotify Autoplay...".to_string());
-                        }
+                        });
                         match resolve_autoplay_uris(&l.session, &context_uri, recent_uris, 20).await
                         {
                             Ok(uris) => {
-                                let tracks = resolve_track_uris(&l.session, &uris, 20).await;
-                                if let Ok(mut s) = snap.lock() {
+                                let tracks =
+                                    resolve_track_uris_concurrent(&l.session, &uris, 20).await;
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.autoplay_tracks = tracks;
                                     s.autoplay_seq = s.autoplay_seq.wrapping_add(1);
                                     s.busy_message = None;
-                                }
+                                });
                             }
                             Err(e) => {
-                                if let Ok(mut s) = snap.lock() {
+                                mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Autoplay: {e}"));
-                                }
+                                });
                             }
                         }
                     }

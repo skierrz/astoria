@@ -350,3 +350,121 @@ pub fn extract_radio_track_uris(raw: &[u8], exclude_uri: Option<&str>, limit: us
     }
     out
 }
+
+/// Extracts deduplicated, order-preserving Spotify URIs of a given entity `kind`
+/// (for example `"playlist"`, `"track"`, `"album"`, `"artist"`) from raw protobuf or text
+/// `spclient` payloads such as rootlist or recently-played responses.
+pub fn extract_spotify_uris(raw: &[u8], kind: &str, limit: usize) -> Vec<String> {
+    if kind.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = format!("spotify:{kind}:");
+    let text = String::from_utf8_lossy(raw);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(&needle) {
+        let start = cursor + rel;
+        let id_start = start + needle.len();
+        let id_len = text[id_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+
+        if id_len >= 20 && id_len <= 24 {
+            let uri = text[start..id_start + id_len].to_string();
+            if seen.insert(uri.clone()) {
+                out.push(uri);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        cursor = id_start + id_len.max(1);
+    }
+
+    out
+}
+
+#[derive(Deserialize, Default)]
+struct SpClusterResp {
+    #[serde(default)]
+    active_device_id: Option<String>,
+    #[serde(default)]
+    devices: std::collections::HashMap<String, SpClusterDevice>,
+}
+
+#[derive(Deserialize, Default)]
+struct SpClusterDevice {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    device_type: Option<String>,
+    #[serde(default)]
+    volume: Option<u32>,
+    #[serde(default)]
+    can_play: Option<bool>,
+}
+
+/// Parses a native `spclient` `/connect-state/v1/cluster` JSON payload into
+/// `(devices, active_device_id)`.
+pub fn parse_connect_cluster_json(
+    raw: &str,
+) -> Result<(Vec<SpotifyDevice>, Option<String>), String> {
+    let cluster: SpClusterResp =
+        serde_json::from_str(raw).map_err(|e| format!("cluster JSON parse failed: {e}"))?;
+    let active_id = cluster
+        .active_device_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut devices: Vec<SpotifyDevice> = cluster
+        .devices
+        .into_iter()
+        .filter_map(|(map_key, d)| {
+            if d.can_play == Some(false) {
+                return None;
+            }
+            let id = d
+                .device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(map_key);
+            if id.is_empty() {
+                return None;
+            }
+            let name = d
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Spotify Device".to_string());
+            let device_type = d
+                .device_type
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown".to_string());
+            let volume_percent = d
+                .volume
+                .map(|v| ((v.min(65535) as f32 / 65535.0) * 100.0).round() as u32);
+            let is_active = active_id.as_deref() == Some(id.as_str());
+            Some(SpotifyDevice {
+                id,
+                name,
+                device_type,
+                is_active,
+                volume_percent,
+            })
+        })
+        .collect();
+
+    devices.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    Ok((devices, active_id))
+}
