@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 audia-audio = { path = "../audia-audio" }
 audia-providers = { path = "../audia-providers" }
+audia-spotify = { path = "../audia-spotify" }
 audia-wsz = { path = "../audia-wsz" }
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio", "x11", "wayland"] }
 rfd = "0.15"

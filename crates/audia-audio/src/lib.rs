@@ -4,6 +4,7 @@
 
 pub mod decoder;
 pub mod eq;
+pub mod external_pcm;
 pub mod fft;
 
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use ringbuf::HeapRb;
 
 use decoder::DecodedStream;
 pub use eq::{EqSettings, Equalizer, EQ_BAND_FREQS, EQ_BAND_LABELS};
+pub use external_pcm::{ExternalPcmSink, LiveVisData, SharedAudioBus, SharedDspParams};
 pub use fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +80,28 @@ enum EngineCmd {
 pub struct AudioEngine {
     tx: Sender<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
+    shared_bus: SharedAudioBus,
 }
 
 impl AudioEngine {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let shared_bus = SharedAudioBus::new();
         let snap_clone = Arc::clone(&snapshot);
         thread::Builder::new()
             .name("audia-audio".to_string())
             .spawn(move || run_audio_worker(rx, snap_clone))
             .expect("spawn audio worker");
-        Self { tx, snapshot }
+        Self {
+            tx,
+            snapshot,
+            shared_bus,
+        }
+    }
+
+    pub fn shared_bus(&self) -> SharedAudioBus {
+        self.shared_bus.clone()
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {
@@ -120,14 +132,19 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        let _ = self.tx.send(EngineCmd::SetVolume(volume.clamp(0.0, 1.0)));
+        let v = volume.clamp(0.0, 1.0);
+        self.shared_bus.set_volume(v);
+        let _ = self.tx.send(EngineCmd::SetVolume(v));
     }
 
     pub fn set_balance(&self, balance: f32) {
-        let _ = self.tx.send(EngineCmd::SetBalance(balance.clamp(-1.0, 1.0)));
+        let b = balance.clamp(-1.0, 1.0);
+        self.shared_bus.set_balance(b);
+        let _ = self.tx.send(EngineCmd::SetBalance(b));
     }
 
     pub fn set_eq(&self, eq: EqSettings) {
+        self.shared_bus.set_eq(eq);
         let _ = self.tx.send(EngineCmd::SetEq(eq));
     }
 }
@@ -138,12 +155,12 @@ impl Drop for AudioEngine {
     }
 }
 
-struct OutputSink {
-    _stream: cpal::Stream,
-    sample_rate: u32,
+pub(crate) struct OutputSink {
+    pub(crate) _stream: cpal::Stream,
+    pub(crate) sample_rate: u32,
 }
 
-fn open_output(
+pub(crate) fn open_output(
     mut cons: ringbuf::HeapCons<f32>,
 ) -> Result<OutputSink, String> {
     let host = cpal::default_host();
@@ -234,7 +251,7 @@ fn open_output(
     })
 }
 
-fn resample_linear_stereo(
+pub(crate) fn resample_linear_stereo(
     src: &[f32],
     src_rate: u32,
     dst_rate: u32,

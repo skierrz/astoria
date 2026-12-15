@@ -102,7 +102,10 @@ pub enum ClassicHit {
     ToggleEq,
     TogglePl,
     ToggleVis,
+    DragWindow,
+    MinimizeWindow,
     ToggleShade,
+    CloseWindow,
     Seek(f32),
     Volume(f32),
     Balance(f32),
@@ -169,6 +172,16 @@ impl WszSkin {
     }
 
     pub fn render_composite(&self, st: &ClassicRenderState) -> RgbaImage {
+        self.render_composite_opts(st, true)
+    }
+
+    /// Renders the static Classic skin frame without the 30fps live visualizer bars,
+    /// allowing the UI canvas to cache the frame and draw only the 76x16 visualizer live.
+    pub fn render_static_composite(&self, st: &ClassicRenderState) -> RgbaImage {
+        self.render_composite_opts(st, false)
+    }
+
+    fn render_composite_opts(&self, st: &ClassicRenderState, draw_live_vis: bool) -> RgbaImage {
         let total_h = self.logical_height(st);
         let mut canvas = RgbaImage::new(WINAMP_WIDTH, total_h, [0, 0, 0, 0]);
 
@@ -271,39 +284,41 @@ impl WszSkin {
                 main.set_pixel(gx, gy, self.vis_colors.colors[1]);
             }
         }
-        match st.vis_mode {
-            ClassicVisMode::Spectrum => {
-                for (i, (&val, &peak)) in st
-                    .spectrum_bars
-                    .iter()
-                    .zip(st.spectrum_peaks.iter())
-                    .enumerate()
-                {
-                    let bx = 24 + (i as u32) * 4;
-                    let bh = (val.clamp(0.0, 1.0) * 16.0).round() as u32;
-                    for row in 0..bh {
-                        let py = 58u32.saturating_sub(row);
-                        let c_idx = 17usize.saturating_sub(row as usize).clamp(2, 17);
-                        let col = self.vis_colors.colors[c_idx];
+        if draw_live_vis {
+            match st.vis_mode {
+                ClassicVisMode::Spectrum => {
+                    for (i, (&val, &peak)) in st
+                        .spectrum_bars
+                        .iter()
+                        .zip(st.spectrum_peaks.iter())
+                        .enumerate()
+                    {
+                        let bx = 24 + (i as u32) * 4;
+                        let bh = (val.clamp(0.0, 1.0) * 16.0).round() as u32;
+                        for row in 0..bh {
+                            let py = 58u32.saturating_sub(row);
+                            let c_idx = 17usize.saturating_sub(row as usize).clamp(2, 17);
+                            let col = self.vis_colors.colors[c_idx];
+                            for dx in 0..3 {
+                                main.set_pixel(bx + dx, py, col);
+                            }
+                        }
+                        let ph = (peak.clamp(0.0, 1.0) * 15.0).round() as u32;
+                        let py = 58u32.saturating_sub(ph);
+                        let pk_col = self.vis_colors.colors[23];
                         for dx in 0..3 {
-                            main.set_pixel(bx + dx, py, col);
+                            main.set_pixel(bx + dx, py, pk_col);
                         }
                     }
-                    let ph = (peak.clamp(0.0, 1.0) * 15.0).round() as u32;
-                    let py = 58u32.saturating_sub(ph);
-                    let pk_col = self.vis_colors.colors[23];
-                    for dx in 0..3 {
-                        main.set_pixel(bx + dx, py, pk_col);
-                    }
                 }
-            }
-            ClassicVisMode::Oscilloscope => {
-                for (i, &sample) in st.oscilloscope.iter().enumerate() {
-                    let y_off = ((1.0 - sample.clamp(-1.0, 1.0)) * 7.5).round() as u32;
-                    let py = (43 + y_off).min(58);
-                    let dist = (sample.abs() * 4.0).round() as usize;
-                    let col = self.vis_colors.colors[18 + dist.min(4)];
-                    main.set_pixel(24 + i as u32, py, col);
+                ClassicVisMode::Oscilloscope => {
+                    for (i, &sample) in st.oscilloscope.iter().enumerate() {
+                        let y_off = ((1.0 - sample.clamp(-1.0, 1.0)) * 7.5).round() as u32;
+                        let py = (43 + y_off).min(58);
+                        let dist = (sample.abs() * 4.0).round() as usize;
+                        let col = self.vis_colors.colors[18 + dist.min(4)];
+                        main.set_pixel(24 + i as u32, py, col);
+                    }
                 }
             }
         }
@@ -421,16 +436,35 @@ impl WszSkin {
         let yi = y as i32;
 
         if st.shade_mode {
-            if xi >= 252 && xi <= 266 && yi >= 2 && yi <= 12 {
+            if xi >= 244 && xi <= 253 && yi >= 2 && yi <= 12 {
+                return Some(ClassicHit::MinimizeWindow);
+            }
+            if xi >= 254 && xi <= 263 && yi >= 2 && yi <= 12 {
                 return Some(ClassicHit::ToggleShade);
+            }
+            if xi >= 264 && xi <= 273 && yi >= 2 && yi <= 12 {
+                return Some(ClassicHit::CloseWindow);
+            }
+            if yi >= 0 && yi < SHADE_HEIGHT as i32 {
+                return Some(ClassicHit::DragWindow);
             }
             return None;
         }
 
         // Main window (0..116)
         if yi >= 0 && yi < MAIN_HEIGHT as i32 {
-            if xi >= 254 && xi <= 263 && yi >= 3 && yi <= 11 {
-                return Some(ClassicHit::ToggleShade);
+            // Native Winamp TITLEBAR.BMP buttons & drag region (y = 0..14)
+            if yi < 14 {
+                if xi >= 244 && xi <= 253 && yi >= 2 && yi <= 11 {
+                    return Some(ClassicHit::MinimizeWindow);
+                }
+                if xi >= 254 && xi <= 263 && yi >= 2 && yi <= 11 {
+                    return Some(ClassicHit::ToggleShade);
+                }
+                if xi >= 264 && xi <= 273 && yi >= 2 && yi <= 11 {
+                    return Some(ClassicHit::CloseWindow);
+                }
+                return Some(ClassicHit::DragWindow);
             }
             if xi >= 24 && xi <= 100 && yi >= 43 && yi <= 59 {
                 return Some(ClassicHit::ToggleVis);

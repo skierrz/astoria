@@ -2,7 +2,7 @@
 //! Modernized Winamp Unified Shell (machined dark graphite faceplate, hairline bevels,
 //! warm amber + phosphor mint LCD telemetry, sharp 2px hardware corners).
 
-use iced::widget::{button, container, slider};
+use iced::widget::{button, container, slider, text_input};
 use iced::{Border, Color, Shadow};
 
 pub const CHASSIS_BG: Color = Color::from_rgb(0.098, 0.106, 0.122); // #191B1F
@@ -161,5 +161,28 @@ pub fn hw_slider_style(_theme: &iced::Theme, status: slider::Status) -> slider::
             border_width: 1.0,
             border_color: CHASSIS_BG,
         },
+    }
+}
+
+pub fn search_input_style(
+    _theme: &iced::Theme,
+    status: text_input::Status,
+) -> text_input::Style {
+    let border_col = match status {
+        text_input::Status::Focused { .. } => AMBER,
+        text_input::Status::Hovered => BORDER_STRONG,
+        _ => BORDER_SUBTLE,
+    };
+    text_input::Style {
+        background: WELL_BG.into(),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 2.0.into(),
+        },
+        icon: TEXT_MUTED,
+        placeholder: TEXT_MUTED,
+        value: TEXT_PRIMARY,
+        selection: Color::from_rgba(0.949, 0.718, 0.286, 0.35),
     }
 }

@@ -3,6 +3,7 @@ members = [
     "crates/audia-wsz",
     "crates/audia-audio",
     "crates/audia-providers",
+    "crates/audia-spotify",
     "crates/audia-app",
 ]
 resolver = "2"

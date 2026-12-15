@@ -1,6 +1,7 @@
 //! Custom iced Canvas widgets for Audia:
 //! 1. Live FFT spectrum / oscilloscope instrument display (Modernized mode).
-//! 2. Clickable pixel-crisp Classic Winamp `.wsz` composite viewport (Classic mode).
+//! 2. Clickable Classic Winamp `.wsz` composite viewport with static cached skin layer +
+//!    direct 30fps live `VISCOLOR.TXT` visualizer overlay and selectable Crisp/Smooth filter.
 
 use std::sync::Arc;
 
@@ -50,7 +51,6 @@ impl canvas::Program<crate::Message> for VisualizerWidget {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), WELL_BG);
 
-        // Subtle recessed hardware dot matrix
         let grid_col = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
         let mut gx = 4.0;
         while gx < bounds.width {
@@ -75,7 +75,6 @@ impl canvas::Program<crate::Message> for VisualizerWidget {
                     let val = self.bars[i].clamp(0.0, 1.0);
                     let bh = (val * usable_h).round();
                     if bh >= 1.0 {
-                        // Draw segmented LED blocks for crisp hardware feel
                         let seg_h = 2.0;
                         let seg_gap = 1.0;
                         let mut y = 0.0;
@@ -148,18 +147,27 @@ pub fn visualizer_canvas<'a>(
     .into()
 }
 
-/// Interactive Classic Winamp `.wsz` viewport rendered via nearest-neighbor RGBA image
-/// with full mouse press/drag hit-testing mapped back to 1x Winamp logical coordinates.
+/// Interactive Classic Winamp `.wsz` viewport.
+/// Renders the static skin layer from a cached `image::Handle` (rebuilt only on control/second changes)
+/// and overlays the 30fps live `VISCOLOR.TXT` spectrum/oscilloscope directly on canvas for ultra-low CPU.
 pub struct ClassicViewport {
     pub handle: image::Handle,
     pub skin: Arc<WszSkin>,
     pub state: ClassicRenderState,
     pub scale: u32,
+    pub smooth_filter: bool,
+    pub bars: [f32; NUM_BARS],
+    pub peaks: [f32; NUM_BARS],
+    pub osc: [f32; OSC_SAMPLES],
 }
 
 #[derive(Default)]
 pub struct ClassicViewportState {
     dragging: bool,
+}
+
+fn rgba_to_color(c: [u8; 4]) -> Color {
+    Color::from_rgba8(c[0], c[1], c[2], c[3] as f32 / 255.0)
 }
 
 impl canvas::Program<crate::Message> for ClassicViewport {
@@ -181,6 +189,9 @@ impl canvas::Program<crate::Message> for ClassicViewport {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 local.dragging = true;
                 if let Some(hit) = self.skin.hit_test(&self.state, lx, ly) {
+                    if matches!(hit, ClassicHit::DragWindow) {
+                        local.dragging = false;
+                    }
                     return Some(canvas::Action::publish(crate::Message::ClassicHit(hit)));
                 }
             }
@@ -215,9 +226,61 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let img = canvas::Image::new(self.handle.clone())
-            .filter_method(image::FilterMethod::Nearest);
+        let filter = if self.smooth_filter {
+            image::FilterMethod::Linear
+        } else {
+            image::FilterMethod::Nearest
+        };
+        let img = canvas::Image::new(self.handle.clone()).filter_method(filter);
         frame.draw_image(Rectangle::new(Point::ORIGIN, bounds.size()), img);
+
+        // Draw live 76x16 visualizer directly over (24, 43) when not shaded
+        if !self.state.shade_mode {
+            let s = self.scale.max(1) as f32;
+            let vis_x = 24.0 * s;
+            let vis_y = 43.0 * s;
+            let vc = &self.skin.vis_colors.colors;
+
+            match self.state.vis_mode {
+                ClassicVisMode::Spectrum => {
+                    for i in 0..NUM_BARS {
+                        let bx = vis_x + (i as f32 * 4.0) * s;
+                        let bh = (self.bars[i].clamp(0.0, 1.0) * 16.0).round() as usize;
+                        for row in 0..bh {
+                            let py = vis_y + (15 - row) as f32 * s;
+                            let c_idx = 17usize.saturating_sub(row).clamp(2, 17);
+                            frame.fill_rectangle(
+                                Point::new(bx, py),
+                                Size::new(3.0 * s, s),
+                                rgba_to_color(vc[c_idx]),
+                            );
+                        }
+                        let ph = (self.peaks[i].clamp(0.0, 1.0) * 15.0).round() as usize;
+                        if ph > 0 {
+                            let py = vis_y + (15 - ph) as f32 * s;
+                            frame.fill_rectangle(
+                                Point::new(bx, py),
+                                Size::new(3.0 * s, s),
+                                rgba_to_color(vc[23]),
+                            );
+                        }
+                    }
+                }
+                ClassicVisMode::Oscilloscope => {
+                    for (i, &sample) in self.osc.iter().enumerate() {
+                        let y_off = ((1.0 - sample.clamp(-1.0, 1.0)) * 7.5).round().clamp(0.0, 15.0);
+                        let dist = (sample.abs() * 4.0).round() as usize;
+                        let col = rgba_to_color(vc[18 + dist.min(4)]);
+                        frame.fill_rectangle(
+                            Point::new(vis_x + (i as f32) * s, vis_y + y_off * s),
+                            Size::new(s, s),
+                            col,
+                        );
+                    }
+                }
+            }
+        }
+
         vec![frame.into_geometry()]
     }
 }
