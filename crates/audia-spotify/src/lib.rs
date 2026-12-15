@@ -1,23 +1,24 @@
-//! Native Spotify Premium backend for Audia built on `librespot` v0.8.
+//! Native Spotify Premium backend for Audia built on `librespot` v0.8 + Official Spotify Soloist.
 //!
 //! Features:
 //! - Cancelable, timeout-safe browser OAuth PKCE sign-in (`http://127.0.0.1:8898/login`)
 //!   with local credential caching and pre-flight port checks
-//! - Native Ogg Vorbis playback (320 / 160 / 96 kbps) piped directly through `audia-audio`'s
-//!   10-band biquad EQ and live FFT spectrum/oscilloscope analyzer
+//! - Official Spotify Soloist playback engine (24-bit/44.1 kHz Lossless FLAC, 320/160/96 kbps)
+//!   via local WebSocket JSON API (`ws.addr`/`ws.port`)
 //! - Native first-party `spclient` (`login5` + `client-token` + `librespot-metadata`) for
 //!   Playlists, Playlist Tracks, Liked Songs, Recently Played, Search, Track Radio, Autoplay,
 //!   and Connect device discovery/transfer (no third-party Web API rate-limit bottlenecks)
-//! - Spotify Connect receiver (`Spirc`) named "Audia" plus live Jam/Connect state mirroring
+//! - Legacy `librespot` Ogg Vorbis fallback with instant audio-key cutoff detection
 //! - Push-based snapshot notification channel so UI updates immediately without idle polling
 
 pub mod oauth;
+pub mod soloist;
 pub mod web_api;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use librespot_core::cache::Cache;
 use librespot_core::config::{DeviceType, SessionConfig};
 use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
-use librespot_metadata::audio::UniqueFields;
+use librespot_metadata::audio::{AudioFileFormat, UniqueFields};
 use librespot_metadata::{Metadata, Playlist as MetaPlaylist, Track as MetaTrack};
 use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
 use librespot_playback::config::{Bitrate, PlayerConfig};
@@ -44,6 +45,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 pub use oauth::{encode_query_component, OAuthError, DEFAULT_OAUTH_TIMEOUT};
+pub use soloist::{SoloistConfigInfo, SoloistStatus, SOLOIST_DOCS_URL};
 pub use web_api::{
     extract_radio_track_uris, extract_spotify_uris, parse_connect_cluster_json, parse_devices_json,
     parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
@@ -109,12 +111,21 @@ pub struct SpotifySnapshot {
     pub play_state: PlayState,
     pub now_playing: Option<SpotifyNowPlaying>,
     pub position_secs: f64,
+    pub codec: String,
     pub bitrate_kbps: u32,
     pub playlists: Vec<SpotifyPlaylistSummary>,
     pub active_tracks_label: String,
     pub active_tracks: Vec<Track>,
     pub busy_message: Option<String>,
     pub track_finished_seq: u64,
+    // Official Spotify Soloist (Lossless 24-bit/44.1 kHz FLAC) state
+    pub soloist_status: SoloistStatus,
+    pub soloist_binary_installed: bool,
+    pub soloist_has_api_key: bool,
+    pub soloist_supported_platform: bool,
+    pub soloist_logged_in: bool,
+    pub soloist_is_active: bool,
+    pub audio_key_blocked: bool,
     // Connect, Jam & external target state
     pub devices: Vec<SpotifyDevice>,
     pub active_device_id: Option<String>,
@@ -137,12 +148,20 @@ impl Default for SpotifySnapshot {
             play_state: PlayState::Stopped,
             now_playing: None,
             position_secs: 0.0,
+            codec: "VORBIS".to_string(),
             bitrate_kbps: 320,
             playlists: Vec::new(),
             active_tracks_label: "Library".to_string(),
             active_tracks: Vec::new(),
             busy_message: None,
             track_finished_seq: 0,
+            soloist_status: SoloistStatus::NotConfigured,
+            soloist_binary_installed: false,
+            soloist_has_api_key: false,
+            soloist_supported_platform: soloist::official_cdn_asset().is_some(),
+            soloist_logged_in: false,
+            soloist_is_active: false,
+            audio_key_blocked: false,
             devices: Vec::new(),
             active_device_id: None,
             active_device_name: None,
@@ -171,6 +190,7 @@ enum SpotifyCmd {
     SeekMs(u32),
     NextConnect,
     PrevConnect,
+    SetVolume(f32),
     SetQuality(QualityTier),
     SetNormalize(bool),
     SetShuffle(bool),
@@ -185,6 +205,12 @@ enum SpotifyCmd {
     Search(String),
     StartTrackRadio { uri: String, title: String },
     FetchAutoplayNext { context_uri: String, recent_uris: Vec<String> },
+    SoloistDownload,
+    SoloistSetBinaryPath(PathBuf),
+    SoloistSaveApiKey(String),
+    SoloistClearApiKey,
+    SoloistStart,
+    SoloistStop,
     Shutdown,
 }
 
@@ -198,26 +224,150 @@ where
     notify.send_modify(|seq| *seq = seq.wrapping_add(1));
 }
 
-pub struct SpotifyManager {
+fn mutate_snap_if_connected<F>(
+    snap: &Arc<Mutex<SpotifySnapshot>>,
+    notify: &watch::Sender<u64>,
+    f: F,
+) where
+    F: FnOnce(&mut SpotifySnapshot),
+{
+    let mut updated = false;
+    if let Ok(mut guard) = snap.lock() {
+        if matches!(guard.auth, SpotifyAuthState::Connected { .. }) {
+            f(&mut guard);
+            updated = true;
+        }
+    }
+    if updated {
+        notify.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+}
+
+struct WorkerDoneSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerDoneSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+        }
+        cvar.notify_all();
+    }
+}
+
+struct SpotifyWorkerControl {
     tx: UnboundedSender<SpotifyCmd>,
+    oauth_cancel: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl SpotifyWorkerControl {
+    fn shutdown(&self) {
+        self.oauth_cancel.store(true, Ordering::Relaxed);
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+        let _ = self.tx.send(SpotifyCmd::Shutdown);
+
+        let (lock, cvar) = &*self.shutdown_done;
+        let mut finished = false;
+        if let Ok(mut done) = lock.lock() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if *done {
+                    finished = true;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match cvar.wait_timeout(done, deadline - now) {
+                    Ok((next, res)) => {
+                        done = next;
+                        if *done {
+                            finished = true;
+                            break;
+                        }
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if finished {
+            if let Ok(mut h) = self.worker_handle.lock() {
+                if let Some(handle) = h.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight handle that can cleanly stop the Spotify worker and Soloist child process
+/// before hard process exit (for example `--exit-after-ms`).
+#[derive(Clone)]
+pub struct SpotifyShutdownHandle {
+    control: Arc<SpotifyWorkerControl>,
+}
+
+impl SpotifyShutdownHandle {
+    pub fn shutdown(&self) {
+        self.control.shutdown();
+    }
+}
+
+pub struct SpotifyManager {
+    control: Arc<SpotifyWorkerControl>,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
-    oauth_cancel: Arc<AtomicBool>,
 }
 
 impl SpotifyManager {
     pub fn start(audio_bus: SharedAudioBus) -> Self {
+        let normalize = audio_bus.normalize();
+        let volume = audio_bus.dsp_snapshot().volume;
+        Self::start_with_config(audio_bus, QualityTier::Highest, normalize, volume)
+    }
+
+    pub fn start_with_config(
+        audio_bus: SharedAudioBus,
+        quality: QualityTier,
+        normalize: bool,
+        volume: f32,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let snap = Arc::new(Mutex::new(SpotifySnapshot::default()));
+        let initial_cfg = soloist::inspect_config();
+        let mut initial_snap = SpotifySnapshot::default();
+        initial_snap.soloist_binary_installed = initial_cfg.binary_path.is_some();
+        initial_snap.soloist_has_api_key = initial_cfg.has_api_key;
+        initial_snap.soloist_supported_platform = initial_cfg.supported_platform;
+        initial_snap.bitrate_kbps = quality_to_bitrate(quality).1;
+        let snap = Arc::new(Mutex::new(initial_snap));
         let (update_tx, _update_rx) = watch::channel(0u64);
         let oauth_cancel = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+
         let snap_clone = Arc::clone(&snap);
         let update_clone = update_tx.clone();
         let cancel_clone = Arc::clone(&oauth_cancel);
+        let shutdown_req_clone = Arc::clone(&shutdown_requested);
+        let shutdown_notify_clone = Arc::clone(&shutdown_notify);
+        let shutdown_done_clone = Arc::clone(&shutdown_done);
+        let clamped_volume = volume.clamp(0.0, 1.0);
 
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("audia-spotify".to_string())
             .spawn(move || {
+                let _done_guard = WorkerDoneSignal(shutdown_done_clone);
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -229,18 +379,44 @@ impl SpotifyManager {
                     update_clone,
                     audio_bus,
                     cancel_clone,
+                    shutdown_req_clone,
+                    shutdown_notify_clone,
+                    quality,
+                    normalize,
+                    clamped_volume,
                 ));
+                rt.shutdown_timeout(Duration::from_millis(500));
             })
             .expect("spawn spotify worker");
 
-        let mgr = Self {
+        let control = Arc::new(SpotifyWorkerControl {
             tx,
+            oauth_cancel,
+            shutdown_requested,
+            shutdown_notify,
+            shutdown_done,
+            worker_handle: Mutex::new(Some(handle)),
+        });
+
+        let mgr = Self {
+            control,
             snap,
             update_tx,
-            oauth_cancel,
         };
         mgr.try_auto_sign_in();
         mgr
+    }
+
+    /// Cleanly terminates the Spotify worker and any running Soloist child process, waiting up
+    /// to 2 seconds for exit. Safe to call multiple times.
+    pub fn shutdown(&self) {
+        self.control.shutdown();
+    }
+
+    pub fn shutdown_handle(&self) -> SpotifyShutdownHandle {
+        SpotifyShutdownHandle {
+            control: Arc::clone(&self.control),
+        }
     }
 
     /// Returns a reactive watcher that fires whenever `SpotifySnapshot` changes, enabling
@@ -254,7 +430,7 @@ impl SpotifyManager {
     }
 
     pub fn try_auto_sign_in(&self) {
-        let _ = self.tx.send(SpotifyCmd::TryAutoSignIn);
+        let _ = self.control.tx.send(SpotifyCmd::TryAutoSignIn);
     }
 
     pub fn sign_in_oauth(&self) {
@@ -267,70 +443,74 @@ impl SpotifyManager {
             s.busy_message =
                 Some("Opening browser for Spotify sign-in (or click Cancel)...".to_string());
         });
-        let _ = self.tx.send(SpotifyCmd::SignInOAuth { timeout });
+        let _ = self.control.tx.send(SpotifyCmd::SignInOAuth { timeout });
     }
 
     /// Cancels an in-progress browser OAuth flow immediately and frees port `127.0.0.1:8898`.
     pub fn cancel_sign_in(&self) {
-        self.oauth_cancel.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(SpotifyCmd::CancelSignIn);
+        self.control.oauth_cancel.store(true, Ordering::Relaxed);
+        let _ = self.control.tx.send(SpotifyCmd::CancelSignIn);
     }
 
     pub fn sign_out(&self) {
-        self.oauth_cancel.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(SpotifyCmd::SignOut);
+        self.control.oauth_cancel.store(true, Ordering::Relaxed);
+        let _ = self.control.tx.send(SpotifyCmd::SignOut);
     }
 
     pub fn play_uri(&self, uri: String) {
-        let _ = self.tx.send(SpotifyCmd::PlayUri(uri));
+        let _ = self.control.tx.send(SpotifyCmd::PlayUri(uri));
     }
 
     pub fn play(&self) {
-        let _ = self.tx.send(SpotifyCmd::Play);
+        let _ = self.control.tx.send(SpotifyCmd::Play);
     }
 
     pub fn pause(&self) {
-        let _ = self.tx.send(SpotifyCmd::Pause);
+        let _ = self.control.tx.send(SpotifyCmd::Pause);
     }
 
     pub fn stop(&self) {
-        let _ = self.tx.send(SpotifyCmd::Stop);
+        let _ = self.control.tx.send(SpotifyCmd::Stop);
     }
 
     pub fn seek_secs(&self, secs: f64) {
         let ms = (secs.max(0.0) * 1000.0).round() as u32;
-        let _ = self.tx.send(SpotifyCmd::SeekMs(ms));
+        let _ = self.control.tx.send(SpotifyCmd::SeekMs(ms));
     }
 
     pub fn next_connect(&self) {
-        let _ = self.tx.send(SpotifyCmd::NextConnect);
+        let _ = self.control.tx.send(SpotifyCmd::NextConnect);
     }
 
     pub fn prev_connect(&self) {
-        let _ = self.tx.send(SpotifyCmd::PrevConnect);
+        let _ = self.control.tx.send(SpotifyCmd::PrevConnect);
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.control.tx.send(SpotifyCmd::SetVolume(volume.clamp(0.0, 1.0)));
     }
 
     pub fn set_quality(&self, tier: QualityTier) {
-        let _ = self.tx.send(SpotifyCmd::SetQuality(tier));
+        let _ = self.control.tx.send(SpotifyCmd::SetQuality(tier));
     }
 
     pub fn set_normalize(&self, enabled: bool) {
-        let _ = self.tx.send(SpotifyCmd::SetNormalize(enabled));
+        let _ = self.control.tx.send(SpotifyCmd::SetNormalize(enabled));
     }
 
     pub fn set_shuffle(&self, enabled: bool) {
-        let _ = self.tx.send(SpotifyCmd::SetShuffle(enabled));
+        let _ = self.control.tx.send(SpotifyCmd::SetShuffle(enabled));
     }
 
     pub fn set_repeat(&self, context: bool, track: bool) {
-        let _ = self.tx.send(SpotifyCmd::SetRepeat { context, track });
+        let _ = self.control.tx.send(SpotifyCmd::SetRepeat { context, track });
     }
 
     pub fn set_autoplay(&self, enabled: bool) {
         mutate_snap(&self.snap, &self.update_tx, |s| {
             s.autoplay_enabled = enabled;
         });
-        let _ = self.tx.send(SpotifyCmd::SetAutoplay(enabled));
+        let _ = self.control.tx.send(SpotifyCmd::SetAutoplay(enabled));
     }
 
     pub fn autoplay_enabled(&self) -> bool {
@@ -342,37 +522,37 @@ impl SpotifyManager {
 
     /// Queries native `spclient` `/connect-state/v1/cluster` to populate `SpotifySnapshot::devices`.
     pub fn load_devices(&self) {
-        let _ = self.tx.send(SpotifyCmd::LoadDevices);
+        let _ = self.control.tx.send(SpotifyCmd::LoadDevices);
     }
 
     /// Transfers Spotify playback to `device_id` via native `spclient.transfer`.
     /// Works for routing back to `"Audia"` or to an external lossless Spotify Connect device.
     pub fn transfer_playback(&self, device_id: String) {
-        let _ = self.tx.send(SpotifyCmd::TransferPlayback(device_id));
+        let _ = self.control.tx.send(SpotifyCmd::TransferPlayback(device_id));
     }
 
     pub fn refresh_playlists(&self) {
-        let _ = self.tx.send(SpotifyCmd::RefreshPlaylists);
+        let _ = self.control.tx.send(SpotifyCmd::RefreshPlaylists);
     }
 
     pub fn load_playlist_tracks(&self, id: String, name: String) {
-        let _ = self.tx.send(SpotifyCmd::LoadPlaylistTracks { id, name });
+        let _ = self.control.tx.send(SpotifyCmd::LoadPlaylistTracks { id, name });
     }
 
     pub fn load_liked_songs(&self) {
-        let _ = self.tx.send(SpotifyCmd::LoadLikedSongs);
+        let _ = self.control.tx.send(SpotifyCmd::LoadLikedSongs);
     }
 
     pub fn load_recently_played(&self) {
-        let _ = self.tx.send(SpotifyCmd::LoadRecentlyPlayed);
+        let _ = self.control.tx.send(SpotifyCmd::LoadRecentlyPlayed);
     }
 
     pub fn search(&self, query: String) {
-        let _ = self.tx.send(SpotifyCmd::Search(query));
+        let _ = self.control.tx.send(SpotifyCmd::Search(query));
     }
 
     pub fn start_track_radio(&self, uri: String, title: String) {
-        let _ = self.tx.send(SpotifyCmd::StartTrackRadio { uri, title });
+        let _ = self.control.tx.send(SpotifyCmd::StartTrackRadio { uri, title });
     }
 
     /// Resolves autoplay continuation tracks for `context_uri` (track, album, or playlist URI)
@@ -386,17 +566,54 @@ impl SpotifyManager {
         context_uri: String,
         recent_track_uris: Vec<String>,
     ) {
-        let _ = self.tx.send(SpotifyCmd::FetchAutoplayNext {
+        let _ = self.control.tx.send(SpotifyCmd::FetchAutoplayNext {
             context_uri,
             recent_uris: recent_track_uris,
         });
+    }
+
+    /// Downloads the official Spotify Soloist binary from `soloist-builds.spotifycdn.com`
+    /// into Audia's local data directory and starts it if an API key is already saved.
+    pub fn download_soloist(&self) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistDownload);
+    }
+
+    /// Saves a user-selected path to an official Spotify Soloist executable and starts it
+    /// if an API key is already saved.
+    pub fn set_soloist_binary_path(&self, path: PathBuf) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistSetBinaryPath(path));
+    }
+
+    /// Persists the user's personal Spotify Soloist API key securely in OS local app data
+    /// (never logged) and starts Soloist if the binary is installed.
+    pub fn save_soloist_api_key(&self, key: String) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistSaveApiKey(key));
+    }
+
+    /// Stops Soloist and deletes the locally saved Soloist API key.
+    pub fn clear_soloist_api_key(&self) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistClearApiKey);
+    }
+
+    /// Starts (or restarts) the local official Spotify Soloist process.
+    pub fn start_soloist(&self) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistStart);
+    }
+
+    /// Stops the local official Spotify Soloist process.
+    pub fn stop_soloist(&self) {
+        let _ = self.control.tx.send(SpotifyCmd::SoloistStop);
+    }
+
+    /// Opens the official Spotify Soloist documentation page in the user's browser.
+    pub fn open_soloist_docs(&self) {
+        soloist::open_soloist_docs();
     }
 }
 
 impl Drop for SpotifyManager {
     fn drop(&mut self) {
-        self.oauth_cancel.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(SpotifyCmd::Shutdown);
+        self.shutdown();
     }
 }
 
@@ -495,6 +712,7 @@ struct LiveSpotify {
     spirc: Option<Spirc>,
     local_device_id: String,
     external_target_device_id: Arc<Mutex<Option<String>>>,
+    legacy_audio_key_verified: bool,
 }
 
 impl LiveSpotify {
@@ -508,6 +726,12 @@ impl LiveSpotify {
     fn set_external_device(&self, target: Option<String>) {
         if let Ok(mut g) = self.external_target_device_id.lock() {
             *g = target;
+        }
+    }
+
+    fn shutdown_spirc(&mut self) {
+        if let Some(spirc) = self.spirc.take() {
+            let _ = spirc.shutdown();
         }
     }
 
@@ -581,6 +805,7 @@ async fn establish_session(
     creds: Credentials,
     bitrate: Bitrate,
     normalisation: bool,
+    enable_spirc: bool,
     audio_bus: SharedAudioBus,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
@@ -624,7 +849,6 @@ async fn establish_session(
     let ext_ev = Arc::clone(&external_target_device_id);
     let local_id_ev = local_device_id.clone();
     tokio::spawn(async move {
-        let mut finish_seq: u64 = 0;
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 PlayerEvent::TrackChanged { audio_item } => {
@@ -699,13 +923,12 @@ async fn establish_session(
                     });
                 }
                 PlayerEvent::EndOfTrack { .. } => {
-                    finish_seq = finish_seq.wrapping_add(1);
                     if let Ok(mut p) = pos_ev.lock() {
                         p.set(false, 0.0);
                     }
                     mutate_snap(&snap_ev, &update_ev, |s| {
                         s.play_state = PlayState::Stopped;
-                        s.track_finished_seq = finish_seq;
+                        s.track_finished_seq = s.track_finished_seq.wrapping_add(1);
                     });
                 }
                 PlayerEvent::Unavailable { .. } => {
@@ -753,29 +976,38 @@ async fn establish_session(
         }
     });
 
-    // Register Audia as a native Spotify Connect receiver ("Audia") for phone/Jam/DJ control
-    let connect_cfg = ConnectConfig {
-        name: "Audia".to_string(),
-        device_type: DeviceType::Computer,
-        ..ConnectConfig::default()
-    };
-    let mixer: Arc<dyn Mixer> = Arc::new(AudiaMixer::new(audio_bus));
-    let spirc = match Spirc::new(connect_cfg, session.clone(), creds, player.clone(), mixer).await {
-        Ok((spirc, task)) => {
-            tokio::spawn(task);
-            Some(spirc)
+    // Register Audia as a native Spotify Connect receiver ("Audia") only when Soloist is not
+    // managing the "Audia" Connect device (prevents duplicate Connect entries).
+    let spirc = if enable_spirc {
+        let connect_cfg = ConnectConfig {
+            name: "Audia".to_string(),
+            device_type: DeviceType::Computer,
+            ..ConnectConfig::default()
+        };
+        let mixer: Arc<dyn Mixer> = Arc::new(AudiaMixer::new(audio_bus));
+        match Spirc::new(connect_cfg, session.clone(), creds, player.clone(), mixer).await {
+            Ok((spirc, task)) => {
+                tokio::spawn(task);
+                Some(spirc)
+            }
+            Err(e) => {
+                eprintln!("audia-spotify: Spirc Connect init warning: {e}");
+                None
+            }
         }
-        Err(e) => {
-            eprintln!("audia-spotify: Spirc Connect init warning: {e}");
-            None
-        }
+    } else {
+        None
     };
 
     mutate_snap(&snap, &update_tx, |s| {
         s.auth = SpotifyAuthState::Connected { username };
-        s.active_device_id = Some(local_device_id.clone());
-        s.active_device_name = Some("Audia".to_string());
-        s.busy_message = None;
+        if !s.soloist_is_active {
+            s.active_device_id = Some(local_device_id.clone());
+            s.active_device_name = Some("Audia".to_string());
+        }
+        if s.soloist_status != SoloistStatus::NeedsPairing {
+            s.busy_message = None;
+        }
     });
 
     Ok(LiveSpotify {
@@ -784,7 +1016,67 @@ async fn establish_session(
         spirc,
         local_device_id,
         external_target_device_id,
+        legacy_audio_key_verified: false,
     })
+}
+
+enum LegacyKeyCheck {
+    Verified,
+    Blocked(String),
+    Inconclusive,
+}
+
+/// Verifies whether Spotify still serves legacy eSDK v1 audio keys for this account before
+/// passing a track to `librespot::Player::load` (which would otherwise fail silently).
+async fn check_legacy_audio_key(
+    session: &Session,
+    track_uri: &SpotifyUri,
+    preferred_bitrate: Bitrate,
+) -> LegacyKeyCheck {
+    let SpotifyUri::Track { id } = track_uri else {
+        return LegacyKeyCheck::Inconclusive;
+    };
+    let Ok(mt) = MetaTrack::get(session, track_uri).await else {
+        return LegacyKeyCheck::Inconclusive;
+    };
+    let order: &[AudioFileFormat] = match preferred_bitrate {
+        Bitrate::Bitrate320 => &[
+            AudioFileFormat::OGG_VORBIS_320,
+            AudioFileFormat::OGG_VORBIS_160,
+            AudioFileFormat::OGG_VORBIS_96,
+        ],
+        Bitrate::Bitrate160 => &[
+            AudioFileFormat::OGG_VORBIS_160,
+            AudioFileFormat::OGG_VORBIS_96,
+            AudioFileFormat::OGG_VORBIS_320,
+        ],
+        Bitrate::Bitrate96 => &[
+            AudioFileFormat::OGG_VORBIS_96,
+            AudioFileFormat::OGG_VORBIS_160,
+            AudioFileFormat::OGG_VORBIS_320,
+        ],
+    };
+    let file_id = order
+        .iter()
+        .find_map(|fmt| mt.files.get(fmt).copied())
+        .or_else(|| mt.files.values().next().copied());
+    let Some(fid) = file_id else {
+        return LegacyKeyCheck::Inconclusive;
+    };
+    match session.audio_key().request(*id, fid).await {
+        Ok(_) => LegacyKeyCheck::Verified,
+        Err(e) => {
+            let low = e.to_string().to_ascii_lowercase();
+            if low.contains("audio key") || low.contains("unavailable") {
+                LegacyKeyCheck::Blocked(
+                    "Spotify blocked legacy audio key. Set up Official Soloist (Lossless FLAC) in SP -> ENG."
+                        .to_string(),
+                )
+            } else {
+                LegacyKeyCheck::Inconclusive
+            }
+        }
+    }
 }
 
 async fn resolve_track_uris_concurrent(
@@ -839,19 +1131,18 @@ async fn resolve_track_uris_concurrent(
 }
 
 async fn refresh_playlists_into(
-    live: &LiveSpotify,
-    snap: &Arc<Mutex<SpotifySnapshot>>,
-    update_tx: &watch::Sender<u64>,
+    session: Session,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
 ) {
-    let bytes = match live
-        .session
+    let bytes = match session
         .spclient()
         .get_rootlist(0, Some(MAX_PLAYLIST_COUNT))
         .await
     {
         Ok(b) => b,
         Err(e) => {
-            mutate_snap(snap, update_tx, |s| {
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
                 s.busy_message = Some(format!("Playlists load failed: {e}"));
             });
             return;
@@ -860,9 +1151,11 @@ async fn refresh_playlists_into(
 
     let uris = extract_spotify_uris(&bytes, "playlist", MAX_PLAYLIST_COUNT);
     if uris.is_empty() {
-        mutate_snap(snap, update_tx, |s| {
+        mutate_snap_if_connected(&snap, &update_tx, |s| {
             s.playlists.clear();
-            s.busy_message = None;
+            if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                s.busy_message = None;
+            }
         });
         return;
     }
@@ -870,7 +1163,7 @@ async fn refresh_playlists_into(
     let sem = Arc::new(Semaphore::new(METADATA_CONCURRENCY));
     let mut set = JoinSet::new();
     for (idx, uri) in uris.into_iter().enumerate() {
-        let sess = live.session.clone();
+        let sess = session.clone();
         let permit_sem = Arc::clone(&sem);
         set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok()?;
@@ -914,19 +1207,20 @@ async fn refresh_playlists_into(
     resolved.sort_by_key(|(idx, _)| *idx);
     let playlists: Vec<SpotifyPlaylistSummary> = resolved.into_iter().map(|(_, p)| p).collect();
 
-    mutate_snap(snap, update_tx, |s| {
+    mutate_snap_if_connected(&snap, &update_tx, |s| {
         s.playlists = playlists;
-        s.busy_message = None;
+        if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+            s.busy_message = None;
+        }
     });
 }
 
 async fn refresh_devices_into(
-    live: &LiveSpotify,
-    snap: &Arc<Mutex<SpotifySnapshot>>,
-    update_tx: &watch::Sender<u64>,
+    session: Session,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
 ) {
-    match live
-        .session
+    match session
         .spclient()
         .request_as_json(&Method::GET, "/connect-state/v1/cluster", None, None)
         .await
@@ -942,37 +1236,28 @@ async fn refresh_devices_into(
                             .map(|d| d.name.clone())
                     });
 
-                    if let Some(ref aid) = active_id {
-                        let is_local = aid == &live.local_device_id
-                            || active_name
-                                .as_deref()
-                                .map(|n| n.eq_ignore_ascii_case("Audia"))
-                                .unwrap_or(false);
-                        if is_local {
-                            live.set_external_device(None);
-                        } else {
-                            live.set_external_device(Some(aid.clone()));
-                        }
-                    }
-
-                    mutate_snap(snap, update_tx, |s| {
+                    // Never auto-hijack local playback by setting external_target_device_id here;
+                    // external routing is only activated on explicit user TransferPlayback.
+                    mutate_snap_if_connected(&snap, &update_tx, |s| {
                         s.devices = devices;
-                        if active_id.is_some() {
+                        if active_id.is_some() && !s.soloist_is_active {
                             s.active_device_id = active_id;
                             s.active_device_name = active_name;
                         }
-                        s.busy_message = None;
+                        if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                            s.busy_message = None;
+                        }
                     });
                 }
                 Err(e) => {
-                    mutate_snap(snap, update_tx, |s| {
+                    mutate_snap_if_connected(&snap, &update_tx, |s| {
                         s.busy_message = Some(format!("Devices: {e}"));
                     });
                 }
             }
         }
         Err(e) => {
-            mutate_snap(snap, update_tx, |s| {
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
                 s.busy_message = Some(format!("Devices: {e}"));
             });
         }
@@ -1036,13 +1321,13 @@ async fn resolve_autoplay_uris(
 }
 
 async fn load_liked_tracks_into(
-    live: &LiveSpotify,
-    snap: &Arc<Mutex<SpotifySnapshot>>,
-    update_tx: &watch::Sender<u64>,
+    session: Session,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
 ) {
-    let user = live.session.username();
+    let user = session.username();
     let col_uri = format!("spotify:user:{user}:collection");
-    match live.session.spclient().get_context(&col_uri).await {
+    match session.spclient().get_context(&col_uri).await {
         Ok(ctx) => {
             let mut uris = Vec::new();
             let mut seen = HashSet::new();
@@ -1060,31 +1345,286 @@ async fn load_liked_tracks_into(
                     break;
                 }
             }
-            let tracks = resolve_track_uris_concurrent(&live.session, &uris, MAX_LIKED_TRACKS).await;
-            mutate_snap(snap, update_tx, |s| {
+            let tracks = resolve_track_uris_concurrent(&session, &uris, MAX_LIKED_TRACKS).await;
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
                 s.active_tracks_label = "Liked Songs".to_string();
                 s.active_tracks = tracks;
-                s.busy_message = None;
+                if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                    s.busy_message = None;
+                }
             });
         }
         Err(e) => {
-            mutate_snap(snap, update_tx, |s| {
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
                 s.busy_message = Some(format!("Liked Songs failed: {e}"));
             });
         }
     }
 }
 
+fn spawn_initial_library_refresh(
+    session: Session,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+) {
+    tokio::spawn(async move {
+        let s1 = session.clone();
+        let s2 = session.clone();
+        let s3 = session;
+        tokio::join!(
+            refresh_playlists_into(s1, Arc::clone(&snap), update_tx.clone()),
+            load_liked_tracks_into(s2, Arc::clone(&snap), update_tx.clone()),
+            refresh_devices_into(s3, snap, update_tx),
+        );
+    });
+}
+
+fn sync_soloist_config_snap(snap: &Arc<Mutex<SpotifySnapshot>>, update_tx: &watch::Sender<u64>) -> SoloistConfigInfo {
+    let cfg = soloist::inspect_config();
+    mutate_snap(snap, update_tx, |s| {
+        s.soloist_binary_installed = cfg.binary_path.is_some();
+        s.soloist_has_api_key = cfg.has_api_key;
+        s.soloist_supported_platform = cfg.supported_platform;
+    });
+    cfg
+}
+
+struct SoloistSupervisor {
+    running: Option<soloist::RunningSoloist>,
+    ev_rx: Option<UnboundedReceiver<soloist::SoloistDriverMsg>>,
+    spawn_tx: UnboundedSender<(
+        u64,
+        Result<(soloist::RunningSoloist, UnboundedReceiver<soloist::SoloistDriverMsg>), String>,
+    )>,
+    spawn_rx: UnboundedReceiver<(
+        u64,
+        Result<(soloist::RunningSoloist, UnboundedReceiver<soloist::SoloistDriverMsg>), String>,
+    )>,
+    spawn_id: u64,
+    active_spawn_id: Option<u64>,
+    spawn_handle: Option<tokio::task::JoinHandle<()>>,
+    spawn_cancel: Option<watch::Sender<bool>>,
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    logged_in: bool,
+    is_active: bool,
+    was_playing: bool,
+    last_pos_secs: f64,
+    last_dur_secs: f64,
+    manual_stop: bool,
+    downloading: bool,
+}
+
+impl SoloistSupervisor {
+    fn new() -> Self {
+        let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
+        Self {
+            running: None,
+            ev_rx: None,
+            spawn_tx,
+            spawn_rx,
+            spawn_id: 0,
+            active_spawn_id: None,
+            spawn_handle: None,
+            spawn_cancel: None,
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            logged_in: false,
+            is_active: false,
+            was_playing: false,
+            last_pos_secs: 0.0,
+            last_dur_secs: 0.0,
+            manual_stop: false,
+            downloading: false,
+        }
+    }
+
+    async fn stop_and_cancel(&mut self) {
+        self.active_spawn_id = None;
+        if let Some(cancel_tx) = self.spawn_cancel.take() {
+            let _ = cancel_tx.send(true);
+        }
+        if let Some(mut handle) = self.spawn_handle.take() {
+            if tokio::time::timeout(Duration::from_millis(1500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        {
+            let _guard = self.spawn_lock.lock().await;
+        }
+        while let Ok((_, res)) = self.spawn_rx.try_recv() {
+            if let Ok((stale, _)) = res {
+                stale.shutdown().await;
+            }
+        }
+        if let Some(old) = self.running.take() {
+            self.ev_rx = None;
+            old.shutdown().await;
+        }
+        self.logged_in = false;
+        self.is_active = false;
+        self.was_playing = false;
+        self.last_pos_secs = 0.0;
+        self.last_dur_secs = 0.0;
+    }
+
+    async fn launch_spawn(
+        &mut self,
+        active_tier: QualityTier,
+        normalize_enabled: bool,
+        volume_pct: u8,
+        snap: &Arc<Mutex<SpotifySnapshot>>,
+        update_tx: &watch::Sender<u64>,
+        explicit_request: bool,
+    ) -> bool {
+        let cfg = sync_soloist_config_snap(snap, update_tx);
+        let Some(bin_path) = cfg.binary_path else {
+            if explicit_request {
+                mutate_snap(snap, update_tx, |s| {
+                    s.soloist_status = SoloistStatus::NotConfigured;
+                    s.busy_message = Some(
+                        "Soloist binary not installed yet. Click DOWNLOAD or BROWSE in SP -> ENG."
+                            .to_string(),
+                    );
+                });
+            }
+            return false;
+        };
+        let Some(api_key) = soloist::load_api_key() else {
+            if explicit_request {
+                mutate_snap(snap, update_tx, |s| {
+                    s.soloist_status = SoloistStatus::NotConfigured;
+                    s.busy_message = Some(
+                        "Soloist API key not set yet. Paste your key in SP -> ENG and click SAVE."
+                            .to_string(),
+                    );
+                });
+            }
+            return false;
+        };
+
+        // Always cancel/await any prior spawn and stop any running child first so two Soloist
+        // processes can never touch the shared data_dir (prefs, ws.addr, ws.port) concurrently.
+        self.stop_and_cancel().await;
+
+        self.spawn_id = self.spawn_id.wrapping_add(1);
+        let my_id = self.spawn_id;
+        self.active_spawn_id = Some(my_id);
+
+        let (codec, kbps) = soloist::quality_tier_to_soloist_telemetry(active_tier);
+        mutate_snap(snap, update_tx, |s| {
+            s.soloist_status = SoloistStatus::Starting;
+            s.soloist_logged_in = false;
+            s.soloist_is_active = false;
+            s.codec = codec.to_string();
+            s.bitrate_kbps = kbps;
+            s.busy_message = Some("Starting official Spotify Soloist engine...".to_string());
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.spawn_cancel = Some(cancel_tx);
+        let tx = self.spawn_tx.clone();
+        let lock = Arc::clone(&self.spawn_lock);
+        let handle = tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let res = soloist::RunningSoloist::spawn_cancelable(
+                &bin_path,
+                &api_key,
+                active_tier,
+                normalize_enabled,
+                volume_pct,
+                ev_tx,
+                Some(cancel_rx),
+            )
+            .await
+            .map(|sol| (sol, ev_rx));
+            let _ = tx.send((my_id, res));
+        });
+        self.spawn_handle = Some(handle);
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_spotify_worker(
+    rx: UnboundedReceiver<SpotifyCmd>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    audio_bus: SharedAudioBus,
+    oauth_cancel: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    initial_quality: QualityTier,
+    initial_normalize: bool,
+    initial_volume: f32,
+) {
+    let mut live: Option<LiveSpotify> = None;
+    let mut active_oauth_cancel: Option<Arc<AtomicBool>> = None;
+    let mut soloist = SoloistSupervisor::new();
+
+    let shutdown_fut = async {
+        loop {
+            let notified = shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    };
+
+    tokio::select! {
+        _ = run_spotify_worker_loop(
+            rx,
+            Arc::clone(&snap),
+            update_tx.clone(),
+            audio_bus,
+            Arc::clone(&oauth_cancel),
+            Arc::clone(&shutdown_requested),
+            initial_quality,
+            initial_normalize,
+            initial_volume,
+            &mut live,
+            &mut active_oauth_cancel,
+            &mut soloist,
+        ) => {}
+        _ = shutdown_fut => {}
+    }
+
+    // Unconditional cleanup so Soloist child processes and OAuth listeners are never orphaned
+    // on app exit, even if shutdown arrived during an in-flight network request.
+    oauth_cancel.store(true, Ordering::Relaxed);
+    if let Some(c) = active_oauth_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
+    soloist.stop_and_cancel().await;
+    if let Some(l) = live.take() {
+        l.shutdown().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_spotify_worker_loop(
     mut rx: UnboundedReceiver<SpotifyCmd>,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
     audio_bus: SharedAudioBus,
     oauth_cancel: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    initial_quality: QualityTier,
+    initial_normalize: bool,
+    initial_volume: f32,
+    live: &mut Option<LiveSpotify>,
+    active_oauth_cancel: &mut Option<Arc<AtomicBool>>,
+    soloist: &mut SoloistSupervisor,
 ) {
-    let mut live: Option<LiveSpotify> = None;
-    let mut active_tier = QualityTier::Highest;
-    let mut normalize_enabled = audio_bus.normalize();
+    let mut active_tier = initial_quality;
+    let mut normalize_enabled = initial_normalize;
+    let mut volume_pct: u8 = (initial_volume.clamp(0.0, 1.0) * 100.0).round() as u8;
     let pos_tracker = Arc::new(Mutex::new(PositionTracker::new()));
     let play_notify = Arc::new(Notify::new());
 
@@ -1092,7 +1632,22 @@ async fn run_spotify_worker(
         mpsc::unbounded_channel::<(u64, Result<oauth::OAuthTokenResult, OAuthError>)>();
     let mut oauth_attempt_id: u64 = 0;
     let mut active_oauth_id: Option<u64> = None;
-    let mut active_oauth_cancel: Option<Arc<AtomicBool>> = None;
+
+    let (soloist_dl_tx, mut soloist_dl_rx) = mpsc::unbounded_channel::<Result<PathBuf, String>>();
+
+    // Auto-start Official Spotify Soloist on boot if already configured (binary + API key)
+    if !shutdown_requested.load(Ordering::Acquire) {
+        let _ = soloist
+            .launch_spawn(
+                active_tier,
+                normalize_enabled,
+                volume_pct,
+                &snap,
+                &update_tx,
+                false,
+            )
+            .await;
+    }
 
     loop {
         let is_playing = pos_tracker.lock().map(|p| p.playing).unwrap_or(false);
@@ -1111,12 +1666,398 @@ async fn run_spotify_worker(
             }
             _ = play_notify.notified(), if !is_playing => {}
 
+            Some(dl_res) = soloist_dl_rx.recv() => {
+                soloist.downloading = false;
+                match dl_res {
+                    Ok(_) => {
+                        let cfg = sync_soloist_config_snap(&snap, &update_tx);
+                        if cfg.has_api_key {
+                            if let Some(l) = live.as_mut() {
+                                l.shutdown_spirc();
+                                l.player.stop();
+                            }
+                            soloist
+                                .launch_spawn(
+                                    active_tier,
+                                    normalize_enabled,
+                                    volume_pct,
+                                    &snap,
+                                    &update_tx,
+                                    false,
+                                )
+                                .await;
+                        } else {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.soloist_status = SoloistStatus::NotConfigured;
+                                s.busy_message = Some(
+                                    "Soloist installed! Paste your personal API key in SP -> ENG."
+                                        .to_string(),
+                                );
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let _ = sync_soloist_config_snap(&snap, &update_tx);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.soloist_status = SoloistStatus::Error(e.clone());
+                            s.busy_message = Some(e);
+                        });
+                    }
+                }
+            }
+
+            Some((sid, spawn_res)) = soloist.spawn_rx.recv() => {
+                if soloist.active_spawn_id != Some(sid) {
+                    if let Ok((stale, _)) = spawn_res {
+                        stale.shutdown().await;
+                    }
+                    continue;
+                }
+                soloist.active_spawn_id = None;
+                soloist.spawn_handle = None;
+                soloist.spawn_cancel = None;
+                match spawn_res {
+                    Ok((sol, ev_rx)) => {
+                        if let Some(old) = soloist.running.take() {
+                            old.shutdown().await;
+                        }
+                        if let Some(l) = live.as_mut() {
+                            l.shutdown_spirc();
+                            l.player.stop();
+                        }
+                        soloist.running = Some(sol);
+                        soloist.ev_rx = Some(ev_rx);
+                        soloist.logged_in = false;
+                        soloist.is_active = false;
+                        soloist.was_playing = false;
+                    }
+                    Err(e) => {
+                        let is_expired = e == "BUILD_EXPIRED";
+                        let (_, kbps) = quality_to_bitrate(active_tier);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.codec = "VORBIS".to_string();
+                            s.bitrate_kbps = kbps;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            if is_expired {
+                                s.soloist_status = SoloistStatus::BuildExpired;
+                                s.busy_message = Some(
+                                    "Spotify Soloist 90-day build expired. Click DOWNLOAD in SP -> ENG."
+                                        .to_string(),
+                                );
+                            } else {
+                                s.soloist_status = SoloistStatus::Error(e.clone());
+                                s.busy_message = Some(e);
+                            }
+                        });
+                    }
+                }
+            }
+
+            Some(drv_msg) = async {
+                match soloist.ev_rx.as_mut() {
+                    Some(rx_ev) => rx_ev.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match drv_msg {
+                    soloist::SoloistDriverMsg::Connected => {
+                        // Re-apply latest desired volume so changes made while starting are not lost.
+                        if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SetVolume(volume_pct));
+                        }
+                    }
+                    soloist::SoloistDriverMsg::Event(ev) => match ev {
+                        soloist::SoloistEvent::AuthState {
+                            logged_in,
+                            is_active,
+                            ..
+                        } => {
+                            soloist.logged_in = logged_in;
+                            soloist.is_active = is_active;
+                            let (codec, kbps) = soloist::quality_tier_to_soloist_telemetry(active_tier);
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.soloist_logged_in = logged_in;
+                                s.soloist_is_active = is_active;
+                                s.codec = codec.to_string();
+                                s.bitrate_kbps = kbps;
+                                if logged_in {
+                                    s.soloist_status = SoloistStatus::Ready;
+                                    s.audio_key_blocked = false;
+                                    if is_active {
+                                        s.active_device_name = Some("Audia (Soloist)".to_string());
+                                    }
+                                    s.busy_message = None;
+                                } else {
+                                    s.soloist_status = SoloistStatus::NeedsPairing;
+                                    s.busy_message = Some(
+                                        "Soloist ready to pair: select \"Audia\" once in the Spotify app (Devices)."
+                                            .to_string(),
+                                    );
+                                }
+                            });
+                        }
+                        soloist::SoloistEvent::PlaybackState {
+                            play_state,
+                            buffering,
+                            item,
+                            position,
+                            volume_pct: vol_opt,
+                            is_active,
+                            shuffle,
+                            repeat_context,
+                            repeat_track,
+                        } => {
+                            let tracked_pos = pos_tracker
+                                .lock()
+                                .map(|p| p.current_secs())
+                                .unwrap_or(soloist.last_pos_secs);
+                            let is_advancing = play_state == PlayState::Playing && !buffering;
+                            let new_pos_secs = position
+                                .as_ref()
+                                .map(|p| p.interpolated_secs(is_advancing));
+
+                            let near_end = soloist.last_dur_secs > 1.0
+                                && soloist.last_pos_secs.max(tracked_pos)
+                                    >= (soloist.last_dur_secs - 3.5).max(0.0);
+                            let ended_naturally = soloist.was_playing
+                                && !soloist.manual_stop
+                                && near_end
+                                && ((play_state == PlayState::Stopped && !buffering)
+                                    || (play_state == PlayState::Paused
+                                        && new_pos_secs.map(|x| x <= 0.5).unwrap_or(false)));
+
+                            if play_state == PlayState::Playing {
+                                soloist.manual_stop = false;
+                                soloist.was_playing = true;
+                                soloist.logged_in = true;
+                            } else if matches!(play_state, PlayState::Stopped | PlayState::Paused) {
+                                soloist.was_playing = false;
+                            }
+
+                            let updated_pos = if let Some(secs) = new_pos_secs {
+                                soloist.last_pos_secs = secs;
+                                if let Ok(mut p) = pos_tracker.lock() {
+                                    p.set(is_advancing, secs);
+                                }
+                                secs
+                            } else {
+                                let fallback = if play_state == PlayState::Stopped {
+                                    0.0
+                                } else {
+                                    tracked_pos
+                                };
+                                if let Ok(mut p) = pos_tracker.lock() {
+                                    p.set(is_advancing, fallback);
+                                }
+                                fallback
+                            };
+                            if is_advancing {
+                                play_notify.notify_one();
+                            }
+
+                            if let Some(ref tr) = item {
+                                soloist.last_dur_secs = tr.duration_secs;
+                            }
+                            if let Some(act) = is_active {
+                                soloist.is_active = act;
+                            }
+                            if let Some(vp) = vol_opt {
+                                volume_pct = vp;
+                            }
+                            let (codec, kbps) = soloist::quality_tier_to_soloist_telemetry(active_tier);
+                            if ended_naturally {
+                                soloist.was_playing = false;
+                            }
+
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.play_state = play_state;
+                                s.position_secs = updated_pos;
+                                s.codec = codec.to_string();
+                                s.bitrate_kbps = kbps;
+                                if let Some(tr) = item {
+                                    s.now_playing = Some(SpotifyNowPlaying {
+                                        uri: tr.uri,
+                                        title: tr.title,
+                                        artist: tr.artist,
+                                        album: tr.album,
+                                        duration_secs: tr.duration_secs,
+                                    });
+                                }
+                                if let Some(sh) = shuffle {
+                                    s.shuffle = sh;
+                                }
+                                if let Some(rc) = repeat_context {
+                                    s.repeat_context = rc;
+                                }
+                                if let Some(rt) = repeat_track {
+                                    s.repeat_track = rt;
+                                }
+                                if let Some(act) = is_active {
+                                    s.soloist_is_active = act;
+                                    if act {
+                                        s.active_device_name = Some("Audia (Soloist)".to_string());
+                                    }
+                                }
+                                if soloist.logged_in {
+                                    s.soloist_logged_in = true;
+                                    s.soloist_status = SoloistStatus::Ready;
+                                    s.audio_key_blocked = false;
+                                }
+                                if ended_naturally {
+                                    s.play_state = PlayState::Stopped;
+                                    s.track_finished_seq = s.track_finished_seq.wrapping_add(1);
+                                }
+                            });
+                        }
+                        soloist::SoloistEvent::TrackChanged { item } => {
+                            if let Some(tr) = item {
+                                soloist.last_dur_secs = tr.duration_secs;
+                                soloist.last_pos_secs = 0.0;
+                                if let Ok(mut p) = pos_tracker.lock() {
+                                    let playing = p.playing;
+                                    p.set(playing, 0.0);
+                                }
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.position_secs = 0.0;
+                                    s.now_playing = Some(SpotifyNowPlaying {
+                                        uri: tr.uri,
+                                        title: tr.title,
+                                        artist: tr.artist,
+                                        album: tr.album,
+                                        duration_secs: tr.duration_secs,
+                                    });
+                                });
+                            }
+                        }
+                        soloist::SoloistEvent::PositionSync(pos) => {
+                            let playing = pos_tracker.lock().map(|p| p.playing).unwrap_or(false);
+                            let secs = pos.interpolated_secs(playing);
+                            soloist.last_pos_secs = secs;
+                            if let Ok(mut p) = pos_tracker.lock() {
+                                p.set(playing, secs);
+                            }
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.position_secs = secs;
+                            });
+                        }
+                        soloist::SoloistEvent::VolumeChanged(v) => {
+                            volume_pct = v;
+                        }
+                        soloist::SoloistEvent::DeviceChanged { is_active } => {
+                            soloist.is_active = is_active;
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.soloist_is_active = is_active;
+                                if is_active {
+                                    s.active_device_name = Some("Audia (Soloist)".to_string());
+                                }
+                            });
+                        }
+                        soloist::SoloistEvent::OptionsChanged {
+                            shuffle,
+                            repeat_context,
+                            repeat_track,
+                        } => {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.shuffle = shuffle;
+                                s.repeat_context = repeat_context;
+                                s.repeat_track = repeat_track;
+                            });
+                        }
+                        soloist::SoloistEvent::Error(msg) => {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some(format!("Soloist: {msg}"));
+                            });
+                        }
+                        soloist::SoloistEvent::CommandResult(_)
+                        | soloist::SoloistEvent::Unknown(_) => {}
+                    },
+                    soloist::SoloistDriverMsg::Disconnected(reason) => {
+                        let mut exit_code: Option<i32> = None;
+                        if let Some(mut old) = soloist.running.take() {
+                            if let Ok(code) = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                old.wait_exit(),
+                            )
+                            .await
+                            {
+                                exit_code = code;
+                            }
+                            old.shutdown().await;
+                        }
+                        soloist.ev_rx = None;
+                        soloist.logged_in = false;
+                        soloist.is_active = false;
+                        soloist.was_playing = false;
+                        soloist.last_pos_secs = 0.0;
+                        soloist.last_dur_secs = 0.0;
+                        if let Ok(mut p) = pos_tracker.lock() {
+                            p.set(false, 0.0);
+                        }
+                        let (_, kbps) = quality_to_bitrate(active_tier);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.play_state = PlayState::Stopped;
+                            s.codec = "VORBIS".to_string();
+                            s.bitrate_kbps = kbps;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            if exit_code == Some(soloist::SOLOIST_EXIT_BUILD_EXPIRED) {
+                                s.soloist_status = SoloistStatus::BuildExpired;
+                                s.busy_message = Some(
+                                    "Spotify Soloist 90-day build expired. Click DOWNLOAD in SP -> ENG."
+                                        .to_string(),
+                                );
+                            } else {
+                                s.soloist_status = SoloistStatus::Error(reason.clone());
+                                s.busy_message = Some(reason);
+                            }
+                        });
+                    }
+                    soloist::SoloistDriverMsg::ProcessExited(code) => {
+                        if let Some(old) = soloist.running.take() {
+                            old.shutdown().await;
+                        }
+                        soloist.ev_rx = None;
+                        soloist.logged_in = false;
+                        soloist.is_active = false;
+                        soloist.was_playing = false;
+                        soloist.last_pos_secs = 0.0;
+                        soloist.last_dur_secs = 0.0;
+                        if let Ok(mut p) = pos_tracker.lock() {
+                            p.set(false, 0.0);
+                        }
+                        let (_, kbps) = quality_to_bitrate(active_tier);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.play_state = PlayState::Stopped;
+                            s.codec = "VORBIS".to_string();
+                            s.bitrate_kbps = kbps;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            if code == Some(soloist::SOLOIST_EXIT_BUILD_EXPIRED) {
+                                s.soloist_status = SoloistStatus::BuildExpired;
+                                s.busy_message = Some(
+                                    "Spotify Soloist 90-day build expired. Click DOWNLOAD in SP -> ENG."
+                                        .to_string(),
+                                );
+                            } else {
+                                let msg = format!(
+                                    "Soloist process exited (code {}).",
+                                    code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string())
+                                );
+                                s.soloist_status = SoloistStatus::Error(msg.clone());
+                                s.busy_message = Some(msg);
+                            }
+                        });
+                    }
+                }
+            }
+
             Some((attempt_id, oauth_res)) = oauth_done_rx.recv() => {
                 if active_oauth_id != Some(attempt_id) {
                     continue;
                 }
                 active_oauth_id = None;
-                active_oauth_cancel = None;
+                *active_oauth_cancel = None;
 
                 match oauth_res {
                     Ok(token) => {
@@ -1126,13 +2067,24 @@ async fn run_spotify_worker(
                         });
                         let creds = Credentials::with_access_token(&token.access_token);
                         let (br, kbps) = quality_to_bitrate(active_tier);
-                        mutate_snap(&snap, &update_tx, |s| {
-                            s.bitrate_kbps = kbps;
-                        });
+                        let soloist_owns_connect = soloist.running.is_some()
+                            || soloist.active_spawn_id.is_some()
+                            || soloist.downloading
+                            || {
+                                let cfg = soloist::inspect_config();
+                                cfg.binary_path.is_some() && cfg.has_api_key
+                            };
+                        if !soloist_owns_connect {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.codec = "VORBIS".to_string();
+                                s.bitrate_kbps = kbps;
+                            });
+                        }
                         match establish_session(
                             creds,
                             br,
                             normalize_enabled,
+                            !soloist_owns_connect,
                             audio_bus.clone(),
                             Arc::clone(&snap),
                             update_tx.clone(),
@@ -1142,10 +2094,29 @@ async fn run_spotify_worker(
                         .await
                         {
                             Ok(l) => {
-                                refresh_playlists_into(&l, &snap, &update_tx).await;
-                                load_liked_tracks_into(&l, &snap, &update_tx).await;
-                                refresh_devices_into(&l, &snap, &update_tx).await;
-                                live = Some(l);
+                                let sess = l.session.clone();
+                                *live = Some(l);
+                                spawn_initial_library_refresh(
+                                    sess,
+                                    Arc::clone(&snap),
+                                    update_tx.clone(),
+                                );
+                                if soloist_owns_connect
+                                    && soloist.running.is_none()
+                                    && soloist.active_spawn_id.is_none()
+                                    && !soloist.downloading
+                                {
+                                    soloist
+                                        .launch_spawn(
+                                            active_tier,
+                                            normalize_enabled,
+                                            volume_pct,
+                                            &snap,
+                                            &update_tx,
+                                            false,
+                                        )
+                                        .await;
+                                }
                             }
                             Err(e) => {
                                 mutate_snap(&snap, &update_tx, |s| {
@@ -1175,13 +2146,6 @@ async fn run_spotify_worker(
                 let Some(cmd) = maybe_cmd else { break };
                 match cmd {
                     SpotifyCmd::Shutdown => {
-                        oauth_cancel.store(true, Ordering::Relaxed);
-                        if let Some(c) = active_oauth_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
-                        }
-                        if let Some(l) = live.take() {
-                            l.shutdown().await;
-                        }
                         break;
                     }
                     SpotifyCmd::TryAutoSignIn => {
@@ -1192,15 +2156,26 @@ async fn run_spotify_worker(
                         if let Ok(cache) = Cache::new(Some(dir), None, None, None) {
                             if let Some(creds) = cache.credentials() {
                                 let (br, kbps) = quality_to_bitrate(active_tier);
+                                let soloist_owns_connect = soloist.running.is_some()
+                                    || soloist.active_spawn_id.is_some()
+                                    || soloist.downloading
+                                    || {
+                                        let cfg = soloist::inspect_config();
+                                        cfg.binary_path.is_some() && cfg.has_api_key
+                                    };
                                 mutate_snap(&snap, &update_tx, |s| {
                                     s.auth = SpotifyAuthState::Connecting;
-                                    s.bitrate_kbps = kbps;
+                                    if !soloist_owns_connect {
+                                        s.codec = "VORBIS".to_string();
+                                        s.bitrate_kbps = kbps;
+                                    }
                                     s.busy_message = Some("Reconnecting to Spotify...".to_string());
                                 });
                                 match establish_session(
                                     creds,
                                     br,
                                     normalize_enabled,
+                                    !soloist_owns_connect,
                                     audio_bus.clone(),
                                     Arc::clone(&snap),
                                     update_tx.clone(),
@@ -1210,10 +2185,29 @@ async fn run_spotify_worker(
                                 .await
                                 {
                                     Ok(l) => {
-                                        refresh_playlists_into(&l, &snap, &update_tx).await;
-                                        load_liked_tracks_into(&l, &snap, &update_tx).await;
-                                        refresh_devices_into(&l, &snap, &update_tx).await;
-                                        live = Some(l);
+                                        let sess = l.session.clone();
+                                        *live = Some(l);
+                                        spawn_initial_library_refresh(
+                                            sess,
+                                            Arc::clone(&snap),
+                                            update_tx.clone(),
+                                        );
+                                        if soloist_owns_connect
+                                            && soloist.running.is_none()
+                                            && soloist.active_spawn_id.is_none()
+                                            && !soloist.downloading
+                                        {
+                                            soloist
+                                                .launch_spawn(
+                                                    active_tier,
+                                                    normalize_enabled,
+                                                    volume_pct,
+                                                    &snap,
+                                                    &update_tx,
+                                                    false,
+                                                )
+                                                .await;
+                                        }
                                     }
                                     Err(e) => {
                                         mutate_snap(&snap, &update_tx, |s| {
@@ -1242,7 +2236,7 @@ async fn run_spotify_worker(
                         active_oauth_id = Some(attempt_id);
 
                         let attempt_cancel = Arc::new(AtomicBool::new(false));
-                        active_oauth_cancel = Some(Arc::clone(&attempt_cancel));
+                        *active_oauth_cancel = Some(Arc::clone(&attempt_cancel));
 
                         mutate_snap(&snap, &update_tx, |s| {
                             s.auth = SpotifyAuthState::WaitingForBrowser;
@@ -1300,6 +2294,8 @@ async fn run_spotify_worker(
                             c.store(true, Ordering::Relaxed);
                         }
                         active_oauth_id = None;
+                        soloist.manual_stop = true;
+                        soloist.stop_and_cancel().await;
                         if let Some(old) = live.take() {
                             old.shutdown().await;
                         }
@@ -1307,31 +2303,96 @@ async fn run_spotify_worker(
                         if let Ok(mut p) = pos_tracker.lock() {
                             p.set(false, 0.0);
                         }
+                        let cfg = soloist::inspect_config();
+                        let stopped_status = if cfg.binary_path.is_some() && cfg.has_api_key {
+                            SoloistStatus::Stopped
+                        } else {
+                            SoloistStatus::NotConfigured
+                        };
                         mutate_snap(&snap, &update_tx, |s| {
                             *s = SpotifySnapshot::default();
+                            s.soloist_status = stopped_status;
+                            s.soloist_binary_installed = cfg.binary_path.is_some();
+                            s.soloist_has_api_key = cfg.has_api_key;
+                            s.soloist_supported_platform = cfg.supported_platform;
                             s.busy_message = Some("Signed out of Spotify.".to_string());
                         });
                     }
                     SpotifyCmd::PlayUri(uri) => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let cmd = serde_json::json!({
-                                "endpoint": "play",
-                                "context": {
-                                    "uri": uri,
-                                    "url": format!("context://{uri}"),
-                                    "pages": [{ "tracks": [{ "uri": uri }] }]
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let cmd = serde_json::json!({
+                                    "endpoint": "play",
+                                    "context": {
+                                        "uri": uri,
+                                        "url": format!("context://{uri}"),
+                                        "pages": [{ "tracks": [{ "uri": uri }] }]
+                                    }
+                                });
+                                if let Err(e) = l.send_connect_command(&ext_id, cmd).await {
+                                    mutate_snap(&snap, &update_tx, |s| {
+                                        s.busy_message = Some(format!("Remote play failed: {e}"));
+                                    });
                                 }
+                            }
+                            continue;
+                        }
+                        if soloist.downloading {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Downloading Spotify Soloist...".to_string());
                             });
-                            if let Err(e) = l.send_connect_command(&ext_id, cmd).await {
+                            continue;
+                        }
+                        if soloist.active_spawn_id.is_some() {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Spotify Soloist is starting...".to_string());
+                            });
+                            continue;
+                        }
+                        if let Some(ref sol) = soloist.running {
+                            if soloist.logged_in {
+                                soloist.manual_stop = true;
+                                if !soloist.is_active {
+                                    sol.send(soloist::SoloistWsCmd::Activate);
+                                }
+                                sol.send(soloist::SoloistWsCmd::Play { uri: Some(uri) });
                                 mutate_snap(&snap, &update_tx, |s| {
-                                    s.busy_message = Some(format!("Remote play failed: {e}"));
+                                    s.audio_key_blocked = false;
+                                    s.busy_message = None;
+                                });
+                            } else {
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.busy_message = Some(
+                                        "Pair \"Audia\" once in the Spotify app (Devices -> Audia) to unlock Soloist playback."
+                                            .to_string(),
+                                    );
                                 });
                             }
                             continue;
                         }
+                        let Some(l) = live.as_mut() else { continue };
                         match SpotifyUri::from_uri(&uri) {
                             Ok(track_uri) => {
+                                if !l.legacy_audio_key_verified {
+                                    let (br, _) = quality_to_bitrate(active_tier);
+                                    match check_legacy_audio_key(&l.session, &track_uri, br).await {
+                                        LegacyKeyCheck::Verified => {
+                                            l.legacy_audio_key_verified = true;
+                                            mutate_snap(&snap, &update_tx, |s| {
+                                                s.audio_key_blocked = false;
+                                            });
+                                        }
+                                        LegacyKeyCheck::Blocked(msg) => {
+                                            mutate_snap(&snap, &update_tx, |s| {
+                                                s.audio_key_blocked = true;
+                                                s.play_state = PlayState::Stopped;
+                                                s.busy_message = Some(msg);
+                                            });
+                                            continue;
+                                        }
+                                        LegacyKeyCheck::Inconclusive => {}
+                                    }
+                                }
                                 l.player.load(track_uri, true, 0);
                             }
                             Err(e) => {
@@ -1342,73 +2403,143 @@ async fn run_spotify_worker(
                         }
                     }
                     SpotifyCmd::Play => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let _ = l
-                                .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "resume" }))
-                                .await;
-                        } else {
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let _ = l
+                                    .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "resume" }))
+                                    .await;
+                            }
+                        } else if let Some(ref sol) = soloist.running {
+                            if soloist.logged_in {
+                                soloist.manual_stop = false;
+                                if !soloist.is_active {
+                                    sol.send(soloist::SoloistWsCmd::Activate);
+                                }
+                                sol.send(soloist::SoloistWsCmd::Play { uri: None });
+                            }
+                        } else if let Some(l) = live.as_ref() {
                             l.player.play();
                         }
                     }
                     SpotifyCmd::Pause => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let _ = l
-                                .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "pause" }))
-                                .await;
+                        soloist.manual_stop = true;
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let _ = l
+                                    .send_connect_command(&ext_id, serde_json::json!({ "endpoint": "pause" }))
+                                    .await;
+                            }
                         }
-                        l.player.pause();
+                        if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::Pause);
+                        }
+                        if let Some(l) = live.as_ref() {
+                            l.player.pause();
+                        }
                     }
                     SpotifyCmd::Stop => {
+                        soloist.manual_stop = true;
+                        soloist.was_playing = false;
+                        if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::Pause);
+                            if let Ok(mut p) = pos_tracker.lock() {
+                                p.set(false, 0.0);
+                            }
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.play_state = PlayState::Stopped;
+                                s.position_secs = 0.0;
+                            });
+                        }
                         if let Some(l) = live.as_ref() {
                             l.player.stop();
                         }
                     }
                     SpotifyCmd::SeekMs(ms) => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let _ = l
-                                .send_connect_command(
-                                    &ext_id,
-                                    serde_json::json!({ "endpoint": "seek_to", "value": ms }),
-                                )
-                                .await;
-                        } else {
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({ "endpoint": "seek_to", "value": ms }),
+                                    )
+                                    .await;
+                            }
+                        } else if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SeekMs(ms));
+                        } else if let Some(l) = live.as_ref() {
                             l.player.seek(ms);
                         }
                     }
                     SpotifyCmd::NextConnect => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let _ = l
-                                .send_connect_command(
-                                    &ext_id,
-                                    serde_json::json!({ "endpoint": "skip_next" }),
-                                )
-                                .await;
-                        } else if let Some(spirc) = l.spirc.as_ref() {
+                        soloist.manual_stop = true;
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({ "endpoint": "skip_next" }),
+                                    )
+                                    .await;
+                            }
+                        } else if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SkipNext);
+                        } else if let Some(spirc) = live.as_ref().and_then(|l| l.spirc.as_ref()) {
                             let _ = spirc.next();
                         }
                     }
                     SpotifyCmd::PrevConnect => {
-                        let Some(l) = live.as_ref() else { continue };
-                        if let Some(ext_id) = l.active_external_device() {
-                            let _ = l
-                                .send_connect_command(
-                                    &ext_id,
-                                    serde_json::json!({ "endpoint": "skip_prev" }),
-                                )
-                                .await;
-                        } else if let Some(spirc) = l.spirc.as_ref() {
+                        soloist.manual_stop = true;
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
+                                let _ = l
+                                    .send_connect_command(
+                                        &ext_id,
+                                        serde_json::json!({ "endpoint": "skip_prev" }),
+                                    )
+                                    .await;
+                            }
+                        } else if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SkipPrev);
+                        } else if let Some(spirc) = live.as_ref().and_then(|l| l.spirc.as_ref()) {
                             let _ = spirc.prev();
                         }
                     }
+                    SpotifyCmd::SetVolume(vol) => {
+                        volume_pct = (vol.clamp(0.0, 1.0) * 100.0).round() as u8;
+                        if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SetVolume(volume_pct));
+                        }
+                    }
                     SpotifyCmd::SetQuality(tier) => {
-                        let (prev_br, _) = quality_to_bitrate(active_tier);
+                        let prev_tier = active_tier;
+                        let (prev_br, _) = quality_to_bitrate(prev_tier);
                         active_tier = tier;
+
+                        if soloist.running.is_some() || soloist.active_spawn_id.is_some() {
+                            let (codec, kbps) = soloist::quality_tier_to_soloist_telemetry(tier);
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.codec = codec.to_string();
+                                s.bitrate_kbps = kbps;
+                            });
+                            if prev_tier != tier {
+                                soloist.manual_stop = true;
+                                soloist
+                                    .launch_spawn(
+                                        active_tier,
+                                        normalize_enabled,
+                                        volume_pct,
+                                        &snap,
+                                        &update_tx,
+                                        false,
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
+
                         let (br, kbps) = quality_to_bitrate(tier);
                         mutate_snap(&snap, &update_tx, |s| {
+                            s.codec = "VORBIS".to_string();
                             s.bitrate_kbps = kbps;
                         });
                         if prev_br == br {
@@ -1436,6 +2567,7 @@ async fn run_spotify_worker(
                                         creds,
                                         br,
                                         normalize_enabled,
+                                        true,
                                         audio_bus.clone(),
                                         Arc::clone(&snap),
                                         update_tx.clone(),
@@ -1445,8 +2577,13 @@ async fn run_spotify_worker(
                                     .await
                                     {
                                         Ok(new_live) => {
-                                            refresh_devices_into(&new_live, &snap, &update_tx).await;
-                                            live = Some(new_live);
+                                            let sess = new_live.session.clone();
+                                            *live = Some(new_live);
+                                            tokio::spawn(refresh_devices_into(
+                                                sess,
+                                                Arc::clone(&snap),
+                                                update_tx.clone(),
+                                            ));
                                         }
                                         Err(e) => {
                                             let msg =
@@ -1473,15 +2610,29 @@ async fn run_spotify_worker(
                         }
                     }
                     SpotifyCmd::SetNormalize(enabled) => {
+                        let changed = normalize_enabled != enabled;
                         normalize_enabled = enabled;
                         audio_bus.set_normalize(enabled);
+                        if changed && (soloist.running.is_some() || soloist.active_spawn_id.is_some()) {
+                            soloist.manual_stop = true;
+                            soloist
+                                .launch_spawn(
+                                    active_tier,
+                                    normalize_enabled,
+                                    volume_pct,
+                                    &snap,
+                                    &update_tx,
+                                    false,
+                                )
+                                .await;
+                        }
                     }
                     SpotifyCmd::SetShuffle(enabled) => {
                         mutate_snap(&snap, &update_tx, |s| {
                             s.shuffle = enabled;
                         });
-                        if let Some(l) = live.as_ref() {
-                            if let Some(ext_id) = l.active_external_device() {
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
                                 let _ = l
                                     .send_connect_command(
                                         &ext_id,
@@ -1491,9 +2642,11 @@ async fn run_spotify_worker(
                                         }),
                                     )
                                     .await;
-                            } else if let Some(spirc) = l.spirc.as_ref() {
-                                let _ = spirc.shuffle(enabled);
                             }
+                        } else if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SetShuffle(enabled));
+                        } else if let Some(spirc) = live.as_ref().and_then(|l| l.spirc.as_ref()) {
+                            let _ = spirc.shuffle(enabled);
                         }
                     }
                     SpotifyCmd::SetRepeat { context, track } => {
@@ -1501,8 +2654,8 @@ async fn run_spotify_worker(
                             s.repeat_context = context;
                             s.repeat_track = track;
                         });
-                        if let Some(l) = live.as_ref() {
-                            if let Some(ext_id) = l.active_external_device() {
+                        if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
+                            if let Some(l) = live.as_ref() {
                                 let _ = l
                                     .send_connect_command(
                                         &ext_id,
@@ -1521,10 +2674,13 @@ async fn run_spotify_worker(
                                         }),
                                     )
                                     .await;
-                            } else if let Some(spirc) = l.spirc.as_ref() {
-                                let _ = spirc.repeat(context);
-                                let _ = spirc.repeat_track(track);
                             }
+                        } else if let Some(ref sol) = soloist.running {
+                            sol.send(soloist::SoloistWsCmd::SetRepeatContext(context));
+                            sol.send(soloist::SoloistWsCmd::SetRepeatTrack(track));
+                        } else if let Some(spirc) = live.as_ref().and_then(|l| l.spirc.as_ref()) {
+                            let _ = spirc.repeat(context);
+                            let _ = spirc.repeat_track(track);
                         }
                     }
                     SpotifyCmd::SetAutoplay(enabled) => {
@@ -1537,7 +2693,7 @@ async fn run_spotify_worker(
                             mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Refreshing Connect devices...".to_string());
                             });
-                            refresh_devices_into(l, &snap, &update_tx).await;
+                            refresh_devices_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
                         }
                     }
                     SpotifyCmd::TransferPlayback(device_id) => {
@@ -1576,8 +2732,14 @@ async fn run_spotify_worker(
                                     || target_name.eq_ignore_ascii_case("Audia");
                                 if is_local {
                                     l.set_external_device(None);
+                                    if let Some(ref sol) = soloist.running {
+                                        sol.send(soloist::SoloistWsCmd::Activate);
+                                    }
                                 } else {
                                     l.player.pause();
+                                    if let Some(ref sol) = soloist.running {
+                                        sol.send(soloist::SoloistWsCmd::Pause);
+                                    }
                                     l.set_external_device(Some(trimmed.clone()));
                                 }
                                 mutate_snap(&snap, &update_tx, |s| {
@@ -1586,7 +2748,7 @@ async fn run_spotify_worker(
                                     s.busy_message = None;
                                 });
                                 tokio::time::sleep(Duration::from_millis(350)).await;
-                                refresh_devices_into(l, &snap, &update_tx).await;
+                                refresh_devices_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
                             }
                             Err(e) => {
                                 mutate_snap(&snap, &update_tx, |s| {
@@ -1600,7 +2762,7 @@ async fn run_spotify_worker(
                             mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Loading playlists...".to_string());
                             });
-                            refresh_playlists_into(l, &snap, &update_tx).await;
+                            refresh_playlists_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
                         }
                     }
                     SpotifyCmd::LoadPlaylistTracks { id, name } => {
@@ -1655,7 +2817,7 @@ async fn run_spotify_worker(
                             mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Loading Liked Songs...".to_string());
                             });
-                            load_liked_tracks_into(l, &snap, &update_tx).await;
+                            load_liked_tracks_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
                         }
                     }
                     SpotifyCmd::LoadRecentlyPlayed => {
@@ -1841,6 +3003,168 @@ async fn run_spotify_worker(
                                 });
                             }
                         }
+                    }
+                    SpotifyCmd::SoloistDownload => {
+                        if soloist.downloading {
+                            continue;
+                        }
+                        soloist.downloading = true;
+                        soloist.manual_stop = true;
+                        // Stop any running or starting Soloist binary BEFORE downloading so
+                        // Windows never hits ERROR_ACCESS_DENIED overwriting a locked soloist.exe.
+                        soloist.stop_and_cancel().await;
+                        if let Ok(mut p) = pos_tracker.lock() {
+                            p.set(false, 0.0);
+                        }
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.play_state = PlayState::Stopped;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            s.soloist_status = SoloistStatus::Downloading;
+                            s.busy_message =
+                                Some("Downloading official Spotify Soloist binary...".to_string());
+                        });
+                        let tx = soloist_dl_tx.clone();
+                        tokio::spawn(async move {
+                            let res = soloist::download_official_soloist().await;
+                            let _ = tx.send(res);
+                        });
+                    }
+                    SpotifyCmd::SoloistSetBinaryPath(path) => {
+                        match soloist::save_custom_binary_path(&path) {
+                            Ok(()) => {
+                                let cfg = sync_soloist_config_snap(&snap, &update_tx);
+                                if cfg.has_api_key && !soloist.downloading {
+                                    if let Some(l) = live.as_mut() {
+                                        l.shutdown_spirc();
+                                        l.player.stop();
+                                    }
+                                    soloist
+                                        .launch_spawn(
+                                            active_tier,
+                                            normalize_enabled,
+                                            volume_pct,
+                                            &snap,
+                                            &update_tx,
+                                            false,
+                                        )
+                                        .await;
+                                } else if !cfg.has_api_key {
+                                    mutate_snap(&snap, &update_tx, |s| {
+                                        s.busy_message = Some(
+                                            "Soloist binary path saved. Paste your API key in SP -> ENG."
+                                                .to_string(),
+                                        );
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.soloist_status = SoloistStatus::Error(e.clone());
+                                    s.busy_message = Some(e);
+                                });
+                            }
+                        }
+                    }
+                    SpotifyCmd::SoloistSaveApiKey(key) => {
+                        match soloist::save_api_key(&key) {
+                            Ok(()) => {
+                                let cfg = sync_soloist_config_snap(&snap, &update_tx);
+                                if soloist.downloading {
+                                    mutate_snap(&snap, &update_tx, |s| {
+                                        s.busy_message = Some(
+                                            "API key saved. Finishing Soloist download..."
+                                                .to_string(),
+                                        );
+                                    });
+                                } else if cfg.binary_path.is_some() {
+                                    if let Some(l) = live.as_mut() {
+                                        l.shutdown_spirc();
+                                        l.player.stop();
+                                    }
+                                    soloist
+                                        .launch_spawn(
+                                            active_tier,
+                                            normalize_enabled,
+                                            volume_pct,
+                                            &snap,
+                                            &update_tx,
+                                            true,
+                                        )
+                                        .await;
+                                } else {
+                                    mutate_snap(&snap, &update_tx, |s| {
+                                        s.soloist_status = SoloistStatus::NotConfigured;
+                                        s.busy_message = Some(
+                                            "API key saved. Click DOWNLOAD in SP -> ENG to install Soloist."
+                                                .to_string(),
+                                        );
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.busy_message = Some(e);
+                                });
+                            }
+                        }
+                    }
+                    SpotifyCmd::SoloistClearApiKey => {
+                        soloist.manual_stop = true;
+                        soloist.stop_and_cancel().await;
+                        soloist::clear_api_key();
+                        let _ = sync_soloist_config_snap(&snap, &update_tx);
+                        let (_, kbps) = quality_to_bitrate(active_tier);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.soloist_status = SoloistStatus::NotConfigured;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            s.codec = "VORBIS".to_string();
+                            s.bitrate_kbps = kbps;
+                            s.busy_message = Some("Cleared Soloist API key.".to_string());
+                        });
+                    }
+                    SpotifyCmd::SoloistStart => {
+                        if soloist.downloading {
+                            continue;
+                        }
+                        if let Some(l) = live.as_mut() {
+                            l.shutdown_spirc();
+                            l.player.stop();
+                        }
+                        soloist
+                            .launch_spawn(
+                                active_tier,
+                                normalize_enabled,
+                                volume_pct,
+                                &snap,
+                                &update_tx,
+                                true,
+                            )
+                            .await;
+                    }
+                    SpotifyCmd::SoloistStop => {
+                        soloist.manual_stop = true;
+                        soloist.stop_and_cancel().await;
+                        if let Ok(mut p) = pos_tracker.lock() {
+                            p.set(false, 0.0);
+                        }
+                        let cfg = sync_soloist_config_snap(&snap, &update_tx);
+                        let stopped_status = if cfg.binary_path.is_some() && cfg.has_api_key {
+                            SoloistStatus::Stopped
+                        } else {
+                            SoloistStatus::NotConfigured
+                        };
+                        let (_, kbps) = quality_to_bitrate(active_tier);
+                        mutate_snap(&snap, &update_tx, |s| {
+                            s.play_state = PlayState::Stopped;
+                            s.soloist_status = stopped_status;
+                            s.soloist_logged_in = false;
+                            s.soloist_is_active = false;
+                            s.codec = "VORBIS".to_string();
+                            s.bitrate_kbps = kbps;
+                            s.busy_message = Some("Stopped Spotify Soloist engine.".to_string());
+                        });
                     }
                 }
             }

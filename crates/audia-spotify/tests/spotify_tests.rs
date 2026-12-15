@@ -4,10 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use audia_audio::PlayState;
 use audia_providers::{ProviderId, QualityTier, TrackSource};
 use audia_spotify::oauth::{
     bind_callback_listener, build_authorize_url, parse_oauth_callback_request_line, percent_encode,
     pkce_code_challenge, wait_for_callback_code, CallbackParseResult, OAuthError,
+};
+use audia_spotify::soloist::{
+    build_command_json, extract_soloist_from_tar_bytes, extract_soloist_from_zip_bytes,
+    official_cdn_asset_for, parse_event_json, quality_tier_to_soloist_enum,
+    quality_tier_to_soloist_telemetry, read_ws_endpoint, validate_binary_magic, write_audio_prefs,
+    SoloistEvent, SoloistStatus, SoloistWsCmd, WS_ADDR_FILE, WS_PORT_FILE,
 };
 use audia_spotify::{
     encode_query_component, extract_radio_track_uris, extract_spotify_uris,
@@ -399,4 +406,314 @@ fn spclient_uri_extraction_and_connect_cluster_parsing() {
     assert_eq!(devices[1].id, "dev_audia");
     assert!(!devices[1].is_active);
     assert_eq!(devices[1].volume_percent, Some(50));
+}
+
+fn make_tar_entry(name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
+    header[100..108].copy_from_slice(b"0000755\0");
+    let size_octal = format!("{:011o}\0", payload.len());
+    header[124..136].copy_from_slice(size_octal.as_bytes());
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    let rem = payload.len() % 512;
+    if rem != 0 {
+        out.extend(std::iter::repeat(0u8).take(512 - rem));
+    }
+    out
+}
+
+#[test]
+fn soloist_cdn_assets_quality_mapping_and_binary_magic_validation() {
+    assert_eq!(
+        official_cdn_asset_for("macos", "aarch64"),
+        Some((
+            "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz",
+            "tar.gz"
+        ))
+    );
+    assert_eq!(
+        official_cdn_asset_for("windows", "x86_64"),
+        Some((
+            "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip",
+            "zip"
+        ))
+    );
+    assert_eq!(
+        official_cdn_asset_for("linux", "x86_64"),
+        Some((
+            "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz",
+            "tar.gz"
+        ))
+    );
+    assert_eq!(
+        official_cdn_asset_for("linux", "aarch64"),
+        Some((
+            "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz",
+            "tar.gz"
+        ))
+    );
+    assert_eq!(
+        official_cdn_asset_for("linux", "arm"),
+        Some((
+            "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz",
+            "tar.gz"
+        ))
+    );
+    assert_eq!(official_cdn_asset_for("macos", "x86_64"), None);
+    assert_eq!(official_cdn_asset_for("freebsd", "x86_64"), None);
+
+    assert_eq!(quality_tier_to_soloist_enum(QualityTier::Highest), 5);
+    assert_eq!(quality_tier_to_soloist_enum(QualityTier::High), 4);
+    assert_eq!(quality_tier_to_soloist_enum(QualityTier::Medium), 3);
+    assert_eq!(quality_tier_to_soloist_enum(QualityTier::DataSaver), 2);
+
+    assert_eq!(
+        quality_tier_to_soloist_telemetry(QualityTier::Highest),
+        ("FLAC", 1411)
+    );
+    assert_eq!(
+        quality_tier_to_soloist_telemetry(QualityTier::High),
+        ("OGG", 320)
+    );
+
+    assert!(validate_binary_magic(b"MZ\x90\x00\x03\x00", "windows").is_ok());
+    assert!(validate_binary_magic(b"\x7FELF\x02\x01", "windows").is_err());
+    assert!(validate_binary_magic(b"\x7FELF\x02\x01", "linux").is_ok());
+    assert!(validate_binary_magic(b"MZ\x90\x00", "linux").is_err());
+    assert!(validate_binary_magic(&[0xCF, 0xFA, 0xED, 0xFE, 0x00], "macos").is_ok());
+    assert!(validate_binary_magic(&[0xFE, 0xED, 0xFA, 0xCF, 0x00], "macos").is_ok());
+    assert!(validate_binary_magic(b"NOPE", "macos").is_err());
+    assert!(validate_binary_magic(b"MZ", "windows").is_err());
+
+    let snap = SpotifySnapshot::default();
+    assert_eq!(snap.codec, "VORBIS");
+    assert_eq!(snap.soloist_status, SoloistStatus::NotConfigured);
+    assert_ne!(SoloistStatus::Stopped, SoloistStatus::NotConfigured);
+    assert_ne!(SoloistStatus::Stopped, SoloistStatus::Ready);
+    assert!(!snap.audio_key_blocked);
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn soloist_tar_and_zip_extraction_and_prefs_writer_roundtrip() {
+    // 1. Synthetic POSIX tar archive with decoy file + ./soloist binary
+    let fake_macho = [0xCF, 0xFA, 0xED, 0xFE, 0x11, 0x22, 0x33, 0x44];
+    let mut tar_bytes = make_tar_entry("README.txt", b"hello");
+    tar_bytes.extend_from_slice(&make_tar_entry("./soloist", &fake_macho));
+    tar_bytes.extend_from_slice(&[0u8; 1024]);
+    let extracted_tar = extract_soloist_from_tar_bytes(&tar_bytes).expect("extract from tar");
+    assert_eq!(extracted_tar, fake_macho);
+    assert!(extract_soloist_from_tar_bytes(&make_tar_entry("other", b"abc")).is_err());
+
+    // 2. Synthetic ZIP archive with directory named `soloist/` skipped cleanly + real soloist.exe
+    let fake_pe = b"MZ\x90\x00SOLOIST_TEST_PAYLOAD";
+    let mut zip_buf = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.add_directory("soloist/", opts).unwrap();
+        zw.start_file("bin/soloist.exe", opts).unwrap();
+        zw.write_all(fake_pe).unwrap();
+        zw.finish().unwrap();
+    }
+    let extracted_zip =
+        extract_soloist_from_zip_bytes(zip_buf.get_ref()).expect("extract from zip");
+    assert_eq!(extracted_zip.as_slice(), fake_pe);
+
+    // Directory-only `soloist/` entry must never be returned as an executable
+    let mut dir_only_zip = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut dir_only_zip);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.add_directory("soloist/", opts).unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(extract_soloist_from_zip_bytes(dir_only_zip.get_ref()).is_err());
+
+    // 3. Atomic prefs writer updates both global and per-user prefs while preserving unrelated keys
+    let unique = format!(
+        "audia_soloist_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_guard = TempDirGuard(std::env::temp_dir().join(unique));
+    let tmp_dir = &tmp_guard.0;
+    let user_dir = tmp_dir.join("settings").join("Users").join("alice-user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("settings").join("prefs"),
+        "storage.size=512\naudio.play_bitrate_enumeration=3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user_dir.join("prefs"),
+        "autologin.username=\"alice\"\naudio.normalize_v2=false\n",
+    )
+    .unwrap();
+
+    write_audio_prefs(tmp_dir, QualityTier::Highest, true).expect("write soloist prefs");
+
+    let global_prefs = std::fs::read_to_string(tmp_dir.join("settings").join("prefs")).unwrap();
+    assert!(global_prefs.contains("storage.size=512"));
+    assert!(global_prefs.contains("audio.play_bitrate_enumeration=5"));
+    assert!(global_prefs.contains("audio.play_bitrate_non_metered_enumeration=5"));
+    assert!(global_prefs.contains("audio.play_bitrate_non_metered_migrated=true"));
+    assert!(global_prefs.contains("audio.normalize_v2=true"));
+    assert!(global_prefs.contains("audio.crossfade_v2=false"));
+    assert!(!global_prefs.contains("audio.play_bitrate_enumeration=3"));
+
+    let user_prefs = std::fs::read_to_string(user_dir.join("prefs")).unwrap();
+    assert!(user_prefs.contains("autologin.username=\"alice\""));
+    assert!(user_prefs.contains("audio.play_bitrate_enumeration=5"));
+    assert!(user_prefs.contains("audio.normalize_v2=true"));
+
+    // 4. ws.addr / ws.port discovery
+    std::fs::write(tmp_dir.join(WS_ADDR_FILE), "127.0.0.1\n").unwrap();
+    std::fs::write(tmp_dir.join(WS_PORT_FILE), "49152\n").unwrap();
+    assert_eq!(
+        read_ws_endpoint(tmp_dir),
+        Some(("127.0.0.1".to_string(), 49152))
+    );
+}
+
+#[test]
+fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
+    let play_json = build_command_json(&SoloistWsCmd::Play {
+        uri: Some("spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()),
+    });
+    let parsed_cmd: serde_json::Value = serde_json::from_str(&play_json).unwrap();
+    assert_eq!(parsed_cmd["type"], "command");
+    assert_eq!(parsed_cmd["command"], "play");
+    assert_eq!(parsed_cmd["uri"], "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
+
+    let vol_json = build_command_json(&SoloistWsCmd::SetVolume(135));
+    let parsed_vol: serde_json::Value = serde_json::from_str(&vol_json).unwrap();
+    assert_eq!(parsed_vol["command"], "set_volume");
+    assert_eq!(parsed_vol["volume"], 100);
+
+    let seek_json = build_command_json(&SoloistWsCmd::SeekMs(42500));
+    let parsed_seek: serde_json::Value = serde_json::from_str(&seek_json).unwrap();
+    assert_eq!(parsed_seek["command"], "seek");
+    assert_eq!(parsed_seek["position_ms"], 42500);
+
+    // auth_state
+    let auth_ev = parse_event_json(
+        r#"{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"Audia"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        auth_ev,
+        SoloistEvent::AuthState {
+            logged_in: true,
+            is_active: false,
+            device_name: Some("Audia".to_string()),
+        }
+    );
+
+    // playback_state with rich nested item.decorations
+    let pb_ev = parse_event_json(
+        r#"{
+            "type": "playback_state",
+            "status": "playing",
+            "is_active": true,
+            "volume": 85,
+            "position": { "position_ms": 12500, "timestamp_ms": 0, "speed": 1.0 },
+            "options": { "shuffle": true, "repeat": "context" },
+            "item": {
+                "uri": "spotify:track:abc123",
+                "decorations": {
+                    "identity": { "name": "Lossless Track" },
+                    "creators": [
+                        { "entity": { "identity": { "name": "Artist One" } } },
+                        { "entity": { "name": "Artist Two" } }
+                    ],
+                    "parent": { "entity": { "identity": { "name": "Master Album" } } },
+                    "playback": { "duration_ms": 240000 }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    match pb_ev {
+        SoloistEvent::PlaybackState {
+            play_state,
+            buffering,
+            item,
+            position,
+            volume_pct,
+            is_active,
+            shuffle,
+            repeat_context,
+            repeat_track,
+        } => {
+            assert_eq!(play_state, PlayState::Playing);
+            assert!(!buffering);
+            let tr = item.expect("parsed item");
+            assert_eq!(tr.uri, "spotify:track:abc123");
+            assert_eq!(tr.title, "Lossless Track");
+            assert_eq!(tr.artist, "Artist One, Artist Two");
+            assert_eq!(tr.album, "Master Album");
+            assert!((tr.duration_secs - 240.0).abs() < 0.01);
+            assert_eq!(position.unwrap().position_ms, 12500);
+            assert_eq!(volume_pct, Some(85));
+            assert_eq!(is_active, Some(true));
+            assert_eq!(shuffle, Some(true));
+            assert_eq!(repeat_context, Some(true));
+            assert_eq!(repeat_track, Some(false));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    assert_eq!(
+        parse_event_json(r#"{"type":"volume_changed","volume":72}"#).unwrap(),
+        SoloistEvent::VolumeChanged(72)
+    );
+    assert_eq!(
+        parse_event_json(r#"{"type":"device_changed","is_active":true}"#).unwrap(),
+        SoloistEvent::DeviceChanged { is_active: true }
+    );
+    assert_eq!(
+        parse_event_json(r#"{"type":"options_changed","options":{"shuffle":false,"repeat":"track"}}"#)
+            .unwrap(),
+        SoloistEvent::OptionsChanged {
+            shuffle: false,
+            repeat_context: false,
+            repeat_track: true,
+        }
+    );
+    assert_eq!(
+        parse_event_json(r#"{"type":"error","message":"Not logged in"}"#).unwrap(),
+        SoloistEvent::Error("Not logged in".to_string())
+    );
+    // Float position_ms and timestamp_ms parsed defensively
+    match parse_event_json(
+        r#"{"type":"position_sync","position":{"position_ms":12345.6,"timestamp_ms":1700000000000.0,"speed":1.0}}"#,
+    )
+    .unwrap()
+    {
+        SoloistEvent::PositionSync(pos) => {
+            assert_eq!(pos.position_ms, 12346);
+            assert_eq!(pos.timestamp_ms, 1_700_000_000_000);
+            assert!((pos.speed - 1.0).abs() < 1e-6);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert!(parse_event_json("{bad json").is_err());
 }

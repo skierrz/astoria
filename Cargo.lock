@@ -380,6 +380,8 @@ dependencies = [
  "audia-providers",
  "base64 0.22.1",
  "dirs",
+ "flate2",
+ "futures-util",
  "getrandom 0.3.4",
  "librespot-connect",
  "librespot-core",
@@ -392,6 +394,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-tungstenite",
+ "zip",
 ]
 
 [[package]]
@@ -5176,6 +5180,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
