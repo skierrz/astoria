@@ -222,7 +222,7 @@ pub fn eq_fader_style(_theme: &iced::Theme, status: slider::Status) -> slider::S
     slider::Style {
         rail: slider::Rail {
             backgrounds: (MINT.into(), WELL_BG.into()),
-            width: 4.0,
+            width: 3.0,
             border: Border {
                 color: BORDER_SUBTLE,
                 width: 1.0,
@@ -231,7 +231,7 @@ pub fn eq_fader_style(_theme: &iced::Theme, status: slider::Status) -> slider::S
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Rectangle {
-                width: 10,
+                width: 8,
                 border_radius: 1.0.into(),
             },
             background: handle_bg.into(),

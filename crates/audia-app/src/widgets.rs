@@ -163,7 +163,6 @@ enum ClassicDragControl {
 pub struct ClassicViewport {
     pub skin: Arc<WszSkin>,
     pub state: ClassicRenderState,
-    pub scale: u32,
     pub bars: [f32; NUM_BARS],
     pub peaks: [f32; NUM_BARS],
     pub osc: [f32; OSC_SAMPLES],
@@ -227,7 +226,8 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<crate::Message>> {
-        let scale = self.scale.max(1) as f32;
+        // Viewport scaling (`scale_percent`) is handled by iced's `scale_factor`, so bounds and
+        // cursor positions here are already in exact 1x Winamp logical coordinates (`0..275`).
 
         // Always handle left release even if cursor moved outside the window bounds so no sprite sticks pressed.
         if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
@@ -238,9 +238,7 @@ impl canvas::Program<crate::Message> for ClassicViewport {
             }
             if let Some(pressed) = local.pressed_button.take() {
                 let activate = cursor.position_in(bounds).and_then(|pos| {
-                    let lx = pos.x / scale;
-                    let ly = pos.y / scale;
-                    let current = self.skin.hit_test(&self.state, lx, ly)?;
+                    let current = self.skin.hit_test(&self.state, pos.x, pos.y)?;
                     let same = match (pressed, current) {
                         (ClassicHit::PlaylistScroll(_), ClassicHit::PlaylistScroll(_)) => true,
                         (a, b) => a == b,
@@ -262,7 +260,7 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event {
             if let Some(ctrl) = local.drag_control {
                 if let Some(pos) = cursor.position_from(bounds.position()) {
-                    let hit = compute_drag_hit(ctrl, pos.x / scale, pos.y / scale);
+                    let hit = compute_drag_hit(ctrl, pos.x, pos.y);
                     return Some(
                         canvas::Action::publish(crate::Message::ClassicDrag(hit)).and_capture(),
                     );
@@ -272,8 +270,8 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         }
 
         let pos = cursor.position_in(bounds)?;
-        let lx = pos.x / scale;
-        let ly = pos.y / scale;
+        let lx = pos.x;
+        let ly = pos.y;
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -357,31 +355,30 @@ impl canvas::Program<crate::Message> for ClassicViewport {
         }
         let mut frame = Frame::new(renderer, bounds.size());
         {
-            let s = self.scale.max(1) as f32;
-            let vis_x = 24.0 * s;
-            let vis_y = 43.0 * s;
+            let vis_x = 24.0;
+            let vis_y = 43.0;
             let vc = &self.skin.vis_colors.colors;
 
             match self.state.vis_mode {
                 ClassicVisMode::Spectrum => {
                     for i in 0..NUM_BARS {
-                        let bx = vis_x + (i as f32 * 4.0) * s;
+                        let bx = vis_x + (i as f32 * 4.0);
                         let bh = (self.bars[i].clamp(0.0, 1.0) * 16.0).round() as usize;
                         for row in 0..bh {
-                            let py = vis_y + (15 - row) as f32 * s;
+                            let py = vis_y + (15 - row) as f32;
                             let c_idx = 17usize.saturating_sub(row).clamp(2, 17);
                             frame.fill_rectangle(
                                 Point::new(bx, py),
-                                Size::new(3.0 * s, s),
+                                Size::new(3.0, 1.0),
                                 rgba_to_color(vc[c_idx]),
                             );
                         }
                         let ph = (self.peaks[i].clamp(0.0, 1.0) * 15.0).round() as usize;
                         if ph > 0 {
-                            let py = vis_y + (15 - ph) as f32 * s;
+                            let py = vis_y + (15 - ph) as f32;
                             frame.fill_rectangle(
                                 Point::new(bx, py),
-                                Size::new(3.0 * s, s),
+                                Size::new(3.0, 1.0),
                                 rgba_to_color(vc[23]),
                             );
                         }
@@ -395,8 +392,8 @@ impl canvas::Program<crate::Message> for ClassicViewport {
                         let dist = (sample.abs() * 4.0).round() as usize;
                         let col = rgba_to_color(vc[18 + dist.min(4)]);
                         frame.fill_rectangle(
-                            Point::new(vis_x + (i as f32) * s, vis_y + y_off * s),
-                            Size::new(s, s),
+                            Point::new(vis_x + (i as f32), vis_y + y_off),
+                            Size::new(1.0, 1.0),
                             col,
                         );
                     }

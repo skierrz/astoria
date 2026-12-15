@@ -3,21 +3,21 @@
 //!
 //! Features:
 //! - Zero console popup on Windows; frameless, non-resizable, desktop-DPI scaled window
-//! - Compact Modernized Winamp unified shell + 100% pure Classic Winamp (`.wsz`) mode
-//!   with 1x default scale (`275` logical px), instant 1x/2x toggle, transparent `REGION.TXT`
-//!   cutouts, authentic pressed bitmaps, and floating Classic options menu
-//! - Persisted settings (`settings.json`), local `.wsz` skin library, and 1-click Archive.org
-//!   Winamp Skin Museum browser
-//! - Native Spotify Premium OAuth PKCE, YouTube / YouTube Music, and local audio playback
+//! - Authentic Classic Winamp (`.wsz`) default launch + Winamp-proportioned (`275px` wide)
+//!   Modernized Winamp stacked shell (`Main 116 + EQ 116 + Playlist/Bay 116 = 348px`)
+//! - Granular UI and skin scaling (`50%..=300%` in 1% increments) + Crisp (Nearest) / Smooth
+//!   (Linear) texture filtering in Opts and native macOS top menu bar (`View -> Scale`)
+//! - Native Spotify Premium (`spclient` + OAuth PKCE), YouTube / YouTube Music, and local audio
 //! - Shared 10-band biquad EQ and live 512-pt FFT spectrum/oscilloscope across all sources
 
+mod mac_menu;
 mod settings;
 mod skin_museum;
 mod theme;
 mod widgets;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use audia_audio::{
@@ -34,6 +34,7 @@ use audia_wsz::{
     EQ_HEIGHT, MAIN_HEIGHT, PL_HEIGHT, WINAMP_WIDTH,
 };
 use audia_youtube::{YouTubeAuthState, YouTubeManager, YouTubeSnapshot};
+use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{
     button, canvas, column, container, mouse_area, row, scrollable, slider, space, stack, text,
@@ -41,7 +42,11 @@ use iced::widget::{
 };
 use iced::{window, Alignment, Color, Element, Event, Length, Size, Subscription, Task, Theme};
 
-use settings::{cache_skin_file, discover_cached_skins, AppSettings, UiMode};
+use mac_menu::{MacMenuCommand, MacMenuState};
+use settings::{
+    cache_skin_file, discover_cached_skins, AppSettings, UiMode, DEFAULT_SCALE_PERCENT,
+    MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, SCALE_PRESETS,
+};
 use skin_museum::{default_base_skin_path, MuseumSkinEntry};
 use theme::{
     chassis_style, classic_backdrop_style, classic_menu_card_style, eq_fader_style,
@@ -50,10 +55,13 @@ use theme::{
 };
 use widgets::{visualizer_canvas, ClassicViewport};
 
-const MODERN_WIDTH: f32 = 500.0;
-const MODERN_FULL_H: f32 = 496.0;
-const MODERN_COMPACT_H: f32 = 176.0;
-const MODERN_SHADE_H: f32 = 40.0;
+const MODERN_WIDTH: f32 = WINAMP_WIDTH as f32;
+const MODERN_SHADE_H: f32 = 22.0;
+const MODERN_MAIN_H: f32 = MAIN_HEIGHT as f32;
+const MODERN_EQ_H: f32 = EQ_HEIGHT as f32;
+const MODERN_PL_H: f32 = PL_HEIGHT as f32;
+const MODERN_TABS_H: f32 = 22.0;
+const MODERN_FULL_H: f32 = MODERN_MAIN_H + MODERN_EQ_H + MODERN_PL_H; // 348.0 (exact Winamp stack)
 
 const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
     ("FLAT", [0.0; 10]),
@@ -63,14 +71,69 @@ const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
     ("ROCK", [4.0, 3.0, 1.0, -1.0, -1.5, 0.5, 2.5, 3.5, 4.0, 3.5]),
 ];
 
+struct ReactiveBridge {
+    spotify_rx: tokio::sync::watch::Receiver<u64>,
+    youtube_rx: tokio::sync::watch::Receiver<u64>,
+    mac_menu_rx: Option<tokio::sync::mpsc::UnboundedReceiver<MacMenuCommand>>,
+}
+
+static REACTIVE_BRIDGE: OnceLock<Mutex<Option<ReactiveBridge>>> = OnceLock::new();
+
+fn reactive_event_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(32, async |mut output| {
+        let bridge = REACTIVE_BRIDGE
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut g| g.take());
+        let Some(mut bridge) = bridge else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let _ = output.send(Message::SyncProviders).await;
+        loop {
+            tokio::select! {
+                res = bridge.spotify_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let _ = output.send(Message::SyncProviders).await;
+                }
+                res = bridge.youtube_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let _ = output.send(Message::SyncProviders).await;
+                }
+                Some(cmd) = async {
+                    match bridge.mac_menu_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let _ = output.send(Message::MacMenu(cmd)).await;
+                }
+            }
+        }
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
-    YouTube,
+    Deck,
     Spotify,
-    Queue,
-    Eq,
+    YouTube,
     Skins,
-    Sources,
+    Opts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassicOverlay {
+    None,
+    Menu,
+    Spotify,
+    YouTube,
+    Skins,
+    Opts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,36 +144,55 @@ enum ActiveBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum YouTubeSubMode {
-    Regular,
+pub enum SpotifyPanelView {
+    Tracks,
+    Playlists,
+    Devices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YouTubePanelView {
+    Tracks,
+    Mixes,
     Music,
     Library,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinsPanelView {
+    Local,
+    Museum,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Noop,
     Tick,
+    SyncProviders,
+    MacMenu(MacMenuCommand),
     WindowRawId(u64),
     DragWindow,
     MinimizeWindow,
     CloseWindow,
     ToggleMode,
-    SwitchToModernTab(DrawerTab),
+    SetMode(UiMode),
+    OpenOptions,
     ToggleShade,
-    ToggleQualityMenu,
     SelectQuality(QualityTier),
     CycleQuality,
     QuickStartSpotify,
     DefaultBaseSkinReady(Result<PathBuf, String>),
     SelectDrawerTab(DrawerTab),
-    ToggleDrawer,
     ToggleVisMode,
     ToggleSmoothFilter,
-    ToggleClassicScale,
+    SetSmoothFilter(bool),
+    SetScalePercent(u16),
+    AdjustScalePercent(i16),
+    ToggleDoubleSize,
     ToggleTimeMode,
+    SetClassicOverlay(ClassicOverlay),
     ToggleClassicMenu,
-    CloseClassicMenu,
+    CloseClassicOverlay,
     PlayPause,
     Stop,
     PrevTrack,
@@ -127,13 +209,15 @@ pub enum Message {
     SetPreamp(f32),
     SetEqBand(usize, f32),
     ApplyEqPreset(usize),
+    CycleEqPreset,
     OpenAudioFiles,
     OpenAudioFolder,
     ClearQueue,
     OpenWszSkinDialog,
     SelectLoadedSkin(usize),
-    ToggleClassicEq,
-    ToggleClassicPl,
+    SelectSkinsView(SkinsPanelView),
+    ToggleShowEq,
+    ToggleShowPl,
     ClassicPress(Option<ClassicHit>),
     ClassicDrag(ClassicHit),
     ClassicRelease(Option<ClassicHit>),
@@ -149,6 +233,7 @@ pub enum Message {
     SpotifySignIn,
     SpotifyCancelSignIn,
     SpotifySignOut,
+    SpotifySelectView(SpotifyPanelView),
     SpotifySearchInput(String),
     SpotifySearchSubmit,
     SpotifyLoadLiked,
@@ -158,14 +243,13 @@ pub enum Message {
     SpotifyPlayTrackFromList(usize),
     SpotifyQueueAllActive,
     SpotifyStartRadio,
-    SpotifyToggleDevices,
     SpotifyRefreshDevices,
     SpotifyTransferDevice(String),
     // YouTube & YouTube Music messages
     YouTubeSignIn,
     YouTubeCancelSignIn,
     YouTubeSignOut,
-    YouTubeSelectSubMode(YouTubeSubMode),
+    YouTubeSelectView(YouTubePanelView),
     YouTubeQueryInput(String),
     YouTubeSearchOrUrlSubmit,
     YouTubePlayUrlSubmit,
@@ -191,7 +275,19 @@ struct CliArgs {
     skin_path: Option<PathBuf>,
     audio_files: Vec<PathBuf>,
     force_mode: Option<UiMode>,
-    force_scale: Option<u32>,
+    force_scale_percent: Option<u16>,
+    force_smooth: Option<bool>,
+}
+
+fn parse_scale_arg(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim().trim_end_matches('%');
+    let parsed = trimmed.parse::<u16>().ok()?;
+    let pct = if parsed <= 4 {
+        parsed.saturating_mul(100)
+    } else {
+        parsed
+    };
+    Some(pct.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT))
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -200,7 +296,8 @@ fn parse_cli_args() -> CliArgs {
         skin_path: None,
         audio_files: Vec::new(),
         force_mode: None,
-        force_scale: None,
+        force_scale_percent: None,
+        force_smooth: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -222,17 +319,21 @@ fn parse_cli_args() -> CliArgs {
                 out.force_mode = Some(UiMode::Modernized);
             }
             "--1x" => {
-                out.force_scale = Some(1);
+                out.force_scale_percent = Some(100);
             }
             "--2x" => {
-                out.force_scale = Some(2);
+                out.force_scale_percent = Some(200);
             }
             "--scale" => {
                 if let Some(v) = args.next() {
-                    if let Ok(s) = v.parse::<u32>() {
-                        out.force_scale = Some(if s >= 2 { 2 } else { 1 });
-                    }
+                    out.force_scale_percent = parse_scale_arg(&v);
                 }
+            }
+            "--smooth" => {
+                out.force_smooth = Some(true);
+            }
+            "--crisp" => {
+                out.force_smooth = Some(false);
             }
             other => {
                 let p = PathBuf::from(other);
@@ -258,24 +359,22 @@ struct AudiaApp {
     last_sp_finished_seq: u64,
     last_sp_autoplay_seq: u64,
     sp_search_query: String,
-    sp_devices_open: bool,
+    sp_view: SpotifyPanelView,
 
     youtube: YouTubeManager,
     yt_snap: YouTubeSnapshot,
     last_yt_finished_seq: u64,
     yt_query: String,
-    yt_submode: YouTubeSubMode,
+    yt_view: YouTubePanelView,
     yt_home_requested: bool,
 
     active_backend: ActiveBackend,
 
     ui_mode: UiMode,
-    classic_scale: u32,
+    scale_percent: u16,
     shade_mode: bool,
-    drawer_open: bool,
     drawer_tab: DrawerTab,
-    quality_menu_open: bool,
-    classic_menu_open: bool,
+    classic_overlay: ClassicOverlay,
     smooth_filter: bool,
     time_remaining: bool,
     window_active: bool,
@@ -300,10 +399,11 @@ struct AudiaApp {
 
     skins: Vec<LoadedSkin>,
     active_skin_idx: usize,
+    skins_view: SkinsPanelView,
     prefer_builtin_skin: bool,
     user_overrode_skin: bool,
-    classic_show_eq: bool,
-    classic_show_pl: bool,
+    show_eq: bool,
+    show_pl: bool,
     classic_playlist_scroll: usize,
     classic_pressed: Option<ClassicHit>,
     classic_frame: iced::widget::image::Handle,
@@ -337,13 +437,22 @@ impl AudiaApp {
         let spotify = SpotifyManager::start(audio.shared_bus());
         let youtube = YouTubeManager::start(audio.shared_bus());
 
+        let bridge = ReactiveBridge {
+            spotify_rx: spotify.subscribe_updates(),
+            youtube_rx: youtube.subscribe_updates(),
+            mac_menu_rx: mac_menu::take_receiver(),
+        };
+        let cell = REACTIVE_BRIDGE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(bridge);
+        }
+
         let default_skin = Arc::new(WszSkin::default_clean_room());
         let mut skins = vec![LoadedSkin {
             skin: default_skin,
             path: None,
         }];
 
-        // Discover cached .wsz skins in local data directory
         for cached_path in discover_cached_skins() {
             if let Ok(skin) = WszSkin::from_path(&cached_path) {
                 skins.push(LoadedSkin {
@@ -393,9 +502,13 @@ impl AudiaApp {
         }
 
         let mut ui_mode = saved.ui_mode;
-        let classic_scale = cli.force_scale.unwrap_or(saved.classic_scale);
+        let scale_percent = cli
+            .force_scale_percent
+            .unwrap_or(saved.scale_percent)
+            .clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
+        let smooth_filter = cli.force_smooth.unwrap_or(saved.smooth_filter);
         let mut status_line =
-            "Ready. Sign into Spotify, browse Skin Museum, or drop audio / .wsz skins.".to_string();
+            "Ready. Click Spotify / YouTube in playlist or right-click for Opts.".to_string();
 
         if let Some(sp) = cli.skin_path {
             match WszSkin::from_path(&sp) {
@@ -441,32 +554,33 @@ impl AudiaApp {
         spotify.set_repeat(saved.repeat, false);
         youtube.set_quality(saved.quality);
 
+        let initial_sp_snap = spotify.snapshot();
+        let initial_yt_snap = youtube.snapshot();
+
         let mut app = Self {
             audio,
             media_controls,
             local_snap: AudioSnapshot::default(),
             last_local_finished_seq: 0,
             spotify,
-            sp_snap: SpotifySnapshot::default(),
+            sp_snap: initial_sp_snap,
             last_sp_finished_seq: 0,
             last_sp_autoplay_seq: 0,
             sp_search_query: String::new(),
-            sp_devices_open: false,
+            sp_view: SpotifyPanelView::Playlists,
             youtube,
-            yt_snap: YouTubeSnapshot::default(),
+            yt_snap: initial_yt_snap,
             last_yt_finished_seq: 0,
             yt_query: String::new(),
-            yt_submode: YouTubeSubMode::Regular,
+            yt_view: YouTubePanelView::Mixes,
             yt_home_requested: false,
             active_backend: ActiveBackend::Local,
             ui_mode,
-            classic_scale,
+            scale_percent,
             shade_mode: false,
-            drawer_open: true,
-            drawer_tab: DrawerTab::Spotify,
-            quality_menu_open: false,
-            classic_menu_open: false,
-            smooth_filter: saved.smooth_filter,
+            drawer_tab: DrawerTab::Deck,
+            classic_overlay: ClassicOverlay::None,
+            smooth_filter,
             time_remaining: saved.time_remaining,
             window_active: true,
             quality: saved.quality,
@@ -487,10 +601,11 @@ impl AudiaApp {
             last_classic_marquee_step: usize::MAX,
             skins,
             active_skin_idx,
+            skins_view: SkinsPanelView::Local,
             prefer_builtin_skin,
             user_overrode_skin,
-            classic_show_eq: saved.classic_show_eq,
-            classic_show_pl: saved.classic_show_pl,
+            show_eq: saved.classic_show_eq,
+            show_pl: saved.classic_show_pl,
             classic_playlist_scroll: 0,
             classic_pressed: None,
             classic_frame: iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
@@ -509,7 +624,7 @@ impl AudiaApp {
             for p in cli.audio_files {
                 app.queue.push(track_from_local_path(p));
             }
-            app.drawer_tab = DrawerTab::Queue;
+            app.drawer_tab = DrawerTab::Deck;
             app.play_track_at(0, true);
         }
 
@@ -533,6 +648,27 @@ impl AudiaApp {
         (app, Task::batch(tasks))
     }
 
+    fn scale_factor(&self) -> f32 {
+        (self.scale_percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT) as f32) / 100.0
+    }
+
+    fn mac_menu_state(&self) -> MacMenuState {
+        MacMenuState {
+            is_classic: self.ui_mode == UiMode::Classic,
+            scale_percent: self.scale_percent,
+            smooth_filter: self.smooth_filter,
+            show_eq: self.show_eq,
+            show_pl: self.show_pl,
+            shade_mode: self.shade_mode,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        }
+    }
+
+    fn sync_mac_menu(&self) {
+        mac_menu::sync_state(self.mac_menu_state());
+    }
+
     fn app_style(&self, _theme: &Theme) -> iced::theme::Style {
         match self.ui_mode {
             UiMode::Classic => iced::theme::Style {
@@ -554,10 +690,10 @@ impl AudiaApp {
                 .get(self.active_skin_idx)
                 .and_then(|s| s.path.clone()),
             prefer_builtin_skin: self.prefer_builtin_skin,
-            classic_scale: self.classic_scale,
+            scale_percent: self.scale_percent,
             smooth_filter: self.smooth_filter,
-            classic_show_eq: self.classic_show_eq,
-            classic_show_pl: self.classic_show_pl,
+            classic_show_eq: self.show_eq,
+            classic_show_pl: self.show_pl,
             time_remaining: self.time_remaining,
             volume: self.volume,
             balance: self.balance,
@@ -588,25 +724,38 @@ impl AudiaApp {
         self.settings_dirty = true;
     }
 
+    /// Returns the unscaled 1x base logical window size. `iced_winit` multiplies this by
+    /// `window.scale_factor() * self.scale_factor()` so both modes scale smoothly at any %.
     fn desired_window_size(&self) -> Size {
         match self.ui_mode {
             UiMode::Modernized => {
                 let h = if self.shade_mode {
                     MODERN_SHADE_H
-                } else if !self.drawer_open {
-                    MODERN_COMPACT_H + if self.quality_menu_open { 34.0 } else { 0.0 }
+                } else if self.drawer_tab != DrawerTab::Deck {
+                    MODERN_FULL_H
                 } else {
-                    MODERN_FULL_H + if self.quality_menu_open { 34.0 } else { 0.0 }
+                    match (self.show_eq, self.show_pl) {
+                        (true, true) => MODERN_FULL_H,
+                        (true, false) | (false, true) => MODERN_MAIN_H + MODERN_EQ_H,
+                        (false, false) => MODERN_MAIN_H + MODERN_TABS_H,
+                    }
                 };
                 Size::new(MODERN_WIDTH, h)
             }
             UiMode::Classic => {
-                let scale = self.classic_scale.max(1);
                 let mut lh = self.active_skin().logical_height(&self.classic_state_cache);
-                if self.classic_menu_open && lh < 136 {
-                    lh = 136;
+                let min_overlay_h = match self.classic_overlay {
+                    ClassicOverlay::None => 0,
+                    ClassicOverlay::Menu => 176,
+                    ClassicOverlay::Spotify
+                    | ClassicOverlay::YouTube
+                    | ClassicOverlay::Skins
+                    | ClassicOverlay::Opts => 272,
+                };
+                if lh < min_overlay_h {
+                    lh = min_overlay_h;
                 }
-                Size::new((WINAMP_WIDTH * scale) as f32, (lh * scale) as f32)
+                Size::new(WINAMP_WIDTH as f32, lh as f32)
             }
         }
     }
@@ -700,9 +849,9 @@ impl AudiaApp {
                     .as_deref()
                     .unwrap_or("SPOTIFY");
                 let sub = if np.artist.is_empty() {
-                    format!("{}  |  {}", np.album, dev)
+                    format!("{} | {}", np.album, dev)
                 } else {
-                    format!("{}  |  {}  |  {}", np.artist, np.album, dev)
+                    format!("{} | {}", np.artist, dev)
                 };
                 let marquee = if np.artist.is_empty() {
                     np.title.to_ascii_uppercase()
@@ -718,7 +867,7 @@ impl AudiaApp {
                 let sub = if np.artist.is_empty() {
                     tag.to_string()
                 } else {
-                    format!("{}  |  {}", np.artist, tag)
+                    format!("{} | {}", np.artist, tag)
                 };
                 let marquee = if np.artist.is_empty() {
                     np.title.to_ascii_uppercase()
@@ -730,16 +879,16 @@ impl AudiaApp {
         }
         if let Some(t) = self.current_idx.and_then(|i| self.queue.get(i)) {
             let sub = if t.artist.is_empty() {
-                format!("{}  |  {}", t.album, t.provider.short_tag())
+                format!("{} | {}", t.album, t.provider.short_tag())
             } else {
-                format!("{}  |  {}  |  {}", t.artist, t.album, t.provider.short_tag())
+                format!("{} | {}", t.artist, t.provider.short_tag())
             };
             return (t.title.clone(), sub, t.display_line().to_ascii_uppercase());
         }
         (
             "No track loaded".to_string(),
-            "Click Spotify / YouTube in playlist or right-click for menu".to_string(),
-            "AUDIA - CLICK PLAYLIST TO SIGN IN OR DROP AUDIO / .WSZ".to_string(),
+            "Click Spotify / YT or right-click for Opts".to_string(),
+            "AUDIA - CLICK PLAYLIST FOR SPOTIFY / YT OR RIGHT-CLICK OPTS".to_string(),
         )
     }
 
@@ -868,7 +1017,7 @@ impl AudiaApp {
                 self.user_overrode_skin = true;
                 if switch_to_classic {
                     self.ui_mode = UiMode::Classic;
-                    self.classic_menu_open = false;
+                    self.classic_overlay = ClassicOverlay::None;
                 }
                 self.status_line = if warn_count == 0 {
                     format!("Loaded .wsz skin: {name}")
@@ -877,6 +1026,7 @@ impl AudiaApp {
                 };
                 self.rebuild_classic_static_frame();
                 self.persist_settings_now();
+                self.sync_mac_menu();
             }
             Err(e) => {
                 self.status_line = format!("Failed to load .wsz skin: {e}");
@@ -889,10 +1039,18 @@ impl AudiaApp {
         let (_, bitrate_kbps, khz, channels) = self.current_telemetry();
 
         let rows: Vec<ClassicTrackRow> = if self.queue.is_empty() {
-            let sp_row = if matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. }) {
-                "OPEN SPOTIFY LIBRARY".to_string()
-            } else {
-                "SIGN IN TO SPOTIFY".to_string()
+            let sp_row = match &self.sp_snap.auth {
+                SpotifyAuthState::Connected { .. } => {
+                    if self.sp_snap.playlists.is_empty() {
+                        "OPEN SPOTIFY LIBRARY".to_string()
+                    } else {
+                        format!("SPOTIFY LIBRARY ({} PL)", self.sp_snap.playlists.len())
+                    }
+                }
+                SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting => {
+                    "SIGNING INTO SPOTIFY...".to_string()
+                }
+                _ => "SIGN IN TO SPOTIFY".to_string(),
             };
             vec![
                 ClassicTrackRow {
@@ -906,7 +1064,7 @@ impl AudiaApp {
                     is_current: false,
                 },
                 ClassicTrackRow {
-                    label: "SWITCH TO MODERNIZED MODE / SKINS".to_string(),
+                    label: format!("OPTS / SCALE {}% / SKINS", self.scale_percent),
                     duration_text: "GO".to_string(),
                     is_current: false,
                 },
@@ -952,8 +1110,8 @@ impl AudiaApp {
             balance: self.balance,
             shuffle: self.shuffle,
             repeat: self.repeat,
-            show_eq: self.classic_show_eq,
-            show_pl: self.classic_show_pl,
+            show_eq: self.show_eq,
+            show_pl: self.show_pl,
             shade_mode: self.shade_mode,
             eq_enabled: self.eq.enabled,
             eq_preamp_db: self.eq.preamp_db,
@@ -971,15 +1129,118 @@ impl AudiaApp {
         let st = self.build_classic_state();
         self.last_classic_clock_sec = st.elapsed_secs;
         self.last_classic_marquee_step = st.marquee_offset;
-        let render_scale = if self.smooth_filter && self.classic_scale > 1 {
-            1
-        } else {
-            self.classic_scale.max(1)
-        };
-        let img = self.active_skin().render_static_scaled(&st, render_scale);
+        // Always render at native 1x (275 x lh) so iced's `scale_factor` + `FilterMethod`
+        // (Nearest vs Linear) scales crisply or smoothly to any percentage (50%..300%).
+        let img = self.active_skin().render_static_scaled(&st, 1);
         self.classic_frame =
             iced::widget::image::Handle::from_rgba(img.width, img.height, img.pixels);
         self.classic_state_cache = st;
+    }
+
+    fn pull_provider_snapshots(&mut self) -> bool {
+        let prev_sp_auth = self.sp_snap.auth.clone();
+        let prev_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
+        let prev_sp_pl_len = self.sp_snap.playlists.len();
+        let prev_yt_auth = self.yt_snap.auth.clone();
+        let prev_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
+        let prev_yt_count = self.yt_snap.active_tracks.len();
+
+        self.local_snap = self.audio.snapshot();
+        self.sp_snap = self.spotify.snapshot();
+        self.yt_snap = self.youtube.snapshot();
+
+        // Auto-switch active backend if playback starts via Spotify Connect or YouTube URL
+        if self.sp_snap.play_state == PlayState::Playing
+            && self.active_backend != ActiveBackend::Spotify
+        {
+            self.audio.stop();
+            self.youtube.stop();
+            self.active_backend = ActiveBackend::Spotify;
+            self.rebuild_classic_static_frame();
+        } else if self.yt_snap.play_state == PlayState::Playing
+            && self.active_backend != ActiveBackend::YouTube
+        {
+            self.audio.stop();
+            self.spotify.pause();
+            self.active_backend = ActiveBackend::YouTube;
+            self.rebuild_classic_static_frame();
+        }
+
+        // Mirror Spotify Autoplay recommendations into queue when they arrive
+        if self.sp_snap.autoplay_seq != self.last_sp_autoplay_seq {
+            self.last_sp_autoplay_seq = self.sp_snap.autoplay_seq;
+            if !self.sp_snap.autoplay_tracks.is_empty() {
+                let start = self.queue.len();
+                for tr in self.sp_snap.autoplay_tracks.clone() {
+                    if !self.queue.iter().any(|existing| existing.id == tr.id) {
+                        self.queue.push(tr);
+                    }
+                }
+                if self.queue.len() > start
+                    && self.active_backend == ActiveBackend::Spotify
+                    && self.sp_snap.play_state != PlayState::Playing
+                {
+                    self.play_track_at(start, true);
+                }
+            }
+        }
+
+        // Append endless YouTube Mix continuation tracks when playing that mix
+        if self.active_backend == ActiveBackend::YouTube
+            && self.yt_snap.active_tracks.len() > prev_yt_count
+            && self.yt_snap.active_mix_id.is_some()
+        {
+            for tr in self.yt_snap.active_tracks.iter().skip(prev_yt_count) {
+                if !self.queue.iter().any(|q| q.id == tr.id) {
+                    self.queue.push(tr.clone());
+                }
+            }
+        }
+
+        if let Ok(dsp) = self.audio.shared_bus().dsp.lock() {
+            if (dsp.volume - self.volume).abs() > 0.015 {
+                self.volume = dsp.volume;
+                self.mark_settings_dirty();
+            }
+        }
+
+        if let Some(err) = self.local_snap.last_error.clone() {
+            self.status_line = format!("Audio error: {err}");
+        } else if let Some(msg) = self.yt_snap.busy_message.clone() {
+            self.status_line = msg;
+        } else if let Some(msg) = self.sp_snap.busy_message.clone() {
+            self.status_line = msg;
+        }
+
+        if self.local_snap.track_finished_seq != self.last_local_finished_seq {
+            self.last_local_finished_seq = self.local_snap.track_finished_seq;
+            if self.active_backend == ActiveBackend::Local {
+                self.advance_next();
+            }
+        }
+
+        if self.sp_snap.track_finished_seq != self.last_sp_finished_seq {
+            self.last_sp_finished_seq = self.sp_snap.track_finished_seq;
+            if self.active_backend == ActiveBackend::Spotify && !self.queue.is_empty() {
+                self.advance_next();
+            }
+        }
+
+        if self.yt_snap.track_finished_seq != self.last_yt_finished_seq {
+            self.last_yt_finished_seq = self.yt_snap.track_finished_seq;
+            if self.active_backend == ActiveBackend::YouTube && !self.queue.is_empty() {
+                self.advance_next();
+            }
+        }
+
+        let new_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
+        let new_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
+
+        prev_sp_auth != self.sp_snap.auth
+            || prev_yt_auth != self.yt_snap.auth
+            || prev_sp_uri != new_sp_uri
+            || prev_yt_uri != new_yt_uri
+            || prev_sp_pl_len != self.sp_snap.playlists.len()
     }
 
     fn advance_next(&mut self) {
@@ -1003,7 +1264,6 @@ impl AudiaApp {
                 Some(_) if self.repeat => 0,
                 None => 0,
                 Some(last_idx) => {
-                    // Trigger Spotify Autoplay or YouTube endless Mix continuation at end of queue
                     if self.active_backend == ActiveBackend::Spotify && self.autoplay {
                         if let Some(TrackSource::RemoteUri {
                             provider: ProviderId::Spotify,
@@ -1021,7 +1281,6 @@ impl AudiaApp {
                 }
             }
         };
-        // Pre-fetch next page of endless YouTube mix when nearing the end
         if self.active_backend == ActiveBackend::YouTube
             && next + 2 >= self.queue.len()
             && self.yt_snap.active_mix_continuation.is_some()
@@ -1088,11 +1347,11 @@ impl AudiaApp {
             ClassicHit::Eject => self.update(Message::ToggleClassicMenu),
             ClassicHit::Shuffle => self.update(Message::ToggleShuffle),
             ClassicHit::Repeat => self.update(Message::ToggleRepeat),
-            ClassicHit::ToggleEq => self.update(Message::ToggleClassicEq),
-            ClassicHit::TogglePl => self.update(Message::ToggleClassicPl),
+            ClassicHit::ToggleEq => self.update(Message::ToggleShowEq),
+            ClassicHit::TogglePl => self.update(Message::ToggleShowPl),
             ClassicHit::ToggleVis => self.update(Message::ToggleVisMode),
             ClassicHit::ToggleTimeMode => self.update(Message::ToggleTimeMode),
-            ClassicHit::ClutterDoubleSize => self.update(Message::ToggleClassicScale),
+            ClassicHit::ClutterDoubleSize => self.update(Message::ToggleDoubleSize),
             ClassicHit::MainMenu => self.update(Message::ToggleClassicMenu),
             ClassicHit::ToggleShade => self.update(Message::ToggleShade),
             ClassicHit::Seek(frac) => {
@@ -1103,18 +1362,16 @@ impl AudiaApp {
             ClassicHit::Balance(b) => self.update(Message::SetBalance(b)),
             ClassicHit::EqToggleOn => self.update(Message::ToggleEqEnabled),
             ClassicHit::EqToggleAuto => self.update(Message::ToggleNormalize),
-            ClassicHit::EqPresets => {
-                self.eq_preset_idx = (self.eq_preset_idx + 1) % EQ_PRESETS.len();
-                self.update(Message::ApplyEqPreset(self.eq_preset_idx))
-            }
+            ClassicHit::EqPresets => self.update(Message::CycleEqPreset),
             ClassicHit::EqPreamp(db) => self.update(Message::SetPreamp(db)),
             ClassicHit::EqBand(band, db) => self.update(Message::SetEqBand(band, db)),
             ClassicHit::PlaylistRow(idx) => {
                 if self.queue.is_empty() {
+                    // Stay in Classic Winamp skin mode - open overlays in place instead of forcing Modernized.
                     match idx {
                         0 => self.update(Message::QuickStartSpotify),
-                        1 => self.update(Message::SwitchToModernTab(DrawerTab::YouTube)),
-                        2 => self.update(Message::SwitchToModernTab(DrawerTab::Skins)),
+                        1 => self.update(Message::SetClassicOverlay(ClassicOverlay::YouTube)),
+                        2 => self.update(Message::SetClassicOverlay(ClassicOverlay::Opts)),
                         _ => Task::none(),
                     }
                 } else {
@@ -1137,7 +1394,43 @@ impl AudiaApp {
                 {
                     let _ = raw_id;
                 }
+                mac_menu::install(self.mac_menu_state());
                 self.sync_os_media_controls();
+            }
+            Message::MacMenu(cmd) => match cmd {
+                MacMenuCommand::SetModeClassic => return self.update(Message::SetMode(UiMode::Classic)),
+                MacMenuCommand::SetModeModernized => {
+                    return self.update(Message::SetMode(UiMode::Modernized));
+                }
+                MacMenuCommand::ToggleMode => return self.update(Message::ToggleMode),
+                MacMenuCommand::SetScalePercent(pct) => {
+                    return self.update(Message::SetScalePercent(pct));
+                }
+                MacMenuCommand::ZoomIn => return self.update(Message::AdjustScalePercent(10)),
+                MacMenuCommand::ZoomOut => return self.update(Message::AdjustScalePercent(-10)),
+                MacMenuCommand::ResetScale => {
+                    return self.update(Message::SetScalePercent(DEFAULT_SCALE_PERCENT));
+                }
+                MacMenuCommand::ToggleDoubleSize => return self.update(Message::ToggleDoubleSize),
+                MacMenuCommand::SetFilterCrisp => return self.update(Message::SetSmoothFilter(false)),
+                MacMenuCommand::SetFilterSmooth => return self.update(Message::SetSmoothFilter(true)),
+                MacMenuCommand::ToggleEq => return self.update(Message::ToggleShowEq),
+                MacMenuCommand::TogglePl => return self.update(Message::ToggleShowPl),
+                MacMenuCommand::ToggleShade => return self.update(Message::ToggleShade),
+                MacMenuCommand::OpenOptions => return self.update(Message::OpenOptions),
+                MacMenuCommand::PlayPause => return self.update(Message::PlayPause),
+                MacMenuCommand::Stop => return self.update(Message::Stop),
+                MacMenuCommand::PrevTrack => return self.update(Message::PrevTrack),
+                MacMenuCommand::NextTrack => return self.update(Message::NextTrack),
+                MacMenuCommand::ToggleShuffle => return self.update(Message::ToggleShuffle),
+                MacMenuCommand::ToggleRepeat => return self.update(Message::ToggleRepeat),
+            },
+            Message::SyncProviders => {
+                let visual_changed = self.pull_provider_snapshots();
+                self.sync_os_media_controls();
+                if self.ui_mode == UiMode::Classic && visual_changed {
+                    self.rebuild_classic_static_frame();
+                }
             }
             Message::DragWindow => return window::latest().and_then(window::drag),
             Message::MinimizeWindow => {
@@ -1150,12 +1443,7 @@ impl AudiaApp {
                 return window::latest().and_then(window::close);
             }
             Message::Tick => {
-                self.local_snap = self.audio.snapshot();
-                let prev_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
-                let prev_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
-                let prev_yt_count = self.yt_snap.active_tracks.len();
-                self.sp_snap = self.spotify.snapshot();
-                self.yt_snap = self.youtube.snapshot();
+                let visual_changed = self.pull_provider_snapshots();
 
                 // Poll OS Media Keys (Windows SMTC, macOS Now Playing, Linux MPRIS2)
                 let os_cmds = self.media_controls.poll_events();
@@ -1197,92 +1485,8 @@ impl AudiaApp {
                     }
                 }
 
-                // Auto-switch active backend if user starts playing via Spotify Connect or YouTube URL
-                if self.sp_snap.play_state == PlayState::Playing
-                    && self.active_backend != ActiveBackend::Spotify
-                {
-                    self.audio.stop();
-                    self.youtube.stop();
-                    self.active_backend = ActiveBackend::Spotify;
-                    self.rebuild_classic_static_frame();
-                } else if self.yt_snap.play_state == PlayState::Playing
-                    && self.active_backend != ActiveBackend::YouTube
-                {
-                    self.audio.stop();
-                    self.spotify.pause();
-                    self.active_backend = ActiveBackend::YouTube;
-                    self.rebuild_classic_static_frame();
-                }
-
-                // Mirror Spotify Autoplay recommendations into queue when they arrive
-                if self.sp_snap.autoplay_seq != self.last_sp_autoplay_seq {
-                    self.last_sp_autoplay_seq = self.sp_snap.autoplay_seq;
-                    if !self.sp_snap.autoplay_tracks.is_empty() {
-                        let start = self.queue.len();
-                        for tr in self.sp_snap.autoplay_tracks.clone() {
-                            if !self.queue.iter().any(|existing| existing.id == tr.id) {
-                                self.queue.push(tr);
-                            }
-                        }
-                        if self.queue.len() > start
-                            && self.active_backend == ActiveBackend::Spotify
-                            && self.sp_snap.play_state != PlayState::Playing
-                        {
-                            self.play_track_at(start, true);
-                        }
-                    }
-                }
-
-                // Append newly fetched endless YouTube Mix continuation tracks to queue if playing that mix
-                if self.active_backend == ActiveBackend::YouTube
-                    && self.yt_snap.active_tracks.len() > prev_yt_count
-                    && self.yt_snap.active_mix_id.is_some()
-                {
-                    for tr in self.yt_snap.active_tracks.iter().skip(prev_yt_count) {
-                        if !self.queue.iter().any(|q| q.id == tr.id) {
-                            self.queue.push(tr.clone());
-                        }
-                    }
-                }
-
-                if let Ok(dsp) = self.audio.shared_bus().dsp.lock() {
-                    if (dsp.volume - self.volume).abs() > 0.015 {
-                        self.volume = dsp.volume;
-                        self.mark_settings_dirty();
-                    }
-                }
-
                 if self.current_play_state() == PlayState::Playing {
                     self.marquee_tick = self.marquee_tick.wrapping_add(1);
-                }
-
-                if let Some(err) = self.local_snap.last_error.clone() {
-                    self.status_line = format!("Audio error: {err}");
-                } else if let Some(msg) = self.yt_snap.busy_message.clone() {
-                    self.status_line = msg;
-                } else if let Some(msg) = self.sp_snap.busy_message.clone() {
-                    self.status_line = msg;
-                }
-
-                if self.local_snap.track_finished_seq != self.last_local_finished_seq {
-                    self.last_local_finished_seq = self.local_snap.track_finished_seq;
-                    if self.active_backend == ActiveBackend::Local {
-                        self.advance_next();
-                    }
-                }
-
-                if self.sp_snap.track_finished_seq != self.last_sp_finished_seq {
-                    self.last_sp_finished_seq = self.sp_snap.track_finished_seq;
-                    if self.active_backend == ActiveBackend::Spotify && !self.queue.is_empty() {
-                        self.advance_next();
-                    }
-                }
-
-                if self.yt_snap.track_finished_seq != self.last_yt_finished_seq {
-                    self.last_yt_finished_seq = self.yt_snap.track_finished_seq;
-                    if self.active_backend == ActiveBackend::YouTube && !self.queue.is_empty() {
-                        self.advance_next();
-                    }
                 }
 
                 self.sync_os_media_controls();
@@ -1296,66 +1500,74 @@ impl AudiaApp {
                 if self.ui_mode == UiMode::Classic {
                     let cur_sec = self.current_elapsed_secs() as u32;
                     let cur_marquee = self.marquee_tick / 3;
-                    let new_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
-                    let new_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
                     let marquee_scrolls = self.classic_state_cache.track_marquee.chars().count() > 30;
-                    if cur_sec != self.last_classic_clock_sec
+                    if visual_changed
+                        || cur_sec != self.last_classic_clock_sec
                         || (marquee_scrolls && cur_marquee != self.last_classic_marquee_step)
-                        || prev_sp_uri != new_sp_uri
-                        || prev_yt_uri != new_yt_uri
                     {
                         self.rebuild_classic_static_frame();
                     }
                 }
             }
             Message::ToggleMode => {
-                self.ui_mode = match self.ui_mode {
+                let target = match self.ui_mode {
                     UiMode::Modernized => UiMode::Classic,
                     UiMode::Classic => UiMode::Modernized,
                 };
-                self.quality_menu_open = false;
-                self.classic_menu_open = false;
+                return self.update(Message::SetMode(target));
+            }
+            Message::SetMode(mode) => {
+                if self.ui_mode == mode {
+                    return Task::none();
+                }
+                self.ui_mode = mode;
+                self.classic_overlay = ClassicOverlay::None;
                 self.classic_pressed = None;
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
                 self.persist_settings_now();
+                self.sync_mac_menu();
                 return self.sync_window_size();
             }
-            Message::SwitchToModernTab(tab) => {
-                self.ui_mode = UiMode::Modernized;
-                self.classic_menu_open = false;
-                self.classic_pressed = None;
+            Message::OpenOptions => {
                 self.shade_mode = false;
-                self.drawer_open = true;
-                self.drawer_tab = tab;
-                if tab == DrawerTab::YouTube {
-                    self.ensure_youtube_loaded();
+                match self.ui_mode {
+                    UiMode::Classic => {
+                        self.classic_overlay = if self.classic_overlay == ClassicOverlay::Opts {
+                            ClassicOverlay::None
+                        } else {
+                            ClassicOverlay::Opts
+                        };
+                        self.classic_pressed = None;
+                        self.rebuild_classic_static_frame();
+                    }
+                    UiMode::Modernized => {
+                        self.drawer_tab = if self.drawer_tab == DrawerTab::Opts {
+                            DrawerTab::Deck
+                        } else {
+                            DrawerTab::Opts
+                        };
+                    }
                 }
-                self.persist_settings_now();
+                self.sync_mac_menu();
                 return self.sync_window_size();
             }
             Message::ToggleShade => {
                 self.shade_mode = !self.shade_mode;
-                self.quality_menu_open = false;
-                self.classic_menu_open = false;
+                self.classic_overlay = ClassicOverlay::None;
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
-                return self.sync_window_size();
-            }
-            Message::ToggleQualityMenu => {
-                self.quality_menu_open = !self.quality_menu_open;
+                self.sync_mac_menu();
                 return self.sync_window_size();
             }
             Message::SelectQuality(q) => {
                 self.quality = q;
-                self.quality_menu_open = false;
                 self.spotify.set_quality(q);
                 self.youtube.set_quality(q);
                 self.status_line = format!("Playback quality set to {}", q.label());
                 self.persist_settings_now();
-                return self.sync_window_size();
             }
             Message::CycleQuality => {
                 let idx = QualityTier::ALL
@@ -1363,28 +1575,31 @@ impl AudiaApp {
                     .position(|&t| t == self.quality)
                     .unwrap_or(0);
                 let next = QualityTier::ALL[(idx + 1) % QualityTier::ALL.len()];
-                self.quality = next;
-                self.spotify.set_quality(next);
-                self.youtube.set_quality(next);
-                self.status_line = format!("Playback quality set to {}", next.label());
-                self.persist_settings_now();
+                return self.update(Message::SelectQuality(next));
             }
             Message::QuickStartSpotify => {
-                self.classic_menu_open = false;
-                self.classic_pressed = None;
-                self.ui_mode = UiMode::Modernized;
+                // Keep the user in their current mode (Classic Winamp stays Classic Winamp!)
                 self.shade_mode = false;
-                self.drawer_open = true;
-                self.drawer_tab = DrawerTab::Spotify;
+                self.classic_pressed = None;
                 if matches!(
                     self.sp_snap.auth,
                     SpotifyAuthState::SignedOut | SpotifyAuthState::Error(_)
                 ) {
                     self.spotify.sign_in_oauth();
+                    self.sp_snap = self.spotify.snapshot();
                     self.status_line = "Opening browser for Spotify OAuth sign-in...".to_string();
                 }
-                self.persist_settings_now();
-                return self.sync_window_size();
+                match self.ui_mode {
+                    UiMode::Classic => {
+                        self.classic_overlay = ClassicOverlay::Spotify;
+                        self.rebuild_classic_static_frame();
+                        return self.sync_window_size();
+                    }
+                    UiMode::Modernized => {
+                        self.drawer_tab = DrawerTab::Spotify;
+                        return self.sync_window_size();
+                    }
+                }
             }
             Message::DefaultBaseSkinReady(res) => {
                 if let Ok(path) = res {
@@ -1413,19 +1628,11 @@ impl AudiaApp {
                 }
             }
             Message::SelectDrawerTab(tab) => {
-                if self.drawer_open && self.drawer_tab == tab {
-                    self.drawer_open = false;
-                } else {
-                    self.drawer_open = true;
-                    self.drawer_tab = tab;
-                    if tab == DrawerTab::YouTube {
-                        self.ensure_youtube_loaded();
-                    }
+                self.shade_mode = false;
+                self.drawer_tab = tab;
+                if tab == DrawerTab::YouTube {
+                    self.ensure_youtube_loaded();
                 }
-                return self.sync_window_size();
-            }
-            Message::ToggleDrawer => {
-                self.drawer_open = !self.drawer_open;
                 return self.sync_window_size();
             }
             Message::ToggleVisMode => {
@@ -1438,29 +1645,42 @@ impl AudiaApp {
                 }
             }
             Message::ToggleSmoothFilter => {
-                self.smooth_filter = !self.smooth_filter;
+                let next = !self.smooth_filter;
+                return self.update(Message::SetSmoothFilter(next));
+            }
+            Message::SetSmoothFilter(smooth) => {
+                self.smooth_filter = smooth;
                 self.status_line = if self.smooth_filter {
-                    "Classic filter: Smooth (Linear)".to_string()
+                    format!("Texture filter: Smooth Linear ({}%)", self.scale_percent)
                 } else {
-                    format!("Classic filter: Crisp {}x (Nearest)", self.classic_scale)
+                    format!("Texture filter: Crisp Nearest ({}%)", self.scale_percent)
                 };
                 self.persist_settings_now();
-                if self.ui_mode == UiMode::Classic {
-                    self.rebuild_classic_static_frame();
-                }
+                self.sync_mac_menu();
             }
-            Message::ToggleClassicScale => {
-                self.classic_scale = if self.classic_scale == 1 { 2 } else { 1 };
-                self.status_line = format!(
-                    "Classic scale: {}x ({} logical px)",
-                    self.classic_scale,
-                    WINAMP_WIDTH * self.classic_scale
-                );
-                self.persist_settings_now();
+            Message::SetScalePercent(pct) => {
+                let clamped = pct.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
+                if self.scale_percent == clamped {
+                    return Task::none();
+                }
+                self.scale_percent = clamped;
+                self.status_line = format!("Scale: {}%", self.scale_percent);
+                self.mark_settings_dirty();
+                self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
-                    return self.sync_window_size();
                 }
+                return self.sync_window_size();
+            }
+            Message::AdjustScalePercent(delta) => {
+                let next = (self.scale_percent as i32 + delta as i32)
+                    .clamp(MIN_SCALE_PERCENT as i32, MAX_SCALE_PERCENT as i32)
+                    as u16;
+                return self.update(Message::SetScalePercent(next));
+            }
+            Message::ToggleDoubleSize => {
+                let next = if self.scale_percent == 200 { 100 } else { 200 };
+                return self.update(Message::SetScalePercent(next));
             }
             Message::ToggleTimeMode => {
                 self.time_remaining = !self.time_remaining;
@@ -1469,16 +1689,33 @@ impl AudiaApp {
                     self.rebuild_classic_static_frame();
                 }
             }
+            Message::SetClassicOverlay(ov) => {
+                self.classic_overlay = ov;
+                self.classic_pressed = None;
+                if ov == ClassicOverlay::YouTube {
+                    self.ensure_youtube_loaded();
+                }
+                if self.ui_mode == UiMode::Classic {
+                    return self.sync_window_size();
+                }
+            }
             Message::ToggleClassicMenu => {
-                self.classic_menu_open = !self.classic_menu_open;
+                self.classic_overlay = if self.classic_overlay == ClassicOverlay::None {
+                    ClassicOverlay::Menu
+                } else {
+                    ClassicOverlay::None
+                };
                 self.classic_pressed = None;
                 if self.ui_mode == UiMode::Classic {
                     return self.sync_window_size();
                 }
             }
-            Message::CloseClassicMenu => {
-                if self.classic_menu_open {
-                    self.classic_menu_open = false;
+            Message::CloseClassicOverlay => {
+                if self.classic_overlay != ClassicOverlay::None {
+                    self.classic_overlay = ClassicOverlay::None;
+                    if self.settings_dirty {
+                        self.persist_settings_now();
+                    }
                     if self.ui_mode == UiMode::Classic {
                         return self.sync_window_size();
                     }
@@ -1620,6 +1857,7 @@ impl AudiaApp {
                 self.shuffle = !self.shuffle;
                 self.spotify.set_shuffle(self.shuffle);
                 self.persist_settings_now();
+                self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
@@ -1628,6 +1866,7 @@ impl AudiaApp {
                 self.repeat = !self.repeat;
                 self.spotify.set_repeat(self.repeat, false);
                 self.persist_settings_now();
+                self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
@@ -1664,15 +1903,19 @@ impl AudiaApp {
                     self.eq.bands_db = *bands;
                     self.eq.enabled = true;
                     self.audio.set_eq(self.eq);
-                    self.status_line = format!("EQ preset applied: {name}");
+                    self.status_line = format!("EQ preset: {name}");
                     self.persist_settings_now();
                     if self.ui_mode == UiMode::Classic {
                         self.rebuild_classic_static_frame();
                     }
                 }
             }
+            Message::CycleEqPreset => {
+                let next = (self.eq_preset_idx + 1) % EQ_PRESETS.len();
+                return self.update(Message::ApplyEqPreset(next));
+            }
             Message::OpenAudioFiles => {
-                self.classic_menu_open = false;
+                self.classic_overlay = ClassicOverlay::None;
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title("Add Audio Files to Queue")
                     .add_filter(
@@ -1704,6 +1947,7 @@ impl AudiaApp {
                 }
             }
             Message::OpenAudioFolder => {
+                self.classic_overlay = ClassicOverlay::None;
                 if let Some(folder) = rfd::FileDialog::new()
                     .set_title("Add Local Music Folder")
                     .pick_folder()
@@ -1724,6 +1968,9 @@ impl AudiaApp {
                         self.status_line = "No supported audio files found in folder.".to_string();
                     }
                 }
+                if self.ui_mode == UiMode::Classic {
+                    return self.sync_window_size();
+                }
             }
             Message::ClearQueue => {
                 self.audio.stop();
@@ -1742,7 +1989,7 @@ impl AudiaApp {
                 }
             }
             Message::OpenWszSkinDialog => {
-                self.classic_menu_open = false;
+                self.classic_overlay = ClassicOverlay::None;
                 if let Some(file) = rfd::FileDialog::new()
                     .set_title("Load Winamp Classic Skin (.wsz)")
                     .add_filter("Winamp Classic Skin", &["wsz", "zip"])
@@ -1762,22 +2009,36 @@ impl AudiaApp {
                     self.user_overrode_skin = true;
                     self.status_line = format!("Active skin: {}", self.active_skin().name);
                     self.ui_mode = UiMode::Classic;
-                    self.classic_menu_open = false;
+                    self.classic_overlay = ClassicOverlay::None;
                     self.rebuild_classic_static_frame();
                     self.persist_settings_now();
+                    self.sync_mac_menu();
                     return self.sync_window_size();
                 }
             }
-            Message::ToggleClassicEq => {
-                self.classic_show_eq = !self.classic_show_eq;
-                self.rebuild_classic_static_frame();
+            Message::SelectSkinsView(view) => {
+                self.skins_view = view;
+            }
+            Message::ToggleShowEq => {
+                self.show_eq = !self.show_eq;
+                if self.ui_mode == UiMode::Modernized {
+                    self.drawer_tab = DrawerTab::Deck;
+                } else {
+                    self.rebuild_classic_static_frame();
+                }
                 self.persist_settings_now();
+                self.sync_mac_menu();
                 return self.sync_window_size();
             }
-            Message::ToggleClassicPl => {
-                self.classic_show_pl = !self.classic_show_pl;
-                self.rebuild_classic_static_frame();
+            Message::ToggleShowPl => {
+                self.show_pl = !self.show_pl;
+                if self.ui_mode == UiMode::Modernized {
+                    self.drawer_tab = DrawerTab::Deck;
+                } else {
+                    self.rebuild_classic_static_frame();
+                }
                 self.persist_settings_now();
+                self.sync_mac_menu();
                 return self.sync_window_size();
             }
             Message::ClassicPress(hit) => {
@@ -1824,6 +2085,7 @@ impl AudiaApp {
                 self.museum_query = q;
             }
             Message::MuseumSearchSubmit => {
+                self.skins_view = SkinsPanelView::Museum;
                 self.museum_loading = true;
                 self.museum_error = None;
                 let q = self.museum_query.clone();
@@ -1831,6 +2093,7 @@ impl AudiaApp {
                 return Task::perform(skin_museum::search_museum(q), Message::MuseumSearchDone);
             }
             Message::MuseumLoadPopular => {
+                self.skins_view = SkinsPanelView::Museum;
                 self.museum_loading = true;
                 self.museum_error = None;
                 self.museum_query.clear();
@@ -1844,8 +2107,7 @@ impl AudiaApp {
                 self.museum_loading = false;
                 match res {
                     Ok(items) => {
-                        self.status_line =
-                            format!("Found {} skin(s) in Winamp Skin Museum", items.len());
+                        self.status_line = format!("Found {} skin(s) in Museum", items.len());
                         self.museum_results = items;
                     }
                     Err(e) => {
@@ -1880,8 +2142,8 @@ impl AudiaApp {
             }
             // Spotify actions
             Message::SpotifySignIn => {
-                self.sp_snap.busy_message = Some("Opening browser for Spotify OAuth...".to_string());
                 self.spotify.sign_in_oauth();
+                self.sp_snap = self.spotify.snapshot();
                 self.status_line = "Opening browser for Spotify OAuth sign-in...".to_string();
             }
             Message::SpotifyCancelSignIn => {
@@ -1889,43 +2151,67 @@ impl AudiaApp {
                 self.status_line = "Spotify sign-in cancelled.".to_string();
             }
             Message::SpotifySignOut => {
-                self.sp_devices_open = false;
+                self.sp_view = SpotifyPanelView::Playlists;
                 self.spotify.sign_out();
                 self.status_line = "Signed out of Spotify.".to_string();
+            }
+            Message::SpotifySelectView(view) => {
+                self.sp_view = view;
+                if view == SpotifyPanelView::Devices {
+                    self.spotify.load_devices();
+                } else if view == SpotifyPanelView::Playlists && self.sp_snap.playlists.is_empty() {
+                    self.spotify.refresh_playlists();
+                }
             }
             Message::SpotifySearchInput(q) => {
                 self.sp_search_query = q;
             }
             Message::SpotifySearchSubmit => {
                 let q = self.sp_search_query.clone();
-                self.spotify.search(q);
+                if !q.trim().is_empty() {
+                    self.sp_view = SpotifyPanelView::Tracks;
+                    self.spotify.search(q);
+                }
             }
             Message::SpotifyLoadLiked => {
+                self.sp_view = SpotifyPanelView::Tracks;
                 self.spotify.load_liked_songs();
             }
             Message::SpotifyLoadRecent => {
+                self.sp_view = SpotifyPanelView::Tracks;
                 self.spotify.load_recently_played();
             }
             Message::SpotifyRefreshPlaylists => {
+                self.sp_view = SpotifyPanelView::Playlists;
                 self.spotify.refresh_playlists();
             }
             Message::SpotifyOpenPlaylist(idx) => {
                 if let Some(pl) = self.sp_snap.playlists.get(idx) {
-                    self.spotify.load_playlist_tracks(pl.id.clone(), pl.name.clone());
+                    self.sp_view = SpotifyPanelView::Tracks;
+                    self.spotify
+                        .load_playlist_tracks(pl.id.clone(), pl.name.clone());
                 }
             }
             Message::SpotifyPlayTrackFromList(idx) => {
                 let tracks = self.sp_snap.active_tracks.clone();
                 if idx < tracks.len() {
                     self.queue = tracks;
+                    self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(idx, true);
+                    if self.ui_mode == UiMode::Classic {
+                        return self.sync_window_size();
+                    }
                 }
             }
             Message::SpotifyQueueAllActive => {
                 let tracks = self.sp_snap.active_tracks.clone();
                 if !tracks.is_empty() {
                     self.queue = tracks;
+                    self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(0, true);
+                    if self.ui_mode == UiMode::Classic {
+                        return self.sync_window_size();
+                    }
                 }
             }
             Message::SpotifyStartRadio => {
@@ -1946,15 +2232,10 @@ impl AudiaApp {
                             })
                     });
                 if let Some((uri, title)) = seed {
+                    self.sp_view = SpotifyPanelView::Tracks;
                     self.spotify.start_track_radio(uri, title);
                 } else {
-                    self.status_line = "Play a Spotify track first to start Track Radio.".to_string();
-                }
-            }
-            Message::SpotifyToggleDevices => {
-                self.sp_devices_open = !self.sp_devices_open;
-                if self.sp_devices_open {
-                    self.spotify.load_devices();
+                    self.status_line = "Play a Spotify track first to start Radio.".to_string();
                 }
             }
             Message::SpotifyRefreshDevices => {
@@ -1962,14 +2243,12 @@ impl AudiaApp {
             }
             Message::SpotifyTransferDevice(device_id) => {
                 self.spotify.transfer_playback(device_id);
-                self.sp_devices_open = false;
                 self.status_line = "Transferring Spotify Connect playback...".to_string();
             }
             // YouTube & YouTube Music actions
             Message::YouTubeSignIn => {
-                self.yt_snap.busy_message =
-                    Some("Requesting Google TV device code...".to_string());
                 self.youtube.sign_in_device_oauth();
+                self.yt_snap = self.youtube.snapshot();
                 self.status_line = "Requesting Google TV device code for YouTube...".to_string();
             }
             Message::YouTubeCancelSignIn => {
@@ -1978,30 +2257,31 @@ impl AudiaApp {
             }
             Message::YouTubeSignOut => {
                 self.youtube.sign_out();
-                self.status_line = "Signed out of YouTube (anonymous playback still active).".to_string();
+                self.status_line = "Signed out of YouTube (anonymous still works).".to_string();
             }
-            Message::YouTubeSelectSubMode(mode) => {
-                self.yt_submode = mode;
-                match mode {
-                    YouTubeSubMode::Regular => {
+            Message::YouTubeSelectView(view) => {
+                self.yt_view = view;
+                match view {
+                    YouTubePanelView::Mixes => {
                         if self.yt_snap.home_mixes.is_empty() {
                             self.yt_snap.busy_message =
                                 Some("Loading YouTube Home Mixes...".to_string());
                             self.youtube.load_home_mixes();
                         }
                     }
-                    YouTubeSubMode::Music => {
+                    YouTubePanelView::Music => {
                         if self.yt_snap.ytm_mixes.is_empty() {
                             self.yt_snap.busy_message =
                                 Some("Loading YouTube Music Home...".to_string());
                             self.youtube.load_ytm_home();
                         }
                     }
-                    YouTubeSubMode::Library => {
+                    YouTubePanelView::Library => {
                         self.yt_snap.busy_message =
                             Some("Loading YouTube Playlists...".to_string());
                         self.youtube.refresh_playlists();
                     }
+                    YouTubePanelView::Tracks => {}
                 }
             }
             Message::YouTubeQueryInput(q) => {
@@ -2017,13 +2297,14 @@ impl AudiaApp {
                     || q.starts_with("http://")
                     || q.starts_with("https://")
                     || q.starts_with("RD");
+                self.yt_view = YouTubePanelView::Tracks;
                 if looks_like_url {
                     self.audio.stop();
                     self.spotify.pause();
                     self.active_backend = ActiveBackend::YouTube;
                     self.yt_snap.busy_message = Some("Resolving YouTube URL...".to_string());
                     self.youtube.play_url(q);
-                } else if self.yt_submode == YouTubeSubMode::Music {
+                } else if self.yt_view == YouTubePanelView::Music {
                     self.yt_snap.busy_message = Some("Searching YouTube Music...".to_string());
                     self.youtube.search_ytm(q);
                 } else {
@@ -2037,37 +2318,39 @@ impl AudiaApp {
                     self.audio.stop();
                     self.spotify.pause();
                     self.active_backend = ActiveBackend::YouTube;
+                    self.yt_view = YouTubePanelView::Tracks;
                     self.yt_snap.busy_message = Some("Resolving YouTube URL...".to_string());
                     self.youtube.play_url(q);
                 }
             }
             Message::YouTubeRefreshHomeMixes => {
                 self.yt_home_requested = true;
+                self.yt_view = YouTubePanelView::Mixes;
                 self.yt_snap.busy_message = Some("Loading YouTube Home Mixes...".to_string());
                 self.youtube.load_home_mixes();
             }
             Message::YouTubeLoadYtmHome => {
+                self.yt_view = YouTubePanelView::Music;
                 self.yt_snap.busy_message = Some("Loading YouTube Music Home...".to_string());
                 self.youtube.load_ytm_home();
             }
             Message::YouTubeLoadLikedVideos => {
+                self.yt_view = YouTubePanelView::Tracks;
                 self.yt_snap.busy_message = Some("Loading Liked Videos...".to_string());
                 self.youtube.load_liked_videos();
             }
             Message::YouTubeRefreshPlaylists => {
                 self.yt_snap.busy_message = Some("Loading YouTube Playlists...".to_string());
                 self.youtube.refresh_playlists();
-                if self.yt_submode == YouTubeSubMode::Music {
-                    self.youtube.load_ytm_library();
-                }
             }
             Message::YouTubeOpenMix(idx) => {
-                let list = match self.yt_submode {
-                    YouTubeSubMode::Regular => &self.yt_snap.home_mixes,
-                    YouTubeSubMode::Music => &self.yt_snap.ytm_mixes,
-                    YouTubeSubMode::Library => &self.yt_snap.playlists,
+                let list = match self.yt_view {
+                    YouTubePanelView::Music => &self.yt_snap.ytm_mixes,
+                    YouTubePanelView::Library => &self.yt_snap.playlists,
+                    _ => &self.yt_snap.home_mixes,
                 };
                 if let Some(m) = list.get(idx).cloned() {
+                    self.yt_view = YouTubePanelView::Tracks;
                     self.yt_snap.busy_message = Some(format!("Loading {}...", m.title));
                     if m.is_mix {
                         self.youtube.load_mix(m.id, m.seed_video_id, m.title);
@@ -2080,14 +2363,22 @@ impl AudiaApp {
                 let tracks = self.yt_snap.active_tracks.clone();
                 if idx < tracks.len() {
                     self.queue = tracks;
+                    self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(idx, true);
+                    if self.ui_mode == UiMode::Classic {
+                        return self.sync_window_size();
+                    }
                 }
             }
             Message::YouTubeQueueAllActive => {
                 let tracks = self.yt_snap.active_tracks.clone();
                 if !tracks.is_empty() {
                     self.queue = tracks;
+                    self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(0, true);
+                    if self.ui_mode == UiMode::Classic {
+                        return self.sync_window_size();
+                    }
                 }
             }
             Message::YouTubeStartVideoMix => {
@@ -2106,10 +2397,11 @@ impl AudiaApp {
                         })
                     });
                 if let Some((vid, title)) = seed {
+                    self.yt_view = YouTubePanelView::Tracks;
                     self.yt_snap.busy_message = Some("Starting YouTube Mix...".to_string());
                     self.youtube.start_video_mix(vid, title);
                 } else {
-                    self.status_line = "Play or search a YouTube track first to start a Mix.".to_string();
+                    self.status_line = "Play or search a YouTube track first.".to_string();
                 }
             }
             Message::YouTubeLoadMoreMix => {
@@ -2158,22 +2450,37 @@ impl AudiaApp {
                             if c.eq_ignore_ascii_case("c") {
                                 return self.update(Message::ToggleMode);
                             }
+                            if c == "+" || c == "=" {
+                                return self.update(Message::AdjustScalePercent(5));
+                            }
+                            if c == "_" || c == "-" {
+                                return self.update(Message::AdjustScalePercent(-5));
+                            }
                         }
                     }
                     if cmd && !modifiers.shift() && !modifiers.alt() {
                         if let Key::Character(ref c) = key {
                             if c.eq_ignore_ascii_case("d") {
-                                return self.update(Message::ToggleClassicScale);
+                                return self.update(Message::ToggleDoubleSize);
+                            }
+                            if c == "=" || c == "+" {
+                                return self.update(Message::AdjustScalePercent(10));
+                            }
+                            if c == "-" {
+                                return self.update(Message::AdjustScalePercent(-10));
+                            }
+                            if c == "0" {
+                                return self.update(Message::SetScalePercent(DEFAULT_SCALE_PERCENT));
+                            }
+                            if c == "," {
+                                return self.update(Message::OpenOptions);
                             }
                         }
                     }
-                    if matches!(key, Key::Named(Named::Escape)) {
-                        if self.classic_menu_open {
-                            return self.update(Message::CloseClassicMenu);
-                        }
-                        if self.quality_menu_open {
-                            return self.update(Message::ToggleQualityMenu);
-                        }
+                    if matches!(key, Key::Named(Named::Escape))
+                        && self.classic_overlay != ClassicOverlay::None
+                    {
+                        return self.update(Message::CloseClassicOverlay);
                     }
                     if status == iced::event::Status::Ignored && !cmd && !modifiers.alt() {
                         match key {
@@ -2222,18 +2529,9 @@ impl AudiaApp {
             }
             _ => None,
         });
+
+        let reactive = Subscription::run(reactive_event_stream);
         let playing = self.current_play_state() == PlayState::Playing;
-        let sp_busy = matches!(
-            self.sp_snap.auth,
-            SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting
-        ) || self.sp_snap.busy_message.is_some();
-        let yt_busy = matches!(
-            self.yt_snap.auth,
-            YouTubeAuthState::FetchingDeviceCode
-                | YouTubeAuthState::WaitingForDeviceCode { .. }
-                | YouTubeAuthState::Connecting
-        ) || self.yt_snap.busy_message.is_some();
-        let sp_connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
         let media_keys_watch = self.media_controls.is_active()
             && (!self.queue.is_empty()
                 || self.yt_snap.now_playing.is_some()
@@ -2241,15 +2539,15 @@ impl AudiaApp {
 
         if playing {
             let ticks = iced::time::every(Duration::from_millis(33)).map(|_| Message::Tick);
-            Subscription::batch([events, ticks])
-        } else if sp_busy || yt_busy || self.settings_dirty {
+            Subscription::batch([events, reactive, ticks])
+        } else if self.settings_dirty {
             let ticks = iced::time::every(Duration::from_millis(180)).map(|_| Message::Tick);
-            Subscription::batch([events, ticks])
-        } else if sp_connected || media_keys_watch {
+            Subscription::batch([events, reactive, ticks])
+        } else if media_keys_watch {
             let ticks = iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick);
-            Subscription::batch([events, ticks])
+            Subscription::batch([events, reactive, ticks])
         } else {
-            events
+            Subscription::batch([events, reactive])
         }
     }
 
@@ -2268,8 +2566,10 @@ impl AudiaApp {
         }
     }
 
+    // ---------- Modernized Winamp (Exact 275px Winamp Stacked Geometry) ----------
+
     fn view_modernized(&self) -> Element<'_, Message> {
-        let (track_title, track_sub, _) = self.current_display_meta();
+        let (track_title, _track_sub, _) = self.current_display_meta();
         let (codec, bitrate, khz, channels) = self.current_telemetry();
         let (bars, peaks, osc) = self.current_vis();
         let elapsed = self.current_elapsed_secs();
@@ -2284,100 +2584,91 @@ impl AudiaApp {
 
         if self.shade_mode {
             let drag_info = mouse_area(
-                column![
-                    text(track_title).size(11).color(TEXT_PRIMARY),
-                    text(format!(
-                        "{} / {}  |  {} {}k",
-                        clock_str,
-                        fmt_mmss(duration as u32),
-                        codec,
-                        bitrate
-                    ))
-                    .size(9)
-                    .color(AMBER),
+                row![
+                    text(clock_str).size(9).color(AMBER),
+                    text(truncate_ascii(&track_title, 18))
+                        .size(9)
+                        .color(TEXT_PRIMARY)
+                        .width(Length::Fill),
                 ]
+                .spacing(4)
+                .align_y(Alignment::Center)
                 .width(Length::Fill),
             )
             .on_press(Message::DragWindow);
 
             return container(
                 row![
-                    button(text(play_lbl).size(10))
-                        .padding([3, 8])
+                    button(text(play_lbl).size(8))
+                        .padding([1, 5])
                         .style(keycap_style(playing))
                         .on_press(Message::PlayPause),
                     drag_info,
-                    visualizer_canvas(bars, peaks, osc, self.vis_mode, 76.0, 22.0),
-                    button(text(".WSZ").size(9))
-                        .padding([3, 6])
+                    button(text("WSZ").size(7))
+                        .padding([1, 4])
                         .style(keycap_style(false))
                         .on_press(Message::ToggleMode),
-                    button(text("^").size(9))
-                        .padding([3, 6])
+                    button(text("^").size(7))
+                        .padding([1, 4])
                         .style(keycap_style(true))
                         .on_press(Message::ToggleShade),
-                    button(text("X").size(9))
-                        .padding([3, 6])
+                    button(text("X").size(7))
+                        .padding([1, 4])
                         .style(keycap_style(false))
                         .on_press(Message::CloseWindow),
                 ]
-                .spacing(5)
+                .spacing(3)
                 .align_y(Alignment::Center),
             )
-            .padding([5, 7])
+            .padding([2, 4])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(panel_style)
             .into();
         }
 
-        let sp_badge = match &self.sp_snap.auth {
-            SpotifyAuthState::Connected { username } => {
-                text(format!("SP:{username}")).size(9).color(MINT)
-            }
+        // Exact 275 x 116 Modernized Main Deck matching Winamp's faceplate silhouette
+        let badge = match &self.sp_snap.auth {
+            SpotifyAuthState::Connected { .. } => text("SP").size(8).color(MINT),
             SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting => {
-                text("SP:AUTH...").size(9).color(AMBER)
+                text("SP..").size(8).color(AMBER)
             }
-            _ => text("AUDIO INSTRUMENT").size(9).color(TEXT_MUTED),
+            _ => text(format!("{}%", self.scale_percent)).size(8).color(TEXT_MUTED),
         };
 
-        let drag_strip = mouse_area(
+        let title_drag = mouse_area(
             row![
-                text("AUDIA").size(11).color(AMBER),
-                text("|").size(10).color(TEXT_MUTED),
-                sp_badge,
+                text("AUDIA").size(9).color(AMBER),
+                text("|").size(8).color(TEXT_MUTED),
+                badge,
                 space::horizontal(),
             ]
-            .spacing(5)
+            .spacing(3)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
         .on_press(Message::DragWindow);
 
-        let top_bar = row![
-            drag_strip,
-            button(text(format!("Q:{}", self.quality.short_label())).size(9))
-                .padding([2, 6])
-                .style(keycap_style(self.quality_menu_open))
-                .on_press(Message::ToggleQualityMenu),
-            button(text("CLASSIC .WSZ").size(9))
-                .padding([2, 6])
+        let title_bar = row![
+            title_drag,
+            button(text("WSZ").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::ToggleMode),
-            button(text("_").size(9))
-                .padding([2, 5])
+            button(text("_").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::MinimizeWindow),
-            button(text("^").size(9))
-                .padding([2, 5])
+            button(text("^").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::ToggleShade),
-            button(text("X").size(9))
-                .padding([2, 5])
+            button(text("X").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::CloseWindow),
         ]
-        .spacing(3)
+        .spacing(2)
         .align_y(Alignment::Center);
 
         let state_tag = match self.current_play_state() {
@@ -2385,49 +2676,82 @@ impl AudiaApp {
             PlayState::Paused => "PAUS",
             PlayState::Stopped => "STOP",
         };
-        let clock_btn = mouse_area(text(clock_str).size(18).color(AMBER))
+        let clock_btn = mouse_area(text(clock_str).size(13).color(AMBER))
             .on_press(Message::ToggleTimeMode);
 
         let lcd_well = container(
             column![
                 row![
-                    text(state_tag).size(9).color(MINT),
+                    text(state_tag).size(7).color(MINT),
                     space::horizontal(),
                     clock_btn,
                 ]
                 .align_y(Alignment::Center),
-                visualizer_canvas(bars, peaks, osc, self.vis_mode, 152.0, 38.0),
+                visualizer_canvas(bars, peaks, osc, self.vis_mode, 76.0, 18.0),
             ]
-            .spacing(3),
+            .spacing(2),
         )
-        .padding(5)
-        .width(164)
+        .padding([3, 4])
+        .width(86)
         .style(lcd_well_style);
 
-        let telemetry_line = row![
-            container(
-                text(format!(
-                    "{} {}K {:.1}K {}",
-                    codec,
-                    bitrate,
-                    khz,
-                    if channels >= 2 { "ST" } else { "MO" }
-                ))
+        let marquee_box = container(
+            text(truncate_ascii(&track_title, 24))
                 .size(9)
-                .color(MINT)
-            )
-            .padding([2, 5])
-            .style(lcd_well_style),
-            space::horizontal(),
+                .color(MINT),
+        )
+        .padding([2, 4])
+        .width(Length::Fill)
+        .style(lcd_well_style);
+
+        let telemetry_row = row![
             text(format!(
-                "{} / {}",
-                fmt_mmss(elapsed as u32),
-                fmt_mmss(duration as u32)
+                "{} {}K {:.0}K {}",
+                truncate_ascii(&codec, 6),
+                bitrate,
+                khz,
+                if channels >= 2 { "ST" } else { "MO" }
             ))
-            .size(9)
-            .color(TEXT_MUTED),
+            .size(7)
+            .color(TEXT_MUTED)
+            .width(Length::Fill),
+            button(text(self.quality.short_label()).size(7))
+                .padding([1, 4])
+                .style(keycap_style(false))
+                .on_press(Message::CycleQuality),
         ]
+        .spacing(2)
         .align_y(Alignment::Center);
+
+        let mix_row = row![
+            slider(0.0..=1.0, self.volume, Message::SetVolume)
+                .step(0.01_f32)
+                .style(hw_slider_style)
+                .width(58),
+            slider(-1.0..=1.0, self.balance, Message::SetBalance)
+                .step(0.05_f32)
+                .style(hw_slider_style)
+                .width(34),
+            space::horizontal(),
+            button(text("EQ").size(7))
+                .padding([1, 4])
+                .style(keycap_style(
+                    self.drawer_tab == DrawerTab::Deck && self.show_eq
+                ))
+                .on_press(Message::ToggleShowEq),
+            button(text("PL").size(7))
+                .padding([1, 4])
+                .style(keycap_style(
+                    self.drawer_tab == DrawerTab::Deck && self.show_pl
+                ))
+                .on_press(Message::ToggleShowPl),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let right_deck = column![marquee_box, telemetry_row, mix_row]
+            .spacing(3)
+            .width(Length::Fill);
 
         let seek_max = duration.max(1.0);
         let seek_slider = slider(0.0..=seek_max, elapsed.min(seek_max), Message::Seek)
@@ -2436,1050 +2760,1222 @@ impl AudiaApp {
             .width(Length::Fill);
 
         let transport_row = row![
-            button(text("|<").size(9))
-                .padding([3, 6])
+            button(text("|<").size(8))
+                .padding([2, 5])
                 .style(keycap_style(false))
                 .on_press(Message::PrevTrack),
-            button(text(play_lbl).size(9))
-                .padding([3, 10])
+            button(text(play_lbl).size(8))
+                .padding([2, 7])
                 .style(keycap_style(playing))
                 .on_press(Message::PlayPause),
-            button(text("[]").size(9))
-                .padding([3, 6])
+            button(text("[]").size(8))
+                .padding([2, 5])
                 .style(keycap_style(false))
                 .on_press(Message::Stop),
-            button(text(">|").size(9))
-                .padding([3, 6])
+            button(text(">|").size(8))
+                .padding([2, 5])
                 .style(keycap_style(false))
                 .on_press(Message::NextTrack),
-            button(text("SHF").size(9))
-                .padding([3, 5])
+            button(text("^").size(8))
+                .padding([2, 5])
+                .style(keycap_style(false))
+                .on_press(Message::OpenAudioFiles),
+            space::horizontal(),
+            button(text("SHF").size(7))
+                .padding([2, 4])
                 .style(keycap_style(self.shuffle))
                 .on_press(Message::ToggleShuffle),
-            button(text("RPT").size(9))
-                .padding([3, 5])
+            button(text("RPT").size(7))
+                .padding([2, 4])
                 .style(keycap_style(self.repeat))
                 .on_press(Message::ToggleRepeat),
-            space::horizontal(),
-            text("VOL").size(9).color(TEXT_MUTED),
-            slider(0.0..=1.0, self.volume, Message::SetVolume)
-                .step(0.01_f32)
-                .style(hw_slider_style)
-                .width(62),
+            button(text("OPT").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.drawer_tab == DrawerTab::Opts))
+                .on_press(Message::OpenOptions),
         ]
-        .spacing(3)
+        .spacing(2)
         .align_y(Alignment::Center);
 
-        let right_deck = column![
-            text(track_title).size(12).color(TEXT_PRIMARY),
-            text(track_sub).size(9).color(TEXT_MUTED),
-            telemetry_line,
-            seek_slider,
-            transport_row,
-        ]
-        .spacing(3)
-        .width(Length::Fill);
-
-        let deck_panel = container(
-            row![lcd_well, right_deck]
-                .spacing(8)
-                .align_y(Alignment::Center),
+        let main_deck = container(
+            column![
+                title_bar,
+                row![lcd_well, right_deck]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                seek_slider,
+                transport_row,
+            ]
+            .spacing(3),
         )
-        .padding(7)
+        .padding([4, 5])
+        .width(Length::Fill)
+        .height(MODERN_MAIN_H)
         .style(panel_style);
 
-        let mut root_col = column![top_bar, deck_panel].spacing(5).padding(7);
+        let tab_bar = container(
+            row![
+                button(text("DECK").size(8).align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([3, 2])
+                    .style(tab_style(self.drawer_tab == DrawerTab::Deck))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::Deck)),
+                button(text("SPOTIFY").size(8).align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([3, 2])
+                    .style(tab_style(self.drawer_tab == DrawerTab::Spotify))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::Spotify)),
+                button(text("YOUTUBE").size(8).align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([3, 2])
+                    .style(tab_style(self.drawer_tab == DrawerTab::YouTube))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::YouTube)),
+                button(text("SKINS").size(8).align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([3, 2])
+                    .style(tab_style(self.drawer_tab == DrawerTab::Skins))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::Skins)),
+                button(text("OPTS").size(8).align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([3, 2])
+                    .style(tab_style(self.drawer_tab == DrawerTab::Opts))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::Opts)),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .padding([1, 3])
+        .width(Length::Fill)
+        .height(MODERN_TABS_H);
 
-        if self.quality_menu_open {
-            let mut q_row = row![text("QUALITY:").size(9).color(TEXT_MUTED)]
-                .spacing(4)
-                .align_y(Alignment::Center);
-            for tier in QualityTier::ALL {
-                q_row = q_row.push(
-                    button(text(tier.label()).size(9))
-                        .padding([2, 6])
-                        .style(keycap_style(self.quality == tier))
-                        .on_press(Message::SelectQuality(tier)),
+        let mut root = column![main_deck, tab_bar].width(Length::Fill).height(Length::Fill);
+
+        match self.drawer_tab {
+            DrawerTab::Deck => {
+                if self.show_eq {
+                    root = root.push(self.view_modern_eq_module());
+                }
+                if self.show_pl {
+                    root = root.push(self.view_modern_queue_module());
+                }
+            }
+            DrawerTab::Spotify => {
+                root = root.push(
+                    container(self.view_spotify_panel())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(4)
+                        .style(panel_style),
                 );
             }
-            root_col = root_col.push(container(q_row).padding([4, 7]).style(panel_style));
+            DrawerTab::YouTube => {
+                root = root.push(
+                    container(self.view_youtube_panel())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(4)
+                        .style(panel_style),
+                );
+            }
+            DrawerTab::Skins => {
+                root = root.push(
+                    container(self.view_skins_panel())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(4)
+                        .style(panel_style),
+                );
+            }
+            DrawerTab::Opts => {
+                root = root.push(
+                    container(self.view_opts_panel())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(4)
+                        .style(panel_style),
+                );
+            }
         }
 
-        let tab_bar = row![
-            button(text("YOUTUBE").size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::YouTube
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::YouTube)),
-            button(text("SPOTIFY").size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::Spotify
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::Spotify)),
-            button(text(format!("QUEUE({})", self.queue.len())).size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::Queue
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::Queue)),
-            button(text(if self.eq.enabled { "EQ*" } else { "EQ" }).size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::Eq
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::Eq)),
-            button(text("SKINS").size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::Skins
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::Skins)),
-            button(text("SOURCES").size(9))
-                .padding([4, 7])
-                .style(tab_style(
-                    self.drawer_open && self.drawer_tab == DrawerTab::Sources
-                ))
-                .on_press(Message::SelectDrawerTab(DrawerTab::Sources)),
+        root.into()
+    }
+
+    fn view_modern_eq_module(&self) -> Element<'_, Message> {
+        let preset_name = EQ_PRESETS
+            .get(self.eq_preset_idx)
+            .map(|(n, _)| *n)
+            .unwrap_or("FLAT");
+
+        let top = row![
+            text("EQ").size(8).color(AMBER),
+            button(text(if self.eq.enabled { "ON" } else { "OFF" }).size(7))
+                .padding([1, 4])
+                .style(keycap_style(self.eq.enabled))
+                .on_press(Message::ToggleEqEnabled),
+            button(text(if self.normalize { "NORM" } else { "RAW" }).size(7))
+                .padding([1, 4])
+                .style(keycap_style(self.normalize))
+                .on_press(Message::ToggleNormalize),
             space::horizontal(),
-            button(text(if self.drawer_open { "COMPACT" } else { "DRAWER" }).size(9))
-                .padding([4, 6])
+            button(text(format!("PRE:{preset_name}")).size(7))
+                .padding([1, 5])
                 .style(keycap_style(false))
-                .on_press(Message::ToggleDrawer),
+                .on_press(Message::CycleEqPreset),
         ]
         .spacing(3)
         .align_y(Alignment::Center);
 
-        root_col = root_col.push(tab_bar);
+        let mut sliders = row![
+            column![
+                vertical_slider(-12.0..=12.0, self.eq.preamp_db, Message::SetPreamp)
+                    .step(0.5)
+                    .style(eq_fader_style)
+                    .height(62),
+                text("P").size(7).color(AMBER),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+        ]
+        .spacing(1)
+        .align_y(Alignment::Center);
 
-        if self.drawer_open {
-            let drawer_body: Element<'_, Message> = match self.drawer_tab {
-                DrawerTab::YouTube => self.view_youtube_drawer(),
-                DrawerTab::Spotify => self.view_spotify_drawer(),
-                DrawerTab::Queue => self.view_queue_drawer(),
-                DrawerTab::Eq => self.view_eq_drawer(),
-                DrawerTab::Skins => self.view_skins_drawer(),
-                DrawerTab::Sources => self.view_sources_drawer(),
-            };
-            root_col = root_col.push(
-                container(drawer_body)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(6)
-                    .style(panel_style),
+        const SHORT_BANDS: [&str; 10] = ["60", "170", "310", "600", "1K", "3K", "6K", "12", "14", "16"];
+        for i in 0..10 {
+            let db = self.eq.bands_db[i];
+            let _ = EQ_BAND_LABELS[i];
+            sliders = sliders.push(
+                column![
+                    vertical_slider(-12.0..=12.0, db, move |v| Message::SetEqBand(i, v))
+                        .step(0.5)
+                        .style(eq_fader_style)
+                        .height(62),
+                    text(SHORT_BANDS[i]).size(7).color(TEXT_MUTED),
+                ]
+                .spacing(2)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
             );
         }
 
-        root_col = root_col.push(
-            row![
-                text(&self.status_line).size(9).color(TEXT_MUTED),
-                space::horizontal(),
-                text("Ctrl+Shift+C: .wsz | Ctrl+D: 1x/2x")
-                    .size(9)
-                    .color(TEXT_MUTED),
-            ]
-            .align_y(Alignment::Center),
-        );
-
-        root_col.into()
+        container(column![top, sliders].spacing(4))
+            .padding([4, 5])
+            .width(Length::Fill)
+            .height(Length::FillPortion(1))
+            .style(panel_style)
+            .into()
     }
 
-    fn view_youtube_drawer(&self) -> Element<'_, Message> {
-        let auth_controls: Element<'_, Message> = match &self.yt_snap.auth {
-            YouTubeAuthState::SignedOut => row![
-                text("YT ANONYMOUS").size(9).color(TEXT_MUTED),
-                button(text("GOOGLE SIGN IN").size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(true))
-                    .on_press(Message::YouTubeSignIn),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-            YouTubeAuthState::FetchingDeviceCode | YouTubeAuthState::Connecting => row![
-                text("GOOGLE AUTH...").size(9).color(AMBER),
-                button(text("CANCEL").size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(false))
-                    .on_press(Message::YouTubeCancelSignIn),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-            YouTubeAuthState::WaitingForDeviceCode {
-                user_code,
-                verification_url,
-            } => row![
-                text(format!("CODE {user_code} @ {verification_url}"))
-                    .size(9)
-                    .color(AMBER),
-                button(text("CANCEL").size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(false))
-                    .on_press(Message::YouTubeCancelSignIn),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-            YouTubeAuthState::Connected { account_name } => row![
-                text(format!("YT:{account_name}")).size(9).color(MINT),
-                button(text("OUT").size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(false))
-                    .on_press(Message::YouTubeSignOut),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-            YouTubeAuthState::Error(err) => row![
-                text(err).size(9).color(PEAK_RED),
-                button(text("RETRY").size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(true))
-                    .on_press(Message::YouTubeSignIn),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-        };
-
+    fn view_modern_queue_module(&self) -> Element<'_, Message> {
         let header = row![
-            button(text("YT MIXES").size(9))
-                .padding([2, 6])
-                .style(keycap_style(self.yt_submode == YouTubeSubMode::Regular))
-                .on_press(Message::YouTubeSelectSubMode(YouTubeSubMode::Regular)),
-            button(text("YTM").size(9))
-                .padding([2, 6])
-                .style(keycap_style(self.yt_submode == YouTubeSubMode::Music))
-                .on_press(Message::YouTubeSelectSubMode(YouTubeSubMode::Music)),
-            button(text("LIBRARY").size(9))
-                .padding([2, 6])
-                .style(keycap_style(self.yt_submode == YouTubeSubMode::Library))
-                .on_press(Message::YouTubeSelectSubMode(YouTubeSubMode::Library)),
+            text(format!("PLAYLIST ({})", self.queue.len()))
+                .size(8)
+                .color(AMBER),
             space::horizontal(),
-            auth_controls,
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center);
-
-        let search_placeholder = if self.yt_submode == YouTubeSubMode::Music {
-            "Search YouTube Music or paste URL / RD... mix"
-        } else {
-            "Search YouTube or paste any YouTube / Mix URL"
-        };
-        let search_row = row![
-            text_input(search_placeholder, &self.yt_query)
-                .on_input(Message::YouTubeQueryInput)
-                .on_submit(Message::YouTubeSearchOrUrlSubmit)
-                .padding([4, 7])
-                .size(10)
-                .style(search_input_style)
-                .width(Length::Fill),
-            button(text("SEARCH").size(9))
-                .padding([4, 7])
+            button(text("+FILE").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
-                .on_press(Message::YouTubeSearchOrUrlSubmit),
-            button(text("URL").size(9))
-                .padding([4, 7])
-                .style(keycap_style(true))
-                .on_press(Message::YouTubePlayUrlSubmit),
+                .on_press(Message::OpenAudioFiles),
+            button(text("+DIR").size(7))
+                .padding([1, 4])
+                .style(keycap_style(false))
+                .on_press(Message::OpenAudioFolder),
+            button(text("CLR").size(7))
+                .padding([1, 4])
+                .style(keycap_style(false))
+                .on_press(Message::ClearQueue),
         ]
-        .spacing(4)
+        .spacing(2)
         .align_y(Alignment::Center);
 
-        let (left_title, refresh_msg, mixes) = match self.yt_submode {
-            YouTubeSubMode::Regular => (
-                "HOME MIXES",
-                Message::YouTubeRefreshHomeMixes,
-                &self.yt_snap.home_mixes,
-            ),
-            YouTubeSubMode::Music => (
-                "YTM MIXES",
-                Message::YouTubeLoadYtmHome,
-                &self.yt_snap.ytm_mixes,
-            ),
-            YouTubeSubMode::Library => (
-                "PLAYLISTS",
-                Message::YouTubeRefreshPlaylists,
-                &self.yt_snap.playlists,
-            ),
-        };
-
-        let mut left_col = column![
-            row![
-                text(left_title).size(9).color(AMBER),
-                space::horizontal(),
-                button(text("SYNC").size(9))
-                    .padding([1, 5])
-                    .style(keycap_style(false))
-                    .on_press(refresh_msg),
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(2);
-
-        if self.yt_submode == YouTubeSubMode::Library {
-            left_col = left_col.push(
-                button(text("Liked Videos (LL)").size(10))
+        let list: Element<'_, Message> = if self.queue.is_empty() {
+            column![
+                button(text("1. Sign in / Open Spotify").size(8))
                     .width(Length::Fill)
                     .padding([3, 5])
                     .style(row_style(false, false))
-                    .on_press(Message::YouTubeLoadLikedVideos),
-            );
-        }
-
-        if mixes.is_empty() {
-            left_col = left_col.push(
-                text(if self.yt_submode == YouTubeSubMode::Library {
-                    "Sign in with Google TV OAuth to load your playlists & Liked Videos."
-                } else {
-                    "Click SYNC to load mixes or search above."
-                })
-                .size(9)
-                .color(TEXT_MUTED),
-            );
+                    .on_press(Message::QuickStartSpotify),
+                button(text("2. Open YouTube / Mixes").size(8))
+                    .width(Length::Fill)
+                    .padding([3, 5])
+                    .style(row_style(false, true))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::YouTube)),
+                button(text("3. Add Local Music / Drop Files").size(8))
+                    .width(Length::Fill)
+                    .padding([3, 5])
+                    .style(row_style(false, false))
+                    .on_press(Message::OpenAudioFiles),
+            ]
+            .spacing(1)
+            .into()
         } else {
-            for (i, m) in mixes.iter().enumerate() {
-                let badge = if m.is_mix { "MIX" } else { "PL" };
-                left_col = left_col.push(
+            let mut rows = column![].spacing(1);
+            for (idx, tr) in self.queue.iter().enumerate() {
+                let is_cur = self.current_idx == Some(idx);
+                let dur = tr
+                    .duration_secs
+                    .map(fmt_mmss)
+                    .unwrap_or_else(|| tr.provider.short_tag().to_string());
+                rows = rows.push(
                     button(
                         row![
-                            text(&m.title).size(10).width(Length::Fill),
-                            text(badge).size(8).color(if m.is_mix { MINT } else { TEXT_MUTED }),
+                            text(format!("{}.", idx + 1))
+                                .size(8)
+                                .color(if is_cur { AMBER } else { TEXT_MUTED })
+                                .width(18),
+                            text(truncate_ascii(&tr.display_line(), 28))
+                                .size(8)
+                                .width(Length::Fill),
+                            text(dur)
+                                .size(7)
+                                .color(if is_cur { AMBER } else { TEXT_MUTED }),
                         ]
                         .spacing(3)
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding([3, 5])
-                    .style(row_style(false, i % 2 == 1))
-                    .on_press(Message::YouTubeOpenMix(i)),
+                    .padding([2, 4])
+                    .style(row_style(is_cur, idx % 2 == 1))
+                    .on_press(Message::SelectTrack(idx)),
                 );
             }
-        }
+            scrollable(rows).height(Length::Fill).into()
+        };
 
-        let mut right_header = row![
-            text(&self.yt_snap.active_tracks_label)
-                .size(9)
-                .color(AMBER)
-                .width(Length::Fill),
-            button(text("MIX").size(9))
-                .padding([1, 5])
-                .style(keycap_style(false))
-                .on_press(Message::YouTubeStartVideoMix),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center);
-
-        if self.yt_snap.active_mix_continuation.is_some() {
-            right_header = right_header.push(
-                button(text("+MORE").size(9))
-                    .padding([1, 5])
-                    .style(keycap_style(false))
-                    .on_press(Message::YouTubeLoadMoreMix),
-            );
-        }
-        right_header = right_header.push(
-            button(text("PLAY ALL").size(9))
-                .padding([1, 5])
-                .style(keycap_style(false))
-                .on_press(Message::YouTubeQueueAllActive),
-        );
-
-        let mut tr_col = column![right_header].spacing(2);
-        if self.yt_snap.active_tracks.is_empty() {
-            tr_col = tr_col.push(
-                text("Pick a Mix on the left, search, or paste any YouTube / YTM URL above.")
-                    .size(10)
-                    .color(TEXT_MUTED),
-            );
-        } else {
-            for (i, tr) in self.yt_snap.active_tracks.iter().enumerate() {
-                let dur = tr
-                    .duration_secs
-                    .map(fmt_mmss)
-                    .unwrap_or_else(|| tr.provider.short_tag().to_string());
-                tr_col = tr_col.push(
-                    button(
-                        row![
-                            text(tr.display_line()).size(10).width(Length::Fill),
-                            text(dur).size(9).color(TEXT_MUTED),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
+        container(
+            column![
+                header,
+                container(list)
                     .width(Length::Fill)
-                    .padding([3, 5])
-                    .style(row_style(false, i % 2 == 1))
-                    .on_press(Message::YouTubePlayTrackFromList(i)),
-                );
-            }
-        }
-
-        let split = row![
-            container(scrollable(left_col).height(Length::Fill))
-                .width(162)
-                .height(Length::Fill)
-                .padding(4)
-                .style(lcd_well_style),
-            container(scrollable(tr_col).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(4)
-                .style(lcd_well_style),
-        ]
-        .spacing(5)
-        .height(Length::Fill);
-
-        column![header, search_row, split]
-            .spacing(5)
-            .height(Length::Fill)
-            .into()
+                    .height(Length::Fill)
+                    .padding(2)
+                    .style(lcd_well_style),
+            ]
+            .spacing(3),
+        )
+        .padding([4, 5])
+        .width(Length::Fill)
+        .height(Length::FillPortion(1))
+        .style(panel_style)
+        .into()
     }
 
-    fn view_spotify_drawer(&self) -> Element<'_, Message> {
+    // ---------- Compact 260px Shared Panels (Used in BOTH Modernized & Classic Overlays) ----------
+
+    fn view_spotify_panel(&self) -> Element<'_, Message> {
         match &self.sp_snap.auth {
             SpotifyAuthState::SignedOut | SpotifyAuthState::Error(_) => {
-                let err_line: Element<'_, Message> =
+                let msg_el: Element<'_, Message> =
                     if let SpotifyAuthState::Error(e) = &self.sp_snap.auth {
-                        text(e).size(10).color(PEAK_RED).into()
+                        text(e).size(9).color(PEAK_RED).into()
                     } else {
-                        text("Sign in via Spotify OAuth PKCE (opens your browser, caches session locally).")
-                            .size(10)
+                        text("Sign in with Spotify Premium via browser OAuth PKCE (stays in your active Winamp skin).")
+                            .size(9)
                             .color(TEXT_MUTED)
                             .into()
                     };
 
                 column![
-                    text("SPOTIFY PREMIUM - NATIVE 320 KBPS VORBIS + CONNECT")
-                        .size(10)
-                        .color(AMBER),
-                    err_line,
-                    text("Plays through Audia's 10-band EQ and live FFT spectrum. Also registers 'Audia' as a Spotify Connect speaker for phone control and Spotify Jams.")
-                        .size(10)
+                    text("SPOTIFY PREMIUM (NATIVE 320K)").size(9).color(AMBER),
+                    msg_el,
+                    text("Plays through Audia's 10-band EQ + FFT and registers 'Audia' as a Spotify Connect speaker.")
+                        .size(8)
                         .color(TEXT_MUTED),
-                    row![
-                        button(text("SIGN IN WITH SPOTIFY").size(11))
-                            .padding([6, 12])
-                            .style(keycap_style(true))
-                            .on_press(Message::SpotifySignIn),
-                    ]
-                    .padding([4, 0]),
+                    button(text("SIGN IN WITH SPOTIFY").size(9))
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .style(keycap_style(true))
+                        .on_press(Message::SpotifySignIn),
                 ]
-                .spacing(7)
+                .spacing(6)
                 .into()
             }
             SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting => column![
-                text("CONNECTING TO SPOTIFY...").size(11).color(AMBER),
+                text("CONNECTING SPOTIFY...").size(9).color(AMBER),
                 text(
                     self.sp_snap
                         .busy_message
                         .as_deref()
                         .unwrap_or("Finish signing in inside your browser window.")
                 )
-                .size(10)
+                .size(8)
                 .color(TEXT_MUTED),
-                row![
-                    button(text("CANCEL SIGN-IN").size(10))
-                        .padding([4, 10])
-                        .style(keycap_style(false))
-                        .on_press(Message::SpotifyCancelSignIn),
-                ]
-                .padding([4, 0]),
+                button(text("CANCEL SIGN-IN").size(8))
+                    .padding([4, 8])
+                    .style(keycap_style(false))
+                    .on_press(Message::SpotifyCancelSignIn),
             ]
-            .spacing(7)
+            .spacing(6)
             .into(),
             SpotifyAuthState::Connected { username } => {
-                let dev_name = self
-                    .sp_snap
-                    .active_device_name
-                    .as_deref()
-                    .unwrap_or("Audia");
-                let jam_tag = self
-                    .sp_snap
-                    .session_client_name
-                    .as_deref()
-                    .map(|c| format!(" | Ctrl:{c}"))
-                    .unwrap_or_default();
-                let header = row![
+                let top = row![
                     text(format!(
-                        "{username} | {dev_name} | {}k{jam_tag}",
+                        "{} | {}k",
+                        truncate_ascii(username, 14),
                         self.sp_snap.bitrate_kbps
                     ))
-                    .size(9)
-                    .color(MINT),
-                    space::horizontal(),
-                    button(text("DEV").size(9))
-                        .padding([2, 5])
-                        .style(keycap_style(self.sp_devices_open))
-                        .on_press(Message::SpotifyToggleDevices),
-                    button(text(if self.autoplay { "AUTO" } else { "AUTO-" }).size(9))
-                        .padding([2, 5])
+                    .size(8)
+                    .color(MINT)
+                    .width(Length::Fill),
+                    button(text(if self.autoplay { "AUTO" } else { "AUTO-" }).size(7))
+                        .padding([1, 4])
                         .style(keycap_style(self.autoplay))
                         .on_press(Message::ToggleAutoplay),
-                    button(text("RADIO").size(9))
-                        .padding([2, 5])
+                    button(text("RADIO").size(7))
+                        .padding([1, 4])
                         .style(keycap_style(false))
                         .on_press(Message::SpotifyStartRadio),
-                    button(text("LIKED").size(9))
-                        .padding([2, 5])
-                        .style(keycap_style(false))
-                        .on_press(Message::SpotifyLoadLiked),
-                    button(text("REC").size(9))
-                        .padding([2, 5])
-                        .style(keycap_style(false))
-                        .on_press(Message::SpotifyLoadRecent),
-                    button(text("OUT").size(9))
-                        .padding([2, 5])
+                    button(text("OUT").size(7))
+                        .padding([1, 4])
                         .style(keycap_style(false))
                         .on_press(Message::SpotifySignOut),
                 ]
-                .spacing(3)
+                .spacing(2)
                 .align_y(Alignment::Center);
+
+                let sub_tabs = row![
+                    button(text(format!("PL({})", self.sp_snap.playlists.len())).size(8))
+                        .width(Length::Fill)
+                        .padding([2, 3])
+                        .style(keycap_style(self.sp_view == SpotifyPanelView::Playlists))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Playlists)),
+                    button(text("LIKED").size(8))
+                        .width(Length::Fill)
+                        .padding([2, 3])
+                        .style(keycap_style(
+                            self.sp_view == SpotifyPanelView::Tracks
+                                && self.sp_snap.active_tracks_label == "Liked Songs"
+                        ))
+                        .on_press(Message::SpotifyLoadLiked),
+                    button(text("REC").size(8))
+                        .width(Length::Fill)
+                        .padding([2, 3])
+                        .style(keycap_style(
+                            self.sp_view == SpotifyPanelView::Tracks
+                                && self.sp_snap.active_tracks_label == "Recently Played"
+                        ))
+                        .on_press(Message::SpotifyLoadRecent),
+                    button(text("TRACKS").size(8))
+                        .width(Length::Fill)
+                        .padding([2, 3])
+                        .style(keycap_style(self.sp_view == SpotifyPanelView::Tracks))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Tracks)),
+                    button(text("DEV").size(8))
+                        .width(Length::Fill)
+                        .padding([2, 3])
+                        .style(keycap_style(self.sp_view == SpotifyPanelView::Devices))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Devices)),
+                ]
+                .spacing(2);
 
                 let search_row = row![
                     text_input("Search Spotify tracks...", &self.sp_search_query)
                         .on_input(Message::SpotifySearchInput)
                         .on_submit(Message::SpotifySearchSubmit)
-                        .padding([4, 7])
-                        .size(10)
+                        .padding([3, 5])
+                        .size(9)
                         .style(search_input_style)
                         .width(Length::Fill),
-                    button(text("SEARCH").size(9))
-                        .padding([4, 8])
+                    button(text("GO").size(8))
+                        .padding([3, 6])
                         .style(keycap_style(false))
                         .on_press(Message::SpotifySearchSubmit),
                 ]
-                .spacing(4)
+                .spacing(3)
                 .align_y(Alignment::Center);
 
-                let mut pl_col = column![
-                    row![
-                        text("PLAYLISTS").size(9).color(AMBER),
-                        space::horizontal(),
-                        button(text("SYNC").size(9))
-                            .padding([1, 5])
-                            .style(keycap_style(false))
-                            .on_press(Message::SpotifyRefreshPlaylists),
-                    ]
-                    .align_y(Alignment::Center)
-                ]
-                .spacing(2);
-
-                for (i, pl) in self.sp_snap.playlists.iter().enumerate() {
-                    pl_col = pl_col.push(
-                        button(
+                let body: Element<'_, Message> = match self.sp_view {
+                    SpotifyPanelView::Playlists => {
+                        let mut col = column![
                             row![
-                                text(&pl.name).size(10).width(Length::Fill),
-                                text(format!("{}", pl.track_count))
-                                    .size(9)
-                                    .color(TEXT_MUTED),
+                                text("YOUR PLAYLISTS").size(8).color(AMBER).width(Length::Fill),
+                                button(text("SYNC").size(7))
+                                    .padding([1, 4])
+                                    .style(keycap_style(false))
+                                    .on_press(Message::SpotifyRefreshPlaylists),
                             ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .width(Length::Fill)
-                        .padding([3, 5])
-                        .style(row_style(false, i % 2 == 1))
-                        .on_press(Message::SpotifyOpenPlaylist(i)),
-                    );
-                }
-
-                let mut tr_col = column![
-                    row![
-                        text(&self.sp_snap.active_tracks_label)
-                            .size(9)
-                            .color(AMBER)
-                            .width(Length::Fill),
-                        button(text("PLAY ALL").size(9))
-                            .padding([1, 5])
-                            .style(keycap_style(false))
-                            .on_press(Message::SpotifyQueueAllActive),
-                    ]
-                    .align_y(Alignment::Center)
-                ]
-                .spacing(2);
-
-                if self.sp_snap.active_tracks.is_empty() {
-                    tr_col = tr_col.push(
-                        text("Select a playlist, click LIKED / RECENT, or search above.")
-                            .size(10)
-                            .color(TEXT_MUTED),
-                    );
-                } else {
-                    for (i, tr) in self.sp_snap.active_tracks.iter().enumerate() {
-                        let dur = tr
-                            .duration_secs
-                            .map(fmt_mmss)
-                            .unwrap_or_else(|| "--:--".to_string());
-                        tr_col = tr_col.push(
-                            button(
-                                row![
-                                    text(tr.display_line()).size(10).width(Length::Fill),
-                                    text(dur).size(9).color(TEXT_MUTED),
-                                ]
-                                .spacing(4)
-                                .align_y(Alignment::Center),
-                            )
-                            .width(Length::Fill)
-                            .padding([3, 5])
-                            .style(row_style(false, i % 2 == 1))
-                            .on_press(Message::SpotifyPlayTrackFromList(i)),
-                        );
-                    }
-                }
-
-                let split = row![
-                    container(scrollable(pl_col).height(Length::Fill))
-                        .width(156)
-                        .height(Length::Fill)
-                        .padding(4)
-                        .style(lcd_well_style),
-                    container(scrollable(tr_col).height(Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding(4)
-                        .style(lcd_well_style),
-                ]
-                .spacing(5)
-                .height(Length::Fill);
-
-                let mut sp_root = column![header].spacing(5).height(Length::Fill);
-                if self.sp_devices_open {
-                    let mut dev_row = row![
-                        text("CONNECT:").size(9).color(AMBER),
-                        button(text("SYNC").size(8))
-                            .padding([1, 4])
-                            .style(keycap_style(false))
-                            .on_press(Message::SpotifyRefreshDevices),
-                    ]
-                    .spacing(3)
-                    .align_y(Alignment::Center);
-
-                    if self.sp_snap.devices.is_empty() {
-                        dev_row = dev_row.push(
-                            text("No Connect devices reported yet.")
-                                .size(9)
+                            .align_y(Alignment::Center)
+                        ]
+                        .spacing(1);
+                        if self.sp_snap.playlists.is_empty() {
+                            col = col.push(
+                                text(
+                                    self.sp_snap
+                                        .busy_message
+                                        .as_deref()
+                                        .unwrap_or("Click SYNC to load your Spotify playlists."),
+                                )
+                                .size(8)
                                 .color(TEXT_MUTED),
-                        );
-                    } else {
-                        for dev in &self.sp_snap.devices {
-                            let active = dev.is_active
-                                || self.sp_snap.active_device_id.as_deref()
-                                    == Some(dev.id.as_str());
-                            let lbl = format!("{} ({})", dev.name, dev.device_type);
-                            dev_row = dev_row.push(
-                                button(text(lbl).size(8))
-                                    .padding([2, 5])
+                            );
+                        } else {
+                            for (i, pl) in self.sp_snap.playlists.iter().enumerate() {
+                                col = col.push(
+                                    button(
+                                        row![
+                                            text(truncate_ascii(&pl.name, 28))
+                                                .size(9)
+                                                .width(Length::Fill),
+                                            text(format!("{}", pl.track_count))
+                                                .size(8)
+                                                .color(TEXT_MUTED),
+                                        ]
+                                        .spacing(3)
+                                        .align_y(Alignment::Center),
+                                    )
+                                    .width(Length::Fill)
+                                    .padding([2, 4])
+                                    .style(row_style(false, i % 2 == 1))
+                                    .on_press(Message::SpotifyOpenPlaylist(i)),
+                                );
+                            }
+                        }
+                        scrollable(col).height(Length::Fill).into()
+                    }
+                    SpotifyPanelView::Tracks => {
+                        let mut col = column![
+                            row![
+                                text(truncate_ascii(&self.sp_snap.active_tracks_label, 24))
+                                    .size(8)
+                                    .color(AMBER)
+                                    .width(Length::Fill),
+                                button(text("PLAY ALL").size(7))
+                                    .padding([1, 5])
+                                    .style(keycap_style(true))
+                                    .on_press(Message::SpotifyQueueAllActive),
+                            ]
+                            .align_y(Alignment::Center)
+                        ]
+                        .spacing(1);
+                        if let Some(ref busy) = self.sp_snap.busy_message {
+                            col = col.push(text(busy).size(8).color(AMBER));
+                        }
+                        if self.sp_snap.active_tracks.is_empty() {
+                            col = col.push(
+                                text("Pick a playlist, click LIKED / REC, or search above.")
+                                    .size(8)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            for (i, tr) in self.sp_snap.active_tracks.iter().enumerate() {
+                                let dur = tr
+                                    .duration_secs
+                                    .map(fmt_mmss)
+                                    .unwrap_or_else(|| "--:--".to_string());
+                                col = col.push(
+                                    button(
+                                        row![
+                                            text(truncate_ascii(&tr.display_line(), 28))
+                                                .size(9)
+                                                .width(Length::Fill),
+                                            text(dur).size(8).color(TEXT_MUTED),
+                                        ]
+                                        .spacing(3)
+                                        .align_y(Alignment::Center),
+                                    )
+                                    .width(Length::Fill)
+                                    .padding([2, 4])
+                                    .style(row_style(false, i % 2 == 1))
+                                    .on_press(Message::SpotifyPlayTrackFromList(i)),
+                                );
+                            }
+                        }
+                        scrollable(col).height(Length::Fill).into()
+                    }
+                    SpotifyPanelView::Devices => {
+                        let mut col = column![
+                            row![
+                                text("CONNECT DEVICES").size(8).color(AMBER).width(Length::Fill),
+                                button(text("SYNC").size(7))
+                                    .padding([1, 4])
+                                    .style(keycap_style(false))
+                                    .on_press(Message::SpotifyRefreshDevices),
+                            ]
+                            .align_y(Alignment::Center)
+                        ]
+                        .spacing(2);
+                        if self.sp_snap.devices.is_empty() {
+                            col = col.push(
+                                text("No active Connect devices found yet. Click SYNC or start Spotify on another device.")
+                                    .size(8)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            for dev in &self.sp_snap.devices {
+                                let active = dev.is_active
+                                    || self.sp_snap.active_device_id.as_deref()
+                                        == Some(dev.id.as_str());
+                                col = col.push(
+                                    button(
+                                        row![
+                                            text(truncate_ascii(&dev.name, 22))
+                                                .size(9)
+                                                .width(Length::Fill),
+                                            text(&dev.device_type).size(7).color(TEXT_MUTED),
+                                        ]
+                                        .spacing(3)
+                                        .align_y(Alignment::Center),
+                                    )
+                                    .width(Length::Fill)
+                                    .padding([3, 5])
                                     .style(keycap_style(active))
                                     .on_press(Message::SpotifyTransferDevice(dev.id.clone())),
-                            );
+                                );
+                            }
                         }
+                        scrollable(col).height(Length::Fill).into()
                     }
-                    sp_root = sp_root.push(
-                        container(scrollable(dev_row).direction(
-                            scrollable::Direction::Horizontal(scrollable::Scrollbar::new()),
-                        ))
+                };
+
+                column![
+                    top,
+                    sub_tabs,
+                    search_row,
+                    container(body)
                         .width(Length::Fill)
-                        .padding([3, 5])
+                        .height(Length::Fill)
+                        .padding(3)
                         .style(lcd_well_style),
-                    );
-                }
-
-                sp_root.push(search_row).push(split).into()
+                ]
+                .spacing(3)
+                .height(Length::Fill)
+                .into()
             }
         }
     }
 
-    fn view_queue_drawer(&self) -> Element<'_, Message> {
-        let actions = row![
-            button(text("+ FILES").size(9))
-                .padding([3, 7])
-                .style(keycap_style(false))
-                .on_press(Message::OpenAudioFiles),
-            button(text("+ FOLDER").size(9))
-                .padding([3, 7])
-                .style(keycap_style(false))
-                .on_press(Message::OpenAudioFolder),
-            space::horizontal(),
-            button(text("CLEAR").size(9))
-                .padding([3, 7])
-                .style(keycap_style(false))
-                .on_press(Message::ClearQueue),
-        ]
-        .spacing(5);
-
-        let list: Element<'_, Message> = if self.queue.is_empty() {
-            container(
-                text("Queue is empty. Play from Spotify or add local files / drop them onto Audia.")
-                    .size(10)
-                    .color(TEXT_MUTED),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .into()
-        } else {
-            let mut rows = column![].spacing(1);
-            for (idx, tr) in self.queue.iter().enumerate() {
-                let is_cur = self.current_idx == Some(idx);
-                let marker = if is_cur { ">" } else { " " };
-                let dur = tr
-                    .duration_secs
-                    .map(fmt_mmss)
-                    .unwrap_or_else(|| tr.provider.short_tag().to_string());
-                let r = button(
-                    row![
-                        text(format!("{marker} {:>2}.", idx + 1))
-                            .size(9)
-                            .color(if is_cur { AMBER } else { TEXT_MUTED })
-                            .width(30),
-                        text(tr.display_line()).size(10).width(Length::Fill),
-                        text(dur)
-                            .size(9)
-                            .color(if is_cur { AMBER } else { TEXT_MUTED }),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([3, 6])
-                .style(row_style(is_cur, idx % 2 == 1))
-                .on_press(Message::SelectTrack(idx));
-                rows = rows.push(r);
-            }
-            scrollable(rows).height(Length::Fill).into()
-        };
-
-        column![actions, list].spacing(5).height(Length::Fill).into()
-    }
-
-    fn view_eq_drawer(&self) -> Element<'_, Message> {
-        let mut preset_row = row![
-            button(text(if self.eq.enabled { "EQ: ON" } else { "EQ: OFF" }).size(9))
-                .padding([3, 8])
-                .style(keycap_style(self.eq.enabled))
-                .on_press(Message::ToggleEqEnabled),
-            button(
-                text(if self.normalize {
-                    "NORM: ON"
-                } else {
-                    "NORM: OFF"
-                })
-                .size(9)
-            )
-            .padding([3, 7])
-            .style(keycap_style(self.normalize))
-            .on_press(Message::ToggleNormalize),
-            space::horizontal(),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        for (i, (name, _)) in EQ_PRESETS.iter().enumerate() {
-            preset_row = preset_row.push(
-                button(text(*name).size(9))
-                    .padding([2, 6])
-                    .style(keycap_style(false))
-                    .on_press(Message::ApplyEqPreset(i)),
-            );
-        }
-
-        let mut sliders = row![
-            column![
-                text(format!("{:+.0}", self.eq.preamp_db))
-                    .size(9)
-                    .color(AMBER),
-                vertical_slider(-12.0..=12.0, self.eq.preamp_db, Message::SetPreamp)
-                    .step(0.5)
-                    .style(eq_fader_style)
-                    .height(132),
-                text("PRE").size(9).color(TEXT_MUTED),
+    fn view_youtube_panel(&self) -> Element<'_, Message> {
+        let auth_row: Element<'_, Message> = match &self.yt_snap.auth {
+            YouTubeAuthState::SignedOut => row![
+                text("YT ANONYMOUS").size(8).color(TEXT_MUTED).width(Length::Fill),
+                button(text("GOOGLE SIGN IN").size(7))
+                    .padding([1, 5])
+                    .style(keycap_style(true))
+                    .on_press(Message::YouTubeSignIn),
             ]
             .spacing(3)
-            .align_x(Alignment::Center)
-            .width(Length::Fill),
+            .align_y(Alignment::Center)
+            .into(),
+            YouTubeAuthState::FetchingDeviceCode | YouTubeAuthState::Connecting => row![
+                text("GOOGLE AUTH...").size(8).color(AMBER).width(Length::Fill),
+                button(text("CANCEL").size(7))
+                    .padding([1, 5])
+                    .style(keycap_style(false))
+                    .on_press(Message::YouTubeCancelSignIn),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center)
+            .into(),
+            YouTubeAuthState::WaitingForDeviceCode {
+                user_code,
+                verification_url,
+            } => row![
+                text(format!("{user_code} @ {verification_url}"))
+                    .size(7)
+                    .color(AMBER)
+                    .width(Length::Fill),
+                button(text("X").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(false))
+                    .on_press(Message::YouTubeCancelSignIn),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into(),
+            YouTubeAuthState::Connected { account_name } => row![
+                text(format!("YT: {}", truncate_ascii(account_name, 18)))
+                    .size(8)
+                    .color(MINT)
+                    .width(Length::Fill),
+                button(text("OUT").size(7))
+                    .padding([1, 5])
+                    .style(keycap_style(false))
+                    .on_press(Message::YouTubeSignOut),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center)
+            .into(),
+            YouTubeAuthState::Error(err) => row![
+                text(truncate_ascii(err, 28))
+                    .size(7)
+                    .color(PEAK_RED)
+                    .width(Length::Fill),
+                button(text("RETRY").size(7))
+                    .padding([1, 5])
+                    .style(keycap_style(true))
+                    .on_press(Message::YouTubeSignIn),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center)
+            .into(),
+        };
+
+        let sub_tabs = row![
+            button(text("MIXES").size(8))
+                .width(Length::Fill)
+                .padding([2, 3])
+                .style(keycap_style(self.yt_view == YouTubePanelView::Mixes))
+                .on_press(Message::YouTubeSelectView(YouTubePanelView::Mixes)),
+            button(text("YTM").size(8))
+                .width(Length::Fill)
+                .padding([2, 3])
+                .style(keycap_style(self.yt_view == YouTubePanelView::Music))
+                .on_press(Message::YouTubeSelectView(YouTubePanelView::Music)),
+            button(text("LIB").size(8))
+                .width(Length::Fill)
+                .padding([2, 3])
+                .style(keycap_style(self.yt_view == YouTubePanelView::Library))
+                .on_press(Message::YouTubeSelectView(YouTubePanelView::Library)),
+            button(text("TRACKS").size(8))
+                .width(Length::Fill)
+                .padding([2, 3])
+                .style(keycap_style(self.yt_view == YouTubePanelView::Tracks))
+                .on_press(Message::YouTubeSelectView(YouTubePanelView::Tracks)),
+        ]
+        .spacing(2);
+
+        let search_row = row![
+            text_input("Search YT/YTM or paste URL...", &self.yt_query)
+                .on_input(Message::YouTubeQueryInput)
+                .on_submit(Message::YouTubeSearchOrUrlSubmit)
+                .padding([3, 5])
+                .size(9)
+                .style(search_input_style)
+                .width(Length::Fill),
+            button(text("GO").size(8))
+                .padding([3, 5])
+                .style(keycap_style(false))
+                .on_press(Message::YouTubeSearchOrUrlSubmit),
+            button(text("URL").size(8))
+                .padding([3, 5])
+                .style(keycap_style(true))
+                .on_press(Message::YouTubePlayUrlSubmit),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
-        for i in 0..10 {
-            let db = self.eq.bands_db[i];
-            sliders = sliders.push(
-                column![
-                    text(format!("{:+.0}", db)).size(9).color(MINT),
-                    vertical_slider(-12.0..=12.0, db, move |v| Message::SetEqBand(i, v))
-                        .step(0.5)
-                        .style(eq_fader_style)
-                        .height(132),
-                    text(EQ_BAND_LABELS[i]).size(9).color(TEXT_MUTED),
+        let body: Element<'_, Message> = match self.yt_view {
+            YouTubePanelView::Mixes | YouTubePanelView::Music | YouTubePanelView::Library => {
+                let (title, refresh_msg, list) = match self.yt_view {
+                    YouTubePanelView::Music => (
+                        "YT MUSIC MIXES",
+                        Message::YouTubeLoadYtmHome,
+                        &self.yt_snap.ytm_mixes,
+                    ),
+                    YouTubePanelView::Library => (
+                        "YOUR PLAYLISTS",
+                        Message::YouTubeRefreshPlaylists,
+                        &self.yt_snap.playlists,
+                    ),
+                    _ => (
+                        "YOUTUBE HOME MIXES",
+                        Message::YouTubeRefreshHomeMixes,
+                        &self.yt_snap.home_mixes,
+                    ),
+                };
+                let mut col = column![
+                    row![
+                        text(title).size(8).color(AMBER).width(Length::Fill),
+                        button(text("SYNC").size(7))
+                            .padding([1, 4])
+                            .style(keycap_style(false))
+                            .on_press(refresh_msg),
+                    ]
+                    .align_y(Alignment::Center)
                 ]
-                .spacing(3)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-            );
-        }
+                .spacing(1);
+                if self.yt_view == YouTubePanelView::Library {
+                    col = col.push(
+                        button(text("Liked Videos (LL)").size(9))
+                            .width(Length::Fill)
+                            .padding([2, 4])
+                            .style(row_style(false, false))
+                            .on_press(Message::YouTubeLoadLikedVideos),
+                    );
+                }
+                if list.is_empty() {
+                    col = col.push(
+                        text(
+                            self.yt_snap
+                                .busy_message
+                                .as_deref()
+                                .unwrap_or("Click SYNC to load mixes or search above."),
+                        )
+                        .size(8)
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    for (i, m) in list.iter().enumerate() {
+                        let badge = if m.is_mix { "MIX" } else { "PL" };
+                        col = col.push(
+                            button(
+                                row![
+                                    text(truncate_ascii(&m.title, 28))
+                                        .size(9)
+                                        .width(Length::Fill),
+                                    text(badge).size(7).color(if m.is_mix {
+                                        MINT
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                ]
+                                .spacing(3)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([2, 4])
+                            .style(row_style(false, i % 2 == 1))
+                            .on_press(Message::YouTubeOpenMix(i)),
+                        );
+                    }
+                }
+                scrollable(col).height(Length::Fill).into()
+            }
+            YouTubePanelView::Tracks => {
+                let mut hdr = row![
+                    text(truncate_ascii(&self.yt_snap.active_tracks_label, 19))
+                        .size(8)
+                        .color(AMBER)
+                        .width(Length::Fill),
+                    button(text("MIX").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::YouTubeStartVideoMix),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center);
+                if self.yt_snap.active_mix_continuation.is_some() {
+                    hdr = hdr.push(
+                        button(text("+MORE").size(7))
+                            .padding([1, 4])
+                            .style(keycap_style(false))
+                            .on_press(Message::YouTubeLoadMoreMix),
+                    );
+                }
+                hdr = hdr.push(
+                    button(text("PLAY").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(true))
+                        .on_press(Message::YouTubeQueueAllActive),
+                );
 
-        let bal_row = row![
-            text("BALANCE").size(9).color(TEXT_MUTED),
-            slider(-1.0..=1.0, self.balance, Message::SetBalance)
-                .step(0.05_f32)
-                .style(hw_slider_style)
-                .width(130),
-            text(if self.balance.abs() < 0.04 {
-                "CENTER".to_string()
-            } else if self.balance < 0.0 {
-                format!("L {:.0}%", self.balance.abs() * 100.0)
-            } else {
-                format!("R {:.0}%", self.balance * 100.0)
-            })
-            .size(9)
-            .color(TEXT_PRIMARY),
+                let mut col = column![hdr].spacing(1);
+                if let Some(ref busy) = self.yt_snap.busy_message {
+                    col = col.push(text(busy).size(8).color(AMBER));
+                }
+                if self.yt_snap.active_tracks.is_empty() {
+                    col = col.push(
+                        text("Pick a Mix, search, or paste any YouTube / YTM URL above.")
+                            .size(8)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for (i, tr) in self.yt_snap.active_tracks.iter().enumerate() {
+                        let dur = tr
+                            .duration_secs
+                            .map(fmt_mmss)
+                            .unwrap_or_else(|| tr.provider.short_tag().to_string());
+                        col = col.push(
+                            button(
+                                row![
+                                    text(truncate_ascii(&tr.display_line(), 28))
+                                        .size(9)
+                                        .width(Length::Fill),
+                                    text(dur).size(8).color(TEXT_MUTED),
+                                ]
+                                .spacing(3)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([2, 4])
+                            .style(row_style(false, i % 2 == 1))
+                            .on_press(Message::YouTubePlayTrackFromList(i)),
+                        );
+                    }
+                }
+                scrollable(col).height(Length::Fill).into()
+            }
+        };
+
+        column![
+            auth_row,
+            sub_tabs,
+            search_row,
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(3)
+                .style(lcd_well_style),
         ]
-        .spacing(7)
-        .align_y(Alignment::Center);
-
-        column![preset_row, sliders, bal_row].spacing(8).into()
+        .spacing(3)
+        .height(Length::Fill)
+        .into()
     }
 
-    fn view_skins_drawer(&self) -> Element<'_, Message> {
+    fn view_skins_panel(&self) -> Element<'_, Message> {
         let top = row![
-            button(text("LOAD .WSZ...").size(9))
-                .padding([3, 7])
+            button(text("LOCAL").size(8))
+                .width(Length::Fill)
+                .padding([2, 4])
+                .style(keycap_style(self.skins_view == SkinsPanelView::Local))
+                .on_press(Message::SelectSkinsView(SkinsPanelView::Local)),
+            button(text("MUSEUM").size(8))
+                .width(Length::Fill)
+                .padding([2, 4])
+                .style(keycap_style(self.skins_view == SkinsPanelView::Museum))
+                .on_press(Message::SelectSkinsView(SkinsPanelView::Museum)),
+            button(text("LOAD .WSZ").size(8))
+                .padding([2, 5])
                 .style(keycap_style(false))
                 .on_press(Message::OpenWszSkinDialog),
-            button(text(format!("SCALE: {}X", self.classic_scale)).size(9))
-                .padding([3, 7])
-                .style(keycap_style(self.classic_scale == 2))
-                .on_press(Message::ToggleClassicScale),
-            button(
-                text(if self.smooth_filter {
-                    "FILTER: SMOOTH"
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = match self.skins_view {
+            SkinsPanelView::Local => {
+                let mut col = column![text("INSTALLED .WSZ SKINS").size(8).color(AMBER)].spacing(2);
+                for (idx, item) in self.skins.iter().enumerate() {
+                    let active = idx == self.active_skin_idx;
+                    let tag = if item.path.is_none() { "built-in" } else { "wsz" };
+                    col = col.push(
+                        button(
+                            row![
+                                text(truncate_ascii(&item.skin.name, 26))
+                                    .size(9)
+                                    .width(Length::Fill),
+                                text(tag).size(7).color(TEXT_MUTED),
+                            ]
+                            .spacing(3)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([3, 5])
+                        .style(row_style(active, idx % 2 == 1))
+                        .on_press(Message::SelectLoadedSkin(idx)),
+                    );
+                }
+                scrollable(col).height(Length::Fill).into()
+            }
+            SkinsPanelView::Museum => {
+                let search = row![
+                    text_input("Archive.org skins...", &self.museum_query)
+                        .on_input(Message::MuseumQueryInput)
+                        .on_submit(Message::MuseumSearchSubmit)
+                        .padding([3, 5])
+                        .size(9)
+                        .style(search_input_style)
+                        .width(Length::Fill),
+                    button(text(if self.museum_loading { ".." } else { "GO" }).size(8))
+                        .padding([3, 5])
+                        .style(keycap_style(false))
+                        .on_press(Message::MuseumSearchSubmit),
+                    button(text("TOP").size(8))
+                        .padding([3, 5])
+                        .style(keycap_style(false))
+                        .on_press(Message::MuseumLoadPopular),
+                ]
+                .spacing(2);
+
+                let mut list = column![].spacing(2);
+                if let Some(ref err) = self.museum_error {
+                    list = list.push(text(err).size(8).color(PEAK_RED));
+                }
+                if self.museum_results.is_empty() {
+                    list = list.push(
+                        text(if self.museum_loading {
+                            "Searching Archive.org winampskins..."
+                        } else {
+                            "Click TOP or search to install real community .wsz skins in 1 click."
+                        })
+                        .size(8)
+                        .color(TEXT_MUTED),
+                    );
                 } else {
-                    "FILTER: CRISP"
-                })
-                .size(9)
-            )
-            .padding([3, 7])
-            .style(keycap_style(false))
-            .on_press(Message::ToggleSmoothFilter),
+                    for (idx, item) in self.museum_results.iter().enumerate() {
+                        let is_dl =
+                            self.museum_downloading.as_deref() == Some(item.identifier.as_str());
+                        let dl_btn = if is_dl {
+                            button(text("..").size(8))
+                                .padding([2, 5])
+                                .style(keycap_style(true))
+                        } else {
+                            button(text("GET").size(8))
+                                .padding([2, 5])
+                                .style(keycap_style(false))
+                                .on_press(Message::MuseumDownloadSkin(idx))
+                        };
+                        list = list.push(
+                            row![
+                                text(truncate_ascii(&item.title, 25))
+                                    .size(9)
+                                    .width(Length::Fill),
+                                dl_btn,
+                            ]
+                            .spacing(3)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                }
+                column![search, scrollable(list).height(Length::Fill)]
+                    .spacing(3)
+                    .height(Length::Fill)
+                    .into()
+            }
+        };
+
+        column![
+            top,
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(3)
+                .style(lcd_well_style),
+        ]
+        .spacing(3)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Granular Options panel (Scaling % 50..300 in 1% increments, Texture Filtering Crisp/Smooth,
+    /// Audio Quality, Normalization, Autoplay, Module & Mode toggles).
+    fn view_opts_panel(&self) -> Element<'_, Message> {
+        let base_sz = self.desired_window_size();
+        let scaled_w = (base_sz.width * self.scale_factor()).round() as u32;
+        let scaled_h = (base_sz.height * self.scale_factor()).round() as u32;
+
+        let scale_header = row![
+            text("SCALE").size(8).color(AMBER),
             space::horizontal(),
-            button(text("ENTER CLASSIC").size(9))
-                .padding([3, 8])
-                .style(keycap_style(true))
-                .on_press(Message::ToggleMode),
+            text(format!("{}% ({scaled_w}x{scaled_h})", self.scale_percent))
+                .size(8)
+                .color(MINT),
+            button(text("100%").size(7))
+                .padding([1, 4])
+                .style(keycap_style(self.scale_percent == 100))
+                .on_press(Message::SetScalePercent(100)),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
 
-        // Left pane: Local + Cached .wsz Skin Library
-        let mut local_col = column![text("LOCAL SKINS").size(9).color(AMBER)].spacing(3);
-        for (idx, item) in self.skins.iter().enumerate() {
-            let active = idx == self.active_skin_idx;
-            let tag = if item.path.is_none() {
-                "built-in"
-            } else if item.skin.warnings.is_empty() {
-                "wsz"
+        let scale_slider = slider(
+            MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
+            self.scale_percent,
+            Message::SetScalePercent,
+        )
+        .step(1u16)
+        .style(hw_slider_style)
+        .width(Length::Fill);
+
+        let fine_steps = row![
+            button(text("-10").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(-10)),
+            button(text("-5").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(-5)),
+            button(text("-1").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(-1)),
+            button(text("+1").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(1)),
+            button(text("+5").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(5)),
+            button(text("+10").size(7).align_x(Alignment::Center).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([2, 2])
+                .style(keycap_style(false))
+                .on_press(Message::AdjustScalePercent(10)),
+        ]
+        .spacing(2);
+
+        let mut presets_row1 = row![].spacing(2);
+        let mut presets_row2 = row![].spacing(2);
+        for (i, &pct) in SCALE_PRESETS.iter().enumerate() {
+            let btn = button(
+                text(format!("{pct}%"))
+                    .size(7)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([2, 2])
+            .style(keycap_style(self.scale_percent == pct))
+            .on_press(Message::SetScalePercent(pct));
+            if i < 4 {
+                presets_row1 = presets_row1.push(btn);
             } else {
-                "wsz*"
-            };
-            local_col = local_col.push(
+                presets_row2 = presets_row2.push(btn);
+            }
+        }
+
+        let filter_row = row![
+            button(
+                text("CRISP (NEAREST)")
+                    .size(8)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([3, 4])
+            .style(keycap_style(!self.smooth_filter))
+            .on_press(Message::SetSmoothFilter(false)),
+            button(
+                text("SMOOTH (LINEAR)")
+                    .size(8)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([3, 4])
+            .style(keycap_style(self.smooth_filter))
+            .on_press(Message::SetSmoothFilter(true)),
+        ]
+        .spacing(3);
+
+        let mut quality_row = row![].spacing(2);
+        for tier in QualityTier::ALL {
+            quality_row = quality_row.push(
                 button(
-                    row![
-                        text(&item.skin.name).size(10).width(Length::Fill),
-                        text(tag).size(9).color(TEXT_MUTED),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+                    text(tier.short_label())
+                        .size(7)
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
                 )
                 .width(Length::Fill)
-                .padding([3, 6])
-                .style(row_style(active, idx % 2 == 1))
-                .on_press(Message::SelectLoadedSkin(idx)),
+                .padding([2, 2])
+                .style(keycap_style(self.quality == tier))
+                .on_press(Message::SelectQuality(tier)),
             );
         }
 
-        // Right pane: Archive.org Winamp Skin Museum 1-click browser
-        let museum_search = row![
-            text_input("Search Archive.org skins...", &self.museum_query)
-                .on_input(Message::MuseumQueryInput)
-                .on_submit(Message::MuseumSearchSubmit)
-                .padding([3, 6])
-                .size(10)
-                .style(search_input_style)
-                .width(Length::Fill),
-            button(text(if self.museum_loading { "..." } else { "GO" }).size(9))
-                .padding([3, 7])
-                .style(keycap_style(false))
-                .on_press(Message::MuseumSearchSubmit),
-            button(text("TOP").size(9))
-                .padding([3, 6])
-                .style(keycap_style(false))
-                .on_press(Message::MuseumLoadPopular),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center);
-
-        let mut museum_col = column![
-            text("SKIN MUSEUM (ARCHIVE.ORG)").size(9).color(AMBER),
-            museum_search,
-        ]
-        .spacing(4);
-
-        if let Some(ref err) = self.museum_error {
-            museum_col = museum_col.push(text(err).size(9).color(PEAK_RED));
-        }
-
-        if self.museum_results.is_empty() {
-            museum_col = museum_col.push(
-                text(if self.museum_loading {
-                    "Querying Archive.org winampskins collection..."
-                } else {
-                    "Click TOP or search above to download & apply real community .wsz skins in 1 click."
-                })
-                .size(9)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            let mut results_list = column![].spacing(2);
-            for (idx, item) in self.museum_results.iter().enumerate() {
-                let is_dl = self.museum_downloading.as_deref() == Some(item.identifier.as_str());
-                let dl_btn = if is_dl {
-                    button(text("...").size(9))
-                        .padding([2, 6])
-                        .style(keycap_style(true))
-                } else {
-                    button(text("GET").size(9))
-                        .padding([2, 6])
-                        .style(keycap_style(false))
-                        .on_press(Message::MuseumDownloadSkin(idx))
-                };
-                results_list = results_list.push(
-                    container(
-                        row![
-                            column![
-                                text(&item.title).size(10).color(TEXT_PRIMARY),
-                                text(format!("{} downloads", item.downloads))
-                                    .size(8)
-                                    .color(TEXT_MUTED),
-                            ]
-                            .width(Length::Fill),
-                            dl_btn,
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
+        let audio_flags = row![
+            button(
+                text(if self.normalize { "NORM: ON" } else { "NORM: OFF" })
+                    .size(7)
+                    .align_x(Alignment::Center)
                     .width(Length::Fill)
-                    .padding([3, 5])
-                    .style(panel_style),
-                );
-            }
-            museum_col = museum_col.push(scrollable(results_list).height(Length::Fill));
-        }
-
-        let split = row![
-            container(scrollable(local_col).height(Length::Fill))
-                .width(172)
-                .height(Length::Fill)
-                .padding(5)
-                .style(lcd_well_style),
-            container(museum_col)
+            )
+            .width(Length::Fill)
+            .padding([2, 3])
+            .style(keycap_style(self.normalize))
+            .on_press(Message::ToggleNormalize),
+            button(
+                text(if self.autoplay { "AUTO: ON" } else { "AUTO: OFF" })
+                    .size(7)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([2, 3])
+            .style(keycap_style(self.autoplay))
+            .on_press(Message::ToggleAutoplay),
+            button(
+                text(if self.time_remaining {
+                    "TIME: REM"
+                } else {
+                    "TIME: ELAP"
+                })
+                .size(7)
+                .align_x(Alignment::Center)
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(5)
-                .style(lcd_well_style),
+            )
+            .width(Length::Fill)
+            .padding([2, 3])
+            .style(keycap_style(self.time_remaining))
+            .on_press(Message::ToggleTimeMode),
         ]
-        .spacing(5)
-        .height(Length::Fill);
+        .spacing(2);
 
-        column![top, split].spacing(6).height(Length::Fill).into()
-    }
+        let mode_row = row![
+            button(
+                text("CLASSIC .WSZ")
+                    .size(8)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([3, 4])
+            .style(keycap_style(self.ui_mode == UiMode::Classic))
+            .on_press(Message::SetMode(UiMode::Classic)),
+            button(
+                text("MODERNIZED")
+                    .size(8)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([3, 4])
+            .style(keycap_style(self.ui_mode == UiMode::Modernized))
+            .on_press(Message::SetMode(UiMode::Modernized)),
+        ]
+        .spacing(3);
 
-    fn view_sources_drawer(&self) -> Element<'_, Message> {
-        let sp_state = match &self.sp_snap.auth {
-            SpotifyAuthState::Connected { username } => format!("CONNECTED ({username})"),
-            SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting => {
-                "CONNECTING".to_string()
-            }
-            _ => "READY (SIGN IN)".to_string(),
-        };
-
-        let yt_state = match &self.yt_snap.auth {
-            YouTubeAuthState::Connected { account_name } => format!("CONNECTED ({account_name})"),
-            YouTubeAuthState::FetchingDeviceCode
-            | YouTubeAuthState::WaitingForDeviceCode { .. }
-            | YouTubeAuthState::Connecting => "CONNECTING".to_string(),
-            _ => "ACTIVE (ANONYMOUS)".to_string(),
-        };
-
-        let rows: Vec<(&str, String, &str, bool)> = vec![
-            (
-                ProviderId::Local.display_name(),
-                "ACTIVE".to_string(),
-                "FLAC, MP3, Ogg Vorbis, AAC/M4A, ALAC, WAV, AIFF (up to 24-bit/192 kHz)",
-                true,
-            ),
-            (
-                "Spotify Premium",
-                sp_state,
-                "OAuth PKCE, 320k/160k/96k Vorbis, Playlists, Liked, Radio, Autoplay, Connect Devices",
-                matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. }),
-            ),
-            (
-                "YouTube & YouTube Music",
-                yt_state,
-                "Audio-only 256k AAC / 160k Opus, Regular YT Home Mixes, RD... mixes, YTM, Google TV OAuth",
-                true,
-            ),
-            (
-                ProviderId::Tidal.display_name(),
-                "PLANNED".to_string(),
-                "Hi-res lossless FLAC streaming provider slot",
-                false,
-            ),
-            (
-                ProviderId::AppleMusic.display_name(),
-                "PLANNED".to_string(),
-                "Apple Music streaming provider slot",
-                false,
-            ),
-            (
-                ProviderId::AmazonMusic.display_name(),
-                "PLANNED".to_string(),
-                "Amazon Music streaming provider slot",
-                false,
-            ),
-        ];
-
-        let mut col = column![].spacing(4);
-        for (name, state_lbl, detail, active) in rows {
-            col = col.push(
+        scrollable(
+            column![
+                container(
+                    column![scale_header, scale_slider, fine_steps, presets_row1, presets_row2]
+                        .spacing(3)
+                )
+                .padding(4)
+                .width(Length::Fill)
+                .style(lcd_well_style),
                 container(
                     column![
-                        row![
-                            text(name).size(10).color(TEXT_PRIMARY),
-                            space::horizontal(),
-                            text(state_lbl)
-                                .size(9)
-                                .color(if active { MINT } else { AMBER }),
-                        ],
-                        text(detail).size(9).color(TEXT_MUTED),
+                        text("TEXTURE FILTERING (SCALING)").size(8).color(AMBER),
+                        filter_row,
                     ]
-                    .spacing(2),
+                    .spacing(3)
                 )
+                .padding(4)
                 .width(Length::Fill)
-                .padding([4, 7])
                 .style(lcd_well_style),
-            );
-        }
-        scrollable(col).height(Length::Fill).into()
+                container(
+                    column![
+                        text("AUDIO QUALITY & PLAYBACK").size(8).color(AMBER),
+                        quality_row,
+                        audio_flags,
+                    ]
+                    .spacing(3)
+                )
+                .padding(4)
+                .width(Length::Fill)
+                .style(lcd_well_style),
+                container(
+                    column![
+                        text("PLAYER MODE").size(8).color(AMBER),
+                        mode_row,
+                    ]
+                    .spacing(3)
+                )
+                .padding(4)
+                .width(Length::Fill)
+                .style(lcd_well_style),
+            ]
+            .spacing(4),
+        )
+        .height(Length::Fill)
+        .into()
     }
 
+    // ---------- Authentic Classic Winamp `.wsz` Mode ----------
+
     fn view_classic(&self) -> Element<'_, Message> {
-        let scale = self.classic_scale.max(1);
         let logical_h = self.active_skin().logical_height(&self.classic_state_cache);
-        let disp_w = (WINAMP_WIDTH * scale) as f32;
-        let disp_h = (logical_h * scale) as f32;
+        let disp_w = WINAMP_WIDTH as f32;
+        let disp_h = logical_h as f32;
         let (bars, peaks, osc) = self.current_vis();
 
         let filter = if self.smooth_filter {
@@ -3488,7 +3984,8 @@ impl AudiaApp {
             iced::widget::image::FilterMethod::Nearest
         };
 
-        // Layer 0: Cached static Winamp Classic skin image (zero bolted-on bars).
+        // Layer 0: Cached native 1x Winamp Classic skin image scaled by iced `scale_factor`
+        // using the user-selected Crisp (Nearest) or Smooth (Linear) texture filter.
         let skin_layer: Element<'_, Message> = iced::widget::image(self.classic_frame.clone())
             .width(disp_w)
             .height(disp_h)
@@ -3499,7 +3996,6 @@ impl AudiaApp {
         let vis_overlay: Element<'_, Message> = canvas(ClassicViewport {
             skin: Arc::clone(self.active_skin()),
             state: self.classic_state_cache.clone(),
-            scale,
             bars,
             peaks,
             osc,
@@ -3508,98 +4004,132 @@ impl AudiaApp {
         .height(disp_h)
         .into();
 
-        if !self.classic_menu_open {
+        if self.classic_overlay == ClassicOverlay::None {
             return stack![skin_layer, vis_overlay]
                 .width(disp_w)
                 .height(disp_h)
                 .into();
         }
 
-        // Compact noob-friendly floating menu overlay (fits cleanly inside 275x116 at 1x)
+        // Overlay card stays right inside Classic Winamp mode (never switches to Modernized!)
+        let nav_bar = row![
+            button(text("MENU").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.classic_overlay == ClassicOverlay::Menu))
+                .on_press(Message::SetClassicOverlay(ClassicOverlay::Menu)),
+            button(text("SP").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.classic_overlay == ClassicOverlay::Spotify))
+                .on_press(Message::SetClassicOverlay(ClassicOverlay::Spotify)),
+            button(text("YT").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.classic_overlay == ClassicOverlay::YouTube))
+                .on_press(Message::SetClassicOverlay(ClassicOverlay::YouTube)),
+            button(text("SKIN").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.classic_overlay == ClassicOverlay::Skins))
+                .on_press(Message::SetClassicOverlay(ClassicOverlay::Skins)),
+            button(text("OPTS").size(7))
+                .padding([2, 4])
+                .style(keycap_style(self.classic_overlay == ClassicOverlay::Opts))
+                .on_press(Message::SetClassicOverlay(ClassicOverlay::Opts)),
+            space::horizontal(),
+            button(text("X").size(7))
+                .padding([2, 5])
+                .style(keycap_style(false))
+                .on_press(Message::CloseClassicOverlay),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
         let sp_menu_lbl = if matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. }) {
             "Spotify Library"
         } else {
             "Sign in to Spotify"
         };
-        let menu_card = container(
-            column![
+
+        let card_body: Element<'_, Message> = match self.classic_overlay {
+            ClassicOverlay::Menu => column![
                 row![
-                    text("AUDIA").size(9).color(AMBER),
-                    text(format!(" | {}", self.active_skin().name))
-                        .size(8)
-                        .color(TEXT_MUTED),
-                    space::horizontal(),
-                    button(text("X").size(8))
-                        .padding([1, 5])
-                        .style(keycap_style(false))
-                        .on_press(Message::CloseClassicMenu),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    button(text(sp_menu_lbl).size(9))
+                    button(text(sp_menu_lbl).size(8))
                         .width(Length::Fill)
-                        .padding([3, 5])
+                        .padding([4, 5])
                         .style(keycap_style(true))
                         .on_press(Message::QuickStartSpotify),
-                    button(text("YouTube / Mixes").size(9))
+                    button(text("YouTube / Mixes").size(8))
                         .width(Length::Fill)
-                        .padding([3, 5])
+                        .padding([4, 5])
                         .style(keycap_style(false))
-                        .on_press(Message::SwitchToModernTab(DrawerTab::YouTube)),
+                        .on_press(Message::SetClassicOverlay(ClassicOverlay::YouTube)),
                 ]
                 .spacing(3),
                 row![
-                    button(text("Modernized Mode").size(9))
+                    button(text("Add Local Music").size(8))
                         .width(Length::Fill)
-                        .padding([3, 5])
-                        .style(keycap_style(false))
-                        .on_press(Message::ToggleMode),
-                    button(text("Browse / Load Skins").size(9))
-                        .width(Length::Fill)
-                        .padding([3, 5])
-                        .style(keycap_style(false))
-                        .on_press(Message::SwitchToModernTab(DrawerTab::Skins)),
-                ]
-                .spacing(3),
-                row![
-                    button(text("Add Local Music").size(9))
-                        .width(Length::Fill)
-                        .padding([3, 5])
+                        .padding([4, 5])
                         .style(keycap_style(false))
                         .on_press(Message::OpenAudioFiles),
-                    button(text("Load .wsz File...").size(9))
+                    button(text("Browse / Load Skins").size(8))
                         .width(Length::Fill)
-                        .padding([3, 5])
+                        .padding([4, 5])
                         .style(keycap_style(false))
-                        .on_press(Message::OpenWszSkinDialog),
+                        .on_press(Message::SetClassicOverlay(ClassicOverlay::Skins)),
                 ]
                 .spacing(3),
                 row![
-                    button(text(format!("Quality: {}", self.quality.short_label())).size(9))
+                    button(text(format!("Opts / Scale ({}%)", self.scale_percent)).size(8))
                         .width(Length::Fill)
-                        .padding([3, 5])
+                        .padding([4, 5])
                         .style(keycap_style(false))
-                        .on_press(Message::CycleQuality),
+                        .on_press(Message::SetClassicOverlay(ClassicOverlay::Opts)),
                     button(
-                        text(if self.classic_scale == 1 {
-                            "Scale: 1x -> 2x"
+                        text(if self.smooth_filter {
+                            "Filter: Smooth"
                         } else {
-                            "Scale: 2x -> 1x"
+                            "Filter: Crisp"
                         })
-                        .size(9)
+                        .size(8)
                     )
                     .width(Length::Fill)
-                    .padding([3, 5])
-                    .style(keycap_style(self.classic_scale == 2))
-                    .on_press(Message::ToggleClassicScale),
+                    .padding([4, 5])
+                    .style(keycap_style(self.smooth_filter))
+                    .on_press(Message::ToggleSmoothFilter),
+                ]
+                .spacing(3),
+                row![
+                    button(text(format!("Quality: {}", self.quality.short_label())).size(8))
+                        .width(Length::Fill)
+                        .padding([4, 5])
+                        .style(keycap_style(false))
+                        .on_press(Message::CycleQuality),
+                    button(text("Modernized Mode").size(8))
+                        .width(Length::Fill)
+                        .padding([4, 5])
+                        .style(keycap_style(false))
+                        .on_press(Message::SetMode(UiMode::Modernized)),
                 ]
                 .spacing(3),
             ]
-            .spacing(3),
-        )
-        .width(260)
-        .padding(4)
-        .style(classic_menu_card_style);
+            .spacing(3)
+            .into(),
+            ClassicOverlay::Spotify => self.view_spotify_panel(),
+            ClassicOverlay::YouTube => self.view_youtube_panel(),
+            ClassicOverlay::Skins => self.view_skins_panel(),
+            ClassicOverlay::Opts => self.view_opts_panel(),
+            ClassicOverlay::None => space::horizontal().into(),
+        };
+
+        let card_height = if self.classic_overlay == ClassicOverlay::Menu {
+            Length::Shrink
+        } else {
+            Length::Fixed(256.0)
+        };
+
+        let menu_card = container(column![nav_bar, card_body].spacing(4))
+            .width(264)
+            .height(card_height)
+            .padding(5)
+            .style(classic_menu_card_style);
 
         let backdrop = mouse_area(
             container(space::horizontal())
@@ -3607,8 +4137,8 @@ impl AudiaApp {
                 .height(Length::Fill)
                 .style(classic_backdrop_style),
         )
-        .on_press(Message::CloseClassicMenu)
-        .on_right_press(Message::CloseClassicMenu);
+        .on_press(Message::CloseClassicOverlay)
+        .on_right_press(Message::CloseClassicOverlay);
 
         let centered_card = container(mouse_area(menu_card).on_press(Message::Noop))
             .width(Length::Fill)
@@ -3621,6 +4151,22 @@ impl AudiaApp {
             .height(Length::Fill)
             .into()
     }
+}
+
+fn truncate_ascii(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() && max_chars >= 2 {
+        out.pop();
+        out.push_str("..");
+    }
+    out
 }
 
 fn fmt_mmss(total_secs: u32) -> String {
@@ -3637,9 +4183,15 @@ fn initial_window_size(cli: &CliArgs) -> Size {
         cli.force_mode.unwrap_or(saved.ui_mode)
     };
     match mode {
-        UiMode::Modernized => Size::new(MODERN_WIDTH, MODERN_FULL_H),
+        UiMode::Modernized => {
+            let h = match (saved.classic_show_eq, saved.classic_show_pl) {
+                (true, true) => MODERN_FULL_H,
+                (true, false) | (false, true) => MODERN_MAIN_H + MODERN_EQ_H,
+                (false, false) => MODERN_MAIN_H + MODERN_TABS_H,
+            };
+            Size::new(MODERN_WIDTH, h)
+        }
         UiMode::Classic => {
-            let scale = cli.force_scale.unwrap_or(saved.classic_scale).max(1);
             let mut lh = MAIN_HEIGHT;
             if saved.classic_show_eq {
                 lh += EQ_HEIGHT;
@@ -3647,7 +4199,7 @@ fn initial_window_size(cli: &CliArgs) -> Size {
             if saved.classic_show_pl {
                 lh += PL_HEIGHT;
             }
-            Size::new((WINAMP_WIDTH * scale) as f32, (lh * scale) as f32)
+            Size::new(WINAMP_WIDTH as f32, lh as f32)
         }
     }
 }
@@ -3666,6 +4218,7 @@ fn main() -> iced::Result {
         .title("Audia")
         .theme(Theme::Dark)
         .style(AudiaApp::app_style)
+        .scale_factor(AudiaApp::scale_factor)
         .transparent(true)
         .decorations(false)
         .resizable(false)

@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use audia_providers::{is_wsz_path, QualityTier};
 use serde::{Deserialize, Serialize};
 
+pub const MIN_SCALE_PERCENT: u16 = 50;
+pub const MAX_SCALE_PERCENT: u16 = 300;
+pub const DEFAULT_SCALE_PERCENT: u16 = 100;
+pub const SCALE_PRESETS: &[u16] = &[75, 100, 125, 150, 175, 200, 250, 300];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiMode {
@@ -28,7 +33,9 @@ pub struct AppSettings {
     pub ui_mode: UiMode,
     pub active_skin_path: Option<PathBuf>,
     pub prefer_builtin_skin: bool,
-    pub classic_scale: u32,
+    /// Granular UI and Classic skin scaling percentage (`50..=300`, default `100`).
+    pub scale_percent: u16,
+    /// Scaling texture filter: `false` = Crisp (Nearest Neighbor), `true` = Smooth (Linear).
     pub smooth_filter: bool,
     pub classic_show_eq: bool,
     pub classic_show_pl: bool,
@@ -51,7 +58,7 @@ impl Default for AppSettings {
             ui_mode: UiMode::Classic,
             active_skin_path: None,
             prefer_builtin_skin: false,
-            classic_scale: 1,
+            scale_percent: DEFAULT_SCALE_PERCENT,
             smooth_filter: false,
             classic_show_eq: true,
             classic_show_pl: true,
@@ -72,7 +79,9 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn sanitized(mut self) -> Self {
-        self.classic_scale = if self.classic_scale >= 2 { 2 } else { 1 };
+        self.scale_percent = self
+            .scale_percent
+            .clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.balance = self.balance.clamp(-1.0, 1.0);
         self.eq_preamp_db = self.eq_preamp_db.clamp(-12.0, 12.0);
@@ -90,9 +99,25 @@ impl AppSettings {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw)
-            .map(Self::sanitized)
-            .unwrap_or_default()
+        let parsed_val = serde_json::from_str::<serde_json::Value>(&raw).ok();
+        let has_scale_percent = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("scale_percent"))
+            .is_some();
+        let legacy_scale = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("classic_scale"))
+            .and_then(|v| v.as_u64());
+
+        let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) else {
+            return Self::default();
+        };
+        if !has_scale_percent {
+            if let Some(legacy) = legacy_scale {
+                cfg.scale_percent = if legacy >= 2 { 200 } else { 100 };
+            }
+        }
+        cfg.sanitized()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -226,12 +251,13 @@ mod tests {
 
         let mut cfg = AppSettings::default();
         assert_eq!(cfg.ui_mode, UiMode::Classic);
-        assert_eq!(cfg.classic_scale, 1);
+        assert_eq!(cfg.scale_percent, 100);
+        assert!(!cfg.smooth_filter);
         assert_eq!(cfg.quality, QualityTier::Highest);
         assert!(cfg.normalize);
 
         cfg.ui_mode = UiMode::Modernized;
-        cfg.classic_scale = 2;
+        cfg.scale_percent = 137;
         cfg.smooth_filter = true;
         cfg.volume = 0.65;
         cfg.balance = -0.25;
@@ -243,7 +269,7 @@ mod tests {
 
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.ui_mode, UiMode::Modernized);
-        assert_eq!(loaded.classic_scale, 2);
+        assert_eq!(loaded.scale_percent, 137);
         assert!(loaded.smooth_filter);
         assert!((loaded.volume - 0.65).abs() < 1e-5);
         assert!((loaded.balance + 0.25).abs() < 1e-5);
@@ -252,18 +278,32 @@ mod tests {
         assert!(loaded.shuffle);
         assert!(loaded.repeat);
 
-        let clamped = AppSettings {
-            classic_scale: 99,
+        // Legacy classic_scale migration when scale_percent is absent
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{ "classic_scale": 2, "ui_mode": "classic" }"#)
+            .expect("write legacy");
+        let migrated = AppSettings::load_from(&legacy_path);
+        assert_eq!(migrated.scale_percent, 200);
+
+        let clamped_hi = AppSettings {
+            scale_percent: 999,
             volume: 2.5,
             balance: -3.0,
             eq_preamp_db: 25.0,
             ..AppSettings::default()
         }
         .sanitized();
-        assert_eq!(clamped.classic_scale, 2);
-        assert_eq!(clamped.volume, 1.0);
-        assert_eq!(clamped.balance, -1.0);
-        assert_eq!(clamped.eq_preamp_db, 12.0);
+        assert_eq!(clamped_hi.scale_percent, MAX_SCALE_PERCENT);
+        assert_eq!(clamped_hi.volume, 1.0);
+        assert_eq!(clamped_hi.balance, -1.0);
+        assert_eq!(clamped_hi.eq_preamp_db, 12.0);
+
+        let clamped_lo = AppSettings {
+            scale_percent: 10,
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped_lo.scale_percent, MIN_SCALE_PERCENT);
 
         let _ = fs::remove_dir_all(&dir);
     }
