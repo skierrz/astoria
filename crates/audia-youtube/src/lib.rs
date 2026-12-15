@@ -27,6 +27,7 @@ use std::time::Duration;
 use audia_audio::{PlayState, SharedAudioBus};
 use audia_providers::{ProviderId, QualityTier, Track};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 pub use format::{
     parse_adaptive_audio_formats, select_audio_format, AdaptiveAudioFormat, AudioCodec,
@@ -153,6 +154,7 @@ enum YouTubeCmd {
 pub struct YouTubeManager {
     tx: UnboundedSender<YouTubeCmd>,
     snap: Arc<Mutex<YouTubeSnapshot>>,
+    update_tx: watch::Sender<u64>,
 }
 
 impl YouTubeManager {
@@ -160,7 +162,9 @@ impl YouTubeManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let tx_internal = tx.clone();
         let snap = Arc::new(Mutex::new(YouTubeSnapshot::default()));
+        let (update_tx, _update_rx) = watch::channel(0u64);
         let snap_clone = Arc::clone(&snap);
+        let update_clone = update_tx.clone();
 
         thread::Builder::new()
             .name("audia-youtube".to_string())
@@ -170,13 +174,28 @@ impl YouTubeManager {
                     .enable_all()
                     .build()
                     .expect("youtube tokio runtime");
-                rt.block_on(run_youtube_worker(rx, tx_internal, snap_clone, audio_bus));
+                rt.block_on(run_youtube_worker(
+                    rx,
+                    tx_internal,
+                    snap_clone,
+                    update_clone,
+                    audio_bus,
+                ));
             })
             .expect("spawn youtube worker");
 
-        let mgr = Self { tx, snap };
+        let mgr = Self {
+            tx,
+            snap,
+            update_tx,
+        };
         mgr.try_auto_sign_in();
         mgr
+    }
+
+    /// Returns a reactive watcher that fires whenever YouTube state changes.
+    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
+        self.update_tx.subscribe()
     }
 
     pub fn snapshot(&self) -> YouTubeSnapshot {
@@ -188,6 +207,11 @@ impl YouTubeManager {
     }
 
     pub fn sign_in_device_oauth(&self) {
+        if let Ok(mut s) = self.snap.lock() {
+            s.auth = YouTubeAuthState::FetchingDeviceCode;
+            s.busy_message = Some("Requesting Google TV device sign-in code...".to_string());
+        }
+        self.update_tx.send_modify(|v| *v = v.wrapping_add(1));
         let _ = self.tx.send(YouTubeCmd::SignInDeviceOAuth);
     }
 
@@ -520,6 +544,7 @@ async fn run_youtube_worker(
     mut rx: UnboundedReceiver<YouTubeCmd>,
     tx_self: UnboundedSender<YouTubeCmd>,
     snap: Arc<Mutex<YouTubeSnapshot>>,
+    update_tx: watch::Sender<u64>,
     audio_bus: SharedAudioBus,
 ) {
     let http = reqwest::Client::builder()
@@ -1119,5 +1144,6 @@ async fn run_youtube_worker(
                 });
             }
         }
+        update_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
