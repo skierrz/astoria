@@ -15,6 +15,7 @@ mod settings;
 mod skin_museum;
 mod theme;
 mod widgets;
+mod win_taskbar;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,15 +33,18 @@ use audia_spotify::{
     SoloistStatus, SpotifyAuthState, SpotifyManager, SpotifyShutdownHandle, SpotifySnapshot,
 };
 use audia_wsz::{
-    ClassicHit, ClassicPlayState, ClassicRenderState, ClassicTrackRow, ClassicVisMode, WszSkin,
-    EQ_HEIGHT, MAIN_HEIGHT, PL_HEIGHT, WINAMP_WIDTH,
+    playlist_visible_rows, ClassicHit, ClassicPlayState, ClassicRenderState, ClassicRepeatMode,
+    ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, WszSkin, EQ_HEIGHT, MAIN_HEIGHT,
+    MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT,
+    WINAMP_WIDTH,
 };
 use audia_youtube::{YouTubeAuthState, YouTubeManager, YouTubeSnapshot};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
+use iced::mouse;
 use iced::widget::{
     button, canvas, column, container, mouse_area, row, scrollable, slider, space, stack, text,
-    text_input, vertical_slider,
+    text_input, tooltip, vertical_slider,
 };
 use iced::{window, Alignment, Color, Element, Event, Length, Size, Subscription, Task, Theme};
 
@@ -52,19 +56,20 @@ use settings::{
 use skin_museum::{default_base_skin_path, MuseumSkinEntry};
 use theme::{
     chassis_style, classic_backdrop_style, classic_card_frame_style, classic_menu_card_style,
-    eq_fader_style, hw_slider_style, keycap_style, lcd_well_style, panel_style, row_style,
-    search_input_style, tab_style, transparent_style, AMBER, CHASSIS_BG, MINT, PEAK_RED,
-    TEXT_MUTED, TEXT_PRIMARY,
+    eq_fader_style, hw_slider_style, keycap_mint_style, keycap_style, keycap_tone_style,
+    lcd_well_style, panel_style, row_style, search_input_style, tab_style, transparent_style,
+    KeycapTone, AMBER, CHASSIS_BG, MINT, PEAK_RED, TEXT_MUTED, TEXT_PRIMARY,
 };
-use widgets::{visualizer_canvas, ClassicViewport};
+use widgets::{modern_resize_bar, visualizer_canvas, ClassicViewport};
+use win_taskbar::{WinTaskbarCommand, WinTaskbarState};
 
 const MODERN_WIDTH: f32 = WINAMP_WIDTH as f32;
 const MODERN_SHADE_H: f32 = 22.0;
 const MODERN_MAIN_H: f32 = MAIN_HEIGHT as f32;
 const MODERN_EQ_H: f32 = EQ_HEIGHT as f32;
-const MODERN_PL_H: f32 = PL_HEIGHT as f32;
-const MODERN_TABS_H: f32 = 22.0;
-const MODERN_FULL_H: f32 = MODERN_MAIN_H + MODERN_EQ_H + MODERN_PL_H; // 348.0 (exact Winamp stack)
+const MODERN_TABS_H: f32 = 20.0;
+const MODERN_GRIP_H: f32 = 6.0;
+const MODERN_PANEL_MIN_H: f32 = 232.0;
 
 const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
     ("FLAT", [0.0; 10]),
@@ -78,6 +83,7 @@ struct ReactiveBridge {
     spotify_rx: tokio::sync::watch::Receiver<u64>,
     youtube_rx: tokio::sync::watch::Receiver<u64>,
     mac_menu_rx: Option<tokio::sync::mpsc::UnboundedReceiver<MacMenuCommand>>,
+    win_taskbar_rx: Option<tokio::sync::mpsc::UnboundedReceiver<WinTaskbarCommand>>,
 }
 
 static REACTIVE_BRIDGE: OnceLock<Mutex<Option<ReactiveBridge>>> = OnceLock::new();
@@ -108,13 +114,35 @@ fn reactive_event_stream() -> impl iced::futures::Stream<Item = Message> {
                     }
                     let _ = output.send(Message::SyncProviders).await;
                 }
-                Some(cmd) = async {
+                res = async {
                     match bridge.mac_menu_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let _ = output.send(Message::MacMenu(cmd)).await;
+                    match res {
+                        Some(cmd) => {
+                            let _ = output.send(Message::MacMenu(cmd)).await;
+                        }
+                        None => {
+                            bridge.mac_menu_rx = None;
+                        }
+                    }
+                }
+                res = async {
+                    match bridge.win_taskbar_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Some(cmd) => {
+                            let _ = output.send(Message::WinTaskbar(cmd)).await;
+                        }
+                        None => {
+                            bridge.win_taskbar_rx = None;
+                        }
+                    }
                 }
             }
         }
@@ -131,6 +159,22 @@ pub enum DrawerTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistDisplayMode {
+    LiveQueue,
+    TrackList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModernPlMenu {
+    None,
+    Add,
+    Rem,
+    Sel,
+    Misc,
+    TrackInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassicOverlay {
     None,
     Menu,
@@ -138,6 +182,12 @@ pub enum ClassicOverlay {
     YouTube,
     Skins,
     Opts,
+    PlAdd,
+    PlRem,
+    PlSel,
+    PlMisc,
+    AddToPlaylist,
+    TrackInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,10 +225,14 @@ pub enum Message {
     Tick,
     SyncProviders,
     MacMenu(MacMenuCommand),
+    WinTaskbar(WinTaskbarCommand),
+    ClassicHoverPending(bool),
+    FlushDirtySettings,
     WindowRawId(u64),
     DragWindow,
     MinimizeWindow,
     CloseWindow,
+    HotSwapReload,
     ToggleMode,
     SetMode(UiMode),
     OpenOptions,
@@ -192,20 +246,32 @@ pub enum Message {
     ToggleSmoothFilter,
     SetSmoothFilter(bool),
     SetScalePercent(u16),
+    DragScalePercent(u16),
     AdjustScalePercent(i16),
     ToggleDoubleSize,
+    SetPlHeight(u32),
+    DragPlHeight(u32),
     ToggleTimeMode,
     SetClassicOverlay(ClassicOverlay),
     ToggleClassicMenu,
     CloseClassicOverlay,
+    SetModernPlMenu(ModernPlMenu),
+    SetPlaylistDisplayMode(PlaylistDisplayMode),
+    SelectLiveQueueRow(usize),
+    JumpToPlayingTrack,
     PlayPause,
+    PlayOnly,
+    PauseOnly,
     Stop,
     PrevTrack,
     NextTrack,
     SelectTrack(usize),
     Seek(f64),
     SetVolume(f32),
+    AdjustVolume(f32),
     SetBalance(f32),
+    SetMono(bool),
+    ToggleMono,
     ToggleNormalize,
     ToggleAutoplay,
     ToggleShuffle,
@@ -247,6 +313,19 @@ pub enum Message {
     SpotifyOpenPlaylist(usize),
     SpotifyPlayTrackFromList(usize),
     SpotifyQueueAllActive,
+    SpotifyAddToQueue(String),
+    SpotifyToggleLikeCurrent,
+    SpotifyUnlikeCurrent,
+    SpotifyToggleLikeTrack(String),
+    SpotifyOpenAddToPlaylist { uri: String, label: String },
+    SpotifyOpenAddCurrentToPlaylist,
+    SpotifyAddTrackToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        track_uri: String,
+    },
+    SpotifyRemoveCurrentFromActivePlaylist,
+    SpotifyCloseAddToPlaylist,
     SpotifyStartRadio,
     SpotifyRefreshDevices,
     SpotifyTransferDevice(String),
@@ -389,6 +468,9 @@ struct AudiaApp {
     shade_mode: bool,
     drawer_tab: DrawerTab,
     classic_overlay: ClassicOverlay,
+    modern_pl_menu: ModernPlMenu,
+    playlist_display_mode: PlaylistDisplayMode,
+    add_to_playlist_target: Option<(String, String)>,
     smooth_filter: bool,
     time_remaining: bool,
     window_active: bool,
@@ -396,9 +478,12 @@ struct AudiaApp {
     quality: QualityTier,
     volume: f32,
     balance: f32,
+    mono: bool,
     normalize: bool,
     shuffle: bool,
+    smart_shuffle: bool,
     repeat: bool,
+    repeat_track: bool,
     autoplay: bool,
     eq: EqSettings,
     eq_preset_idx: usize,
@@ -407,9 +492,10 @@ struct AudiaApp {
     queue: Vec<Track>,
     current_idx: Option<usize>,
     status_line: String,
-    marquee_tick: usize,
+    marquee_pixel_offset: usize,
+    last_marquee_text: String,
+    last_marquee_advance: Instant,
     last_classic_clock_sec: u32,
-    last_classic_marquee_step: usize,
 
     skins: Vec<LoadedSkin>,
     active_skin_idx: usize,
@@ -418,10 +504,13 @@ struct AudiaApp {
     user_overrode_skin: bool,
     show_eq: bool,
     show_pl: bool,
+    pl_height: u32,
     classic_playlist_scroll: usize,
     classic_pressed: Option<ClassicHit>,
     classic_frame: iced::widget::image::Handle,
+    classic_marquee_frame: iced::widget::image::Handle,
     classic_state_cache: ClassicRenderState,
+    classic_hover_pending_since: Option<Instant>,
 
     // Archive.org Skin Museum state
     museum_query: String,
@@ -430,10 +519,18 @@ struct AudiaApp {
     museum_downloading: Option<String>,
     museum_error: Option<String>,
 
-    // Persistence guards
+    // Persistence & lifecycle guards
     persist_enabled: bool,
     settings_dirty: bool,
-    last_settings_save: Instant,
+    settings_dirty_since: Option<Instant>,
+    modern_cursor_y: Option<f32>,
+    keep_soloist_on_drop: bool,
+}
+
+impl Drop for AudiaApp {
+    fn drop(&mut self) {
+        self.shutdown_cleanly();
+    }
 }
 
 impl AudiaApp {
@@ -466,6 +563,7 @@ impl AudiaApp {
             spotify_rx: spotify.subscribe_updates(),
             youtube_rx: youtube.subscribe_updates(),
             mac_menu_rx: mac_menu::take_receiver(),
+            win_taskbar_rx: win_taskbar::take_receiver(),
         };
         let cell = REACTIVE_BRIDGE.get_or_init(|| Mutex::new(None));
         if let Ok(mut g) = cell.lock() {
@@ -532,8 +630,9 @@ impl AudiaApp {
             .unwrap_or(saved.scale_percent)
             .clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
         let smooth_filter = cli.force_smooth.unwrap_or(saved.smooth_filter);
+        let pl_height = saved.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
         let mut status_line =
-            "Ready. Click Spotify / YouTube in playlist or right-click for Opts.".to_string();
+            "Ready. Click Spotify / YouTube in playlist or LIST OPTS.".to_string();
 
         if let Some(sp) = cli.skin_path {
             match WszSkin::from_path(&sp) {
@@ -570,11 +669,12 @@ impl AudiaApp {
         };
         audio.set_volume(saved.volume);
         audio.set_balance(saved.balance);
+        audio.set_mono(saved.mono);
         audio.set_normalize(saved.normalize);
         audio.set_eq(eq);
         spotify.set_autoplay(saved.autoplay);
-        spotify.set_shuffle(saved.shuffle);
-        spotify.set_repeat(saved.repeat, false);
+        spotify.set_shuffle_mode(saved.shuffle || saved.smart_shuffle, saved.smart_shuffle);
+        spotify.set_repeat(saved.repeat && !saved.repeat_track, saved.repeat_track);
         youtube.set_quality(saved.quality);
 
         let initial_sp_snap = spotify.snapshot();
@@ -604,15 +704,21 @@ impl AudiaApp {
             shade_mode: false,
             drawer_tab: DrawerTab::Deck,
             classic_overlay: ClassicOverlay::None,
+            modern_pl_menu: ModernPlMenu::None,
+            playlist_display_mode: PlaylistDisplayMode::LiveQueue,
+            add_to_playlist_target: None,
             smooth_filter,
             time_remaining: saved.time_remaining,
             window_active: true,
             quality: saved.quality,
             volume: saved.volume,
             balance: saved.balance,
+            mono: saved.mono,
             normalize: saved.normalize,
-            shuffle: saved.shuffle,
-            repeat: saved.repeat,
+            shuffle: saved.shuffle || saved.smart_shuffle,
+            smart_shuffle: saved.smart_shuffle,
+            repeat: saved.repeat || saved.repeat_track,
+            repeat_track: saved.repeat_track,
             autoplay: saved.autoplay,
             eq,
             eq_preset_idx: 0,
@@ -620,9 +726,10 @@ impl AudiaApp {
             queue: Vec::new(),
             current_idx: None,
             status_line,
-            marquee_tick: 0,
+            marquee_pixel_offset: 0,
+            last_marquee_text: String::new(),
+            last_marquee_advance: Instant::now(),
             last_classic_clock_sec: u32::MAX,
-            last_classic_marquee_step: usize::MAX,
             skins,
             active_skin_idx,
             skins_view: SkinsPanelView::Local,
@@ -630,10 +737,13 @@ impl AudiaApp {
             user_overrode_skin,
             show_eq: saved.classic_show_eq,
             show_pl: saved.classic_show_pl,
+            pl_height,
             classic_playlist_scroll: 0,
             classic_pressed: None,
             classic_frame: iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
+            classic_marquee_frame: iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
             classic_state_cache: ClassicRenderState::default(),
+            classic_hover_pending_since: None,
             museum_query: String::new(),
             museum_results: Vec::new(),
             museum_loading: false,
@@ -641,7 +751,9 @@ impl AudiaApp {
             museum_error: None,
             persist_enabled,
             settings_dirty: false,
-            last_settings_save: Instant::now(),
+            settings_dirty_since: None,
+            modern_cursor_y: None,
+            keep_soloist_on_drop: false,
         };
 
         if !cli.audio_files.is_empty() {
@@ -653,6 +765,7 @@ impl AudiaApp {
         }
 
         app.rebuild_classic_static_frame();
+        app.rebuild_classic_marquee_frame();
         let target = app.desired_window_size();
         let resize_task = window::latest().and_then(move |id| window::resize(id, target));
         let mut tasks = vec![resize_task];
@@ -672,8 +785,154 @@ impl AudiaApp {
         (app, Task::batch(tasks))
     }
 
+    fn shutdown_cleanly(&mut self) {
+        if self.settings_dirty {
+            self.persist_settings_now();
+        }
+        self.audio.set_external_vis_pid(None);
+        win_taskbar::detach();
+        if self.keep_soloist_on_drop {
+            self.spotify.shutdown_keep_soloist();
+        } else {
+            self.spotify.shutdown();
+        }
+    }
+
+    fn title(&self) -> String {
+        match self.active_backend {
+            ActiveBackend::Spotify => {
+                if let Some(ref np) = self.sp_snap.now_playing {
+                    if !np.title.is_empty() {
+                        return if np.artist.is_empty() {
+                            np.title.clone()
+                        } else {
+                            format!("{} - {}", np.artist, np.title)
+                        };
+                    }
+                }
+            }
+            ActiveBackend::YouTube => {
+                if let Some(ref np) = self.yt_snap.now_playing {
+                    if !np.title.is_empty() {
+                        return if np.artist.is_empty() {
+                            np.title.clone()
+                        } else {
+                            format!("{} - {}", np.artist, np.title)
+                        };
+                    }
+                }
+            }
+            ActiveBackend::Local => {}
+        }
+        if let Some(t) = self.current_idx.and_then(|i| self.queue.get(i)) {
+            if !t.title.is_empty() {
+                return if t.artist.is_empty() {
+                    t.title.clone()
+                } else {
+                    format!("{} - {}", t.artist, t.title)
+                };
+            }
+        }
+        "Audia".to_string()
+    }
+
     fn scale_factor(&self) -> f32 {
         (self.scale_percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT) as f32) / 100.0
+    }
+
+    fn classic_shuffle_mode(&self) -> ClassicShuffleMode {
+        if self.smart_shuffle {
+            ClassicShuffleMode::Smart
+        } else if self.shuffle {
+            ClassicShuffleMode::On
+        } else {
+            ClassicShuffleMode::Off
+        }
+    }
+
+    fn classic_repeat_mode(&self) -> ClassicRepeatMode {
+        if self.repeat_track {
+            ClassicRepeatMode::One
+        } else if self.repeat {
+            ClassicRepeatMode::All
+        } else {
+            ClassicRepeatMode::Off
+        }
+    }
+
+    fn current_spotify_track_uri(&self) -> Option<String> {
+        if self.active_backend == ActiveBackend::Spotify {
+            if let Some(ref np) = self.sp_snap.now_playing {
+                if np.uri.starts_with("spotify:track:") {
+                    return Some(np.uri.clone());
+                }
+            }
+        }
+        if let Some(t) = self.current_idx.and_then(|i| self.queue.get(i)) {
+            if let TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri,
+            } = &t.source
+            {
+                if uri.starts_with("spotify:track:") {
+                    return Some(uri.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn current_spotify_track_label(&self) -> String {
+        if self.active_backend == ActiveBackend::Spotify {
+            if let Some(ref np) = self.sp_snap.now_playing {
+                return if np.artist.is_empty() {
+                    np.title.clone()
+                } else {
+                    format!("{} - {}", np.artist, np.title)
+                };
+            }
+        }
+        if let Some(t) = self.current_idx.and_then(|i| self.queue.get(i)) {
+            return t.display_line();
+        }
+        "Current Track".to_string()
+    }
+
+    fn current_is_liked(&self) -> bool {
+        self.current_spotify_track_uri()
+            .as_deref()
+            .map(|u| self.sp_snap.liked_uris.contains(u))
+            .unwrap_or(false)
+    }
+
+    fn current_win_taskbar_state(&self) -> WinTaskbarState {
+        let sp_uri = self.current_spotify_track_uri();
+        let like_enabled =
+            matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. }) && sp_uri.is_some();
+        let is_liked = sp_uri
+            .as_deref()
+            .map(|u| self.sp_snap.liked_uris.contains(u))
+            .unwrap_or(false);
+        WinTaskbarState {
+            is_playing: self.current_play_state() == PlayState::Playing,
+            is_liked,
+            like_enabled,
+        }
+    }
+
+    fn sync_win_taskbar(&self) {
+        win_taskbar::sync_state(self.current_win_taskbar_state());
+    }
+
+    fn sync_external_vis_pid(&self) {
+        let target_pid = if self.active_backend == ActiveBackend::Spotify
+            && self.sp_snap.play_state == PlayState::Playing
+        {
+            self.sp_snap.soloist_pid
+        } else {
+            None
+        };
+        self.audio.set_external_vis_pid(target_pid);
     }
 
     fn mac_menu_state(&self) -> MacMenuState {
@@ -684,8 +943,8 @@ impl AudiaApp {
             show_eq: self.show_eq,
             show_pl: self.show_pl,
             shade_mode: self.shade_mode,
-            shuffle: self.shuffle,
-            repeat: self.repeat,
+            shuffle: self.shuffle || self.smart_shuffle,
+            repeat: self.repeat || self.repeat_track,
         }
     }
 
@@ -718,16 +977,20 @@ impl AudiaApp {
             smooth_filter: self.smooth_filter,
             classic_show_eq: self.show_eq,
             classic_show_pl: self.show_pl,
+            pl_height: self.pl_height,
             time_remaining: self.time_remaining,
             volume: self.volume,
             balance: self.balance,
+            mono: self.mono,
             normalize: self.normalize,
             eq_enabled: self.eq.enabled,
             eq_preamp_db: self.eq.preamp_db,
             eq_bands_db: self.eq.bands_db,
             quality: self.quality,
             shuffle: self.shuffle,
+            smart_shuffle: self.smart_shuffle,
             repeat: self.repeat,
+            repeat_track: self.repeat_track,
             autoplay: self.autoplay,
         }
     }
@@ -738,7 +1001,7 @@ impl AudiaApp {
         }
         let _ = self.current_settings().save();
         self.settings_dirty = false;
-        self.last_settings_save = Instant::now();
+        self.settings_dirty_since = None;
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -746,23 +1009,28 @@ impl AudiaApp {
             return;
         }
         self.settings_dirty = true;
+        self.settings_dirty_since = Some(Instant::now());
     }
 
     /// Returns the unscaled 1x base logical window size. `iced_winit` multiplies this by
     /// `window.scale_factor() * self.scale_factor()` so both modes scale smoothly at any %.
     fn desired_window_size(&self) -> Size {
+        let pl_h = self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT) as f32;
         match self.ui_mode {
             UiMode::Modernized => {
                 let h = if self.shade_mode {
                     MODERN_SHADE_H
                 } else if self.drawer_tab != DrawerTab::Deck {
-                    MODERN_FULL_H
+                    MODERN_MAIN_H + MODERN_TABS_H + pl_h.max(MODERN_PANEL_MIN_H) + MODERN_GRIP_H
                 } else {
-                    match (self.show_eq, self.show_pl) {
-                        (true, true) => MODERN_FULL_H,
-                        (true, false) | (false, true) => MODERN_MAIN_H + MODERN_EQ_H,
-                        (false, false) => MODERN_MAIN_H + MODERN_TABS_H,
+                    let mut total = MODERN_MAIN_H + MODERN_TABS_H + MODERN_GRIP_H;
+                    if self.show_eq {
+                        total += MODERN_EQ_H;
                     }
+                    if self.show_pl {
+                        total += pl_h;
+                    }
+                    total
                 };
                 Size::new(MODERN_WIDTH, h)
             }
@@ -770,7 +1038,12 @@ impl AudiaApp {
                 let mut lh = self.active_skin().logical_height(&self.classic_state_cache);
                 let min_overlay_h = match self.classic_overlay {
                     ClassicOverlay::None => 0,
-                    ClassicOverlay::Menu => 176,
+                    ClassicOverlay::Menu
+                    | ClassicOverlay::PlAdd
+                    | ClassicOverlay::PlRem
+                    | ClassicOverlay::PlSel
+                    | ClassicOverlay::PlMisc => 196,
+                    ClassicOverlay::TrackInfo | ClassicOverlay::AddToPlaylist => 232,
                     ClassicOverlay::Spotify
                     | ClassicOverlay::YouTube
                     | ClassicOverlay::Skins
@@ -911,9 +1184,66 @@ impl AudiaApp {
         }
         (
             "No track loaded".to_string(),
-            "Click Spotify / YT or right-click for Opts".to_string(),
-            "AUDIA - CLICK PLAYLIST FOR SPOTIFY / YT OR RIGHT-CLICK OPTS".to_string(),
+            "Click Spotify / YT or LIST OPTS".to_string(),
+            "AUDIA - CLICK PLAYLIST FOR SPOTIFY / YT OR LIST OPTS".to_string(),
         )
+    }
+
+    fn showing_live_spotify_queue(&self) -> bool {
+        self.playlist_display_mode == PlaylistDisplayMode::LiveQueue
+            && self.active_backend == ActiveBackend::Spotify
+            && (self.sp_snap.now_playing.is_some() || !self.sp_snap.queue_upcoming.is_empty())
+            && (!self.sp_snap.queue_upcoming.is_empty() || self.queue.is_empty())
+    }
+
+    fn live_spotify_queue_rows(&self) -> Vec<(String, String, bool, Option<String>)> {
+        let mut out = Vec::new();
+        if let Some(ref np) = self.sp_snap.now_playing {
+            let label = if np.artist.is_empty() {
+                np.title.clone()
+            } else {
+                format!("{} - {}", np.artist, np.title)
+            };
+            let dur = if np.duration_secs > 0.0 {
+                fmt_mmss(np.duration_secs as u32)
+            } else {
+                "--:--".to_string()
+            };
+            out.push((label, dur, true, Some(np.uri.clone())));
+        }
+        for (i, tr) in self.sp_snap.queue_upcoming.iter().enumerate() {
+            let src = self
+                .sp_snap
+                .queue_upcoming_sources
+                .get(i)
+                .map(String::as_str)
+                .unwrap_or("context");
+            let prefix = match src {
+                "queue" => "[Q] ",
+                "autoplay" => "[A] ",
+                _ => "",
+            };
+            let label = format!("{prefix}{}", tr.display_line());
+            let dur = tr
+                .duration_secs
+                .map(fmt_mmss)
+                .unwrap_or_else(|| "--:--".to_string());
+            let uri = match &tr.source {
+                TrackSource::RemoteUri { uri, .. } => Some(uri.clone()),
+                _ => None,
+            };
+            out.push((label, dur, false, uri));
+        }
+        out
+    }
+
+    fn active_playlist_row_count(&self) -> usize {
+        if self.showing_live_spotify_queue() {
+            let cur = usize::from(self.sp_snap.now_playing.is_some());
+            cur + self.sp_snap.queue_upcoming.len()
+        } else {
+            self.queue.len()
+        }
     }
 
     fn sync_os_media_controls(&mut self) {
@@ -968,11 +1298,12 @@ impl AudiaApp {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
+        let vis_rows = playlist_visible_rows(self.pl_height);
         self.current_idx = Some(idx);
         if idx < self.classic_playlist_scroll {
             self.classic_playlist_scroll = idx;
-        } else if idx >= self.classic_playlist_scroll + 8 {
-            self.classic_playlist_scroll = idx.saturating_sub(7);
+        } else if idx >= self.classic_playlist_scroll + vis_rows {
+            self.classic_playlist_scroll = idx.saturating_sub(vis_rows.saturating_sub(1));
         }
 
         let label = track.display_line();
@@ -1012,6 +1343,8 @@ impl AudiaApp {
                 self.status_line = format!("{} streaming is planned.", provider.display_name());
             }
         }
+        self.sync_external_vis_pid();
+        self.sync_win_taskbar();
         self.sync_os_media_controls();
         self.rebuild_classic_static_frame();
     }
@@ -1049,6 +1382,7 @@ impl AudiaApp {
                     format!("Loaded .wsz skin: {name} ({warn_count} minor fallback)")
                 };
                 self.rebuild_classic_static_frame();
+                self.rebuild_classic_marquee_frame();
                 self.persist_settings_now();
                 self.sync_mac_menu();
             }
@@ -1060,9 +1394,20 @@ impl AudiaApp {
 
     fn build_classic_state(&self) -> ClassicRenderState {
         let (_, _, marquee) = self.current_display_meta();
-        let (_, bitrate_kbps, khz, channels) = self.current_telemetry();
+        let (_, bitrate_kbps, khz, _channels) = self.current_telemetry();
+        let pl_h = self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+        let vis_rows = playlist_visible_rows(pl_h);
 
-        let rows: Vec<ClassicTrackRow> = if self.queue.is_empty() {
+        let rows: Vec<ClassicTrackRow> = if self.showing_live_spotify_queue() {
+            self.live_spotify_queue_rows()
+                .into_iter()
+                .map(|(label, duration_text, is_current, _)| ClassicTrackRow {
+                    label: label.to_ascii_uppercase(),
+                    duration_text,
+                    is_current,
+                })
+                .collect()
+        } else if self.queue.is_empty() {
             let sp_row = match &self.sp_snap.auth {
                 SpotifyAuthState::Connected { .. } => {
                     if self.sp_snap.playlists.is_empty() {
@@ -1108,7 +1453,7 @@ impl AudiaApp {
                 .collect()
         };
 
-        let max_scroll = rows.len().saturating_sub(8);
+        let max_scroll = rows.len().saturating_sub(vis_rows);
         let scroll = self.classic_playlist_scroll.min(max_scroll);
 
         let elapsed = self.current_elapsed_secs() as u32;
@@ -1126,18 +1471,20 @@ impl AudiaApp {
             window_active: self.window_active,
             pressed: self.classic_pressed,
             track_marquee: marquee,
-            marquee_offset: self.marquee_tick / 3,
+            marquee_offset: self.marquee_pixel_offset,
             bitrate_kbps,
             sample_rate_khz: khz.round() as u32,
-            stereo: channels >= 2,
+            stereo: !self.mono,
             volume: self.volume,
             balance: self.balance,
-            shuffle: self.shuffle,
-            repeat: self.repeat,
+            shuffle: self.classic_shuffle_mode(),
+            repeat: self.classic_repeat_mode(),
             show_eq: self.show_eq,
             show_pl: self.show_pl,
+            pl_height: pl_h,
             shade_mode: self.shade_mode,
             eq_enabled: self.eq.enabled,
+            eq_auto: self.autoplay,
             eq_preamp_db: self.eq.preamp_db,
             eq_bands_db: self.eq.bands_db,
             vis_mode: self.vis_mode,
@@ -1149,26 +1496,65 @@ impl AudiaApp {
         }
     }
 
+    fn marquee_scrolls(&self) -> bool {
+        self.classic_state_cache.track_marquee.chars().count() * 5 > MARQUEE_WIDTH as usize
+    }
+
+    fn rebuild_classic_marquee_frame(&mut self) {
+        let img = self.active_skin().render_marquee_strip(
+            &self.classic_state_cache.track_marquee,
+            self.marquee_pixel_offset,
+        );
+        self.classic_marquee_frame =
+            iced::widget::image::Handle::from_rgba(img.width, img.height, img.pixels);
+        self.last_marquee_text = self.classic_state_cache.track_marquee.clone();
+    }
+
     fn rebuild_classic_static_frame(&mut self) {
         let st = self.build_classic_state();
         self.last_classic_clock_sec = st.elapsed_secs;
-        self.last_classic_marquee_step = st.marquee_offset;
-        // Always render at native 1x (275 x lh) so iced's `scale_factor` + `FilterMethod`
-        // (Nearest vs Linear) scales crisply or smoothly to any percentage (50%..300%).
-        let img = self.active_skin().render_static_scaled(&st, 1);
+        let text_changed = st.track_marquee != self.last_marquee_text;
+        // Render static frame WITHOUT the marquee strip (154x6 marquee renders separately
+        // at ~160ms only when text overflows 154px, cutting Classic CPU dramatically).
+        let img = self.active_skin().render_static_frame_without_marquee(&st);
         self.classic_frame =
             iced::widget::image::Handle::from_rgba(img.width, img.height, img.pixels);
         self.classic_state_cache = st;
+        if text_changed {
+            self.marquee_pixel_offset = 0;
+            self.last_marquee_advance = Instant::now();
+            self.rebuild_classic_marquee_frame();
+        }
     }
 
     fn pull_provider_snapshots(&mut self) -> bool {
         let prev_sp_auth = self.sp_snap.auth.clone();
+        let prev_sp_play_state = self.sp_snap.play_state;
         let prev_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let prev_sp_pl_len = self.sp_snap.playlists.len();
         let prev_sp_soloist = self.sp_snap.soloist_status.clone();
+        let prev_sp_soloist_pid = self.sp_snap.soloist_pid;
         let prev_sp_codec = self.sp_snap.codec.clone();
         let prev_sp_blocked = self.sp_snap.audio_key_blocked;
+        let prev_sp_shuffle = self.sp_snap.shuffle;
+        let prev_sp_smart_shuffle = self.sp_snap.smart_shuffle;
+        let prev_sp_repeat_ctx = self.sp_snap.repeat_context;
+        let prev_sp_repeat_trk = self.sp_snap.repeat_track;
+        let prev_sp_autoplay = self.sp_snap.autoplay_enabled;
+        let prev_sp_queue_sig: Vec<String> = self
+            .sp_snap
+            .queue_upcoming
+            .iter()
+            .take(12)
+            .map(|t| t.id.clone())
+            .collect();
+        let prev_sp_liked_len = self.sp_snap.liked_uris.len();
+        let prev_sp_cur_liked = prev_sp_uri
+            .as_deref()
+            .map(|u| self.sp_snap.liked_uris.contains(u))
+            .unwrap_or(false);
         let prev_yt_auth = self.yt_snap.auth.clone();
+        let prev_yt_play_state = self.yt_snap.play_state;
         let prev_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let prev_yt_count = self.yt_snap.active_tracks.len();
 
@@ -1191,6 +1577,32 @@ impl AudiaApp {
             self.spotify.pause();
             self.active_backend = ActiveBackend::YouTube;
             self.rebuild_classic_static_frame();
+        }
+
+        // Mirror remote Spotify / Soloist 3-state shuffle and repeat changes
+        let mut mode_mirrored = false;
+        if self.active_backend == ActiveBackend::Spotify || self.sp_snap.soloist_is_active {
+            if prev_sp_shuffle != self.sp_snap.shuffle
+                || prev_sp_smart_shuffle != self.sp_snap.smart_shuffle
+            {
+                self.smart_shuffle = self.sp_snap.smart_shuffle;
+                self.shuffle = self.sp_snap.shuffle || self.sp_snap.smart_shuffle;
+                mode_mirrored = true;
+            }
+            if prev_sp_repeat_ctx != self.sp_snap.repeat_context
+                || prev_sp_repeat_trk != self.sp_snap.repeat_track
+            {
+                self.repeat_track = self.sp_snap.repeat_track;
+                self.repeat = self.sp_snap.repeat_context || self.sp_snap.repeat_track;
+                mode_mirrored = true;
+            }
+            if prev_sp_autoplay != self.sp_snap.autoplay_enabled {
+                self.autoplay = self.sp_snap.autoplay_enabled;
+                mode_mirrored = true;
+            }
+            if mode_mirrored {
+                self.sync_mac_menu();
+            }
         }
 
         // Mirror Spotify Autoplay recommendations into queue when they arrive
@@ -1242,21 +1654,21 @@ impl AudiaApp {
         if self.local_snap.track_finished_seq != self.last_local_finished_seq {
             self.last_local_finished_seq = self.local_snap.track_finished_seq;
             if self.active_backend == ActiveBackend::Local {
-                self.advance_next();
+                self.advance_on_track_end();
             }
         }
 
         if self.sp_snap.track_finished_seq != self.last_sp_finished_seq {
             self.last_sp_finished_seq = self.sp_snap.track_finished_seq;
             if self.active_backend == ActiveBackend::Spotify && !self.queue.is_empty() {
-                self.advance_next();
+                self.advance_on_track_end();
             }
         }
 
         if self.yt_snap.track_finished_seq != self.last_yt_finished_seq {
             self.last_yt_finished_seq = self.yt_snap.track_finished_seq;
             if self.active_backend == ActiveBackend::YouTube && !self.queue.is_empty() {
-                self.advance_next();
+                self.advance_on_track_end();
             }
         }
 
@@ -1273,27 +1685,62 @@ impl AudiaApp {
             }
         }
 
+        // Sync live Windows WASAPI Process Loopback visualizer PID + Windows Taskbar toolbar state
+        self.sync_external_vis_pid();
+        self.sync_win_taskbar();
+
         let new_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
         let new_yt_uri = self.yt_snap.now_playing.as_ref().map(|n| n.uri.clone());
+        let new_sp_queue_sig: Vec<String> = self
+            .sp_snap
+            .queue_upcoming
+            .iter()
+            .take(12)
+            .map(|t| t.id.clone())
+            .collect();
+        let new_sp_cur_liked = new_sp_uri
+            .as_deref()
+            .map(|u| self.sp_snap.liked_uris.contains(u))
+            .unwrap_or(false);
 
-        prev_sp_auth != self.sp_snap.auth
+        mode_mirrored
+            || prev_sp_auth != self.sp_snap.auth
+            || prev_sp_play_state != self.sp_snap.play_state
             || prev_yt_auth != self.yt_snap.auth
+            || prev_yt_play_state != self.yt_snap.play_state
             || prev_sp_uri != new_sp_uri
             || prev_yt_uri != new_yt_uri
             || prev_sp_pl_len != self.sp_snap.playlists.len()
             || prev_sp_soloist != self.sp_snap.soloist_status
+            || prev_sp_soloist_pid != self.sp_snap.soloist_pid
             || prev_sp_codec != self.sp_snap.codec
             || prev_sp_blocked != self.sp_snap.audio_key_blocked
+            || prev_sp_queue_sig != new_sp_queue_sig
+            || prev_sp_liked_len != self.sp_snap.liked_uris.len()
+            || prev_sp_cur_liked != new_sp_cur_liked
+    }
+
+    fn advance_on_track_end(&mut self) {
+        if self.repeat_track {
+            if let Some(i) = self.current_idx {
+                self.play_track_at(i, true);
+                return;
+            }
+        }
+        self.advance_next();
     }
 
     fn advance_next(&mut self) {
-        if self.queue.is_empty() {
-            if self.active_backend == ActiveBackend::Spotify {
-                self.spotify.next_connect();
-            }
+        if self.active_backend == ActiveBackend::Spotify
+            && (self.showing_live_spotify_queue() || self.queue.is_empty())
+        {
+            self.spotify.next_connect();
             return;
         }
-        let next = if self.shuffle && self.queue.len() > 1 {
+        if self.queue.is_empty() {
+            return;
+        }
+        let next = if (self.shuffle || self.smart_shuffle) && self.queue.len() > 1 {
             let cur = self.current_idx.unwrap_or(0);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1342,10 +1789,13 @@ impl AudiaApp {
             }
             return;
         }
+        if self.active_backend == ActiveBackend::Spotify
+            && (self.showing_live_spotify_queue() || self.queue.is_empty())
+        {
+            self.spotify.prev_connect();
+            return;
+        }
         if self.queue.is_empty() {
-            if self.active_backend == ActiveBackend::Spotify {
-                self.spotify.prev_connect();
-            }
             return;
         }
         let prev = match self.current_idx {
@@ -1365,23 +1815,8 @@ impl AudiaApp {
                 self.advance_prev();
                 Task::none()
             }
-            ClassicHit::Play => {
-                if self.current_play_state() != PlayState::Playing {
-                    self.update(Message::PlayPause)
-                } else {
-                    Task::none()
-                }
-            }
-            ClassicHit::Pause => {
-                if matches!(
-                    self.current_play_state(),
-                    PlayState::Playing | PlayState::Paused
-                ) {
-                    self.update(Message::PlayPause)
-                } else {
-                    Task::none()
-                }
-            }
+            ClassicHit::Play => self.update(Message::PlayOnly),
+            ClassicHit::Pause => self.update(Message::PauseOnly),
             ClassicHit::Stop => self.update(Message::Stop),
             ClassicHit::Next => {
                 self.advance_next();
@@ -1394,6 +1829,10 @@ impl AudiaApp {
             ClassicHit::TogglePl => self.update(Message::ToggleShowPl),
             ClassicHit::ToggleVis => self.update(Message::ToggleVisMode),
             ClassicHit::ToggleTimeMode => self.update(Message::ToggleTimeMode),
+            ClassicHit::SetMono(mono) => self.update(Message::SetMono(mono)),
+            ClassicHit::ClutterInfo => {
+                self.update(Message::SetClassicOverlay(ClassicOverlay::TrackInfo))
+            }
             ClassicHit::ClutterDoubleSize => self.update(Message::ToggleDoubleSize),
             ClassicHit::MainMenu => self.update(Message::ToggleClassicMenu),
             ClassicHit::ToggleShade => self.update(Message::ToggleShade),
@@ -1404,12 +1843,14 @@ impl AudiaApp {
             ClassicHit::Volume(v) => self.update(Message::SetVolume(v)),
             ClassicHit::Balance(b) => self.update(Message::SetBalance(b)),
             ClassicHit::EqToggleOn => self.update(Message::ToggleEqEnabled),
-            ClassicHit::EqToggleAuto => self.update(Message::ToggleNormalize),
+            ClassicHit::EqToggleAuto => self.update(Message::ToggleAutoplay),
             ClassicHit::EqPresets => self.update(Message::CycleEqPreset),
             ClassicHit::EqPreamp(db) => self.update(Message::SetPreamp(db)),
             ClassicHit::EqBand(band, db) => self.update(Message::SetEqBand(band, db)),
             ClassicHit::PlaylistRow(idx) => {
-                if self.queue.is_empty() {
+                if self.showing_live_spotify_queue() {
+                    self.update(Message::SelectLiveQueueRow(idx))
+                } else if self.queue.is_empty() {
                     // Stay in Classic Winamp skin mode - open overlays in place instead of forcing Modernized.
                     match idx {
                         0 => self.update(Message::QuickStartSpotify),
@@ -1422,6 +1863,14 @@ impl AudiaApp {
                 }
             }
             ClassicHit::PlaylistScroll(delta) => self.update(Message::ClassicPlaylistScroll(delta)),
+            ClassicHit::PlAdd => self.update(Message::SetClassicOverlay(ClassicOverlay::PlAdd)),
+            ClassicHit::PlRem => self.update(Message::SetClassicOverlay(ClassicOverlay::PlRem)),
+            ClassicHit::PlSel => self.update(Message::SetClassicOverlay(ClassicOverlay::PlSel)),
+            ClassicHit::PlMisc => self.update(Message::SetClassicOverlay(ClassicOverlay::PlMisc)),
+            ClassicHit::PlListOpts => {
+                self.update(Message::SetClassicOverlay(ClassicOverlay::Opts))
+            }
+            ClassicHit::ResizePlHeight | ClassicHit::ResizeGrip => Task::none(),
         }
     }
 
@@ -1433,12 +1882,25 @@ impl AudiaApp {
                 {
                     let _ = self.media_controls.attach_hwnd(raw_id as isize);
                 }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = raw_id;
-                }
+                win_taskbar::attach(raw_id, self.current_win_taskbar_state());
                 mac_menu::install(self.mac_menu_state());
                 self.sync_os_media_controls();
+            }
+            Message::WinTaskbar(cmd) => match cmd {
+                WinTaskbarCommand::ToggleLike => {
+                    return self.update(Message::SpotifyToggleLikeCurrent);
+                }
+                WinTaskbarCommand::Prev => return self.update(Message::PrevTrack),
+                WinTaskbarCommand::PlayPause => return self.update(Message::PlayPause),
+                WinTaskbarCommand::Next => return self.update(Message::NextTrack),
+            },
+            Message::ClassicHoverPending(pending) => {
+                self.classic_hover_pending_since = if pending { Some(Instant::now()) } else { None };
+            }
+            Message::FlushDirtySettings => {
+                if self.settings_dirty {
+                    self.persist_settings_now();
+                }
             }
             Message::MacMenu(cmd) => match cmd {
                 MacMenuCommand::SetModeClassic => return self.update(Message::SetMode(UiMode::Classic)),
@@ -1492,11 +1954,29 @@ impl AudiaApp {
                 return window::latest().and_then(|id| window::minimize(id, true));
             }
             Message::CloseWindow => {
-                if self.settings_dirty {
-                    self.persist_settings_now();
+                self.shutdown_cleanly();
+                return window::latest()
+                    .and_then(window::close)
+                    .chain(iced::exit());
+            }
+            Message::HotSwapReload => {
+                let Some(exe) = resolve_hotswap_exe_path() else {
+                    self.status_line = "Hot-swap failed: could not locate executable.".to_string();
+                    return Task::none();
+                };
+                self.persist_settings_now();
+                self.audio.set_external_vis_pid(None);
+                win_taskbar::detach();
+                self.keep_soloist_on_drop = true;
+                self.spotify.shutdown_keep_soloist();
+                match std::process::Command::new(&exe).spawn() {
+                    Ok(_) => {
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        self.status_line = format!("Hot-swap spawn failed: {e}");
+                    }
                 }
-                self.spotify.shutdown();
-                return window::latest().and_then(window::close);
             }
             Message::Tick => {
                 let prev_overlay = self.classic_overlay;
@@ -1544,27 +2024,39 @@ impl AudiaApp {
                     }
                 }
 
-                if self.current_play_state() == PlayState::Playing {
-                    self.marquee_tick = self.marquee_tick.wrapping_add(1);
-                }
-
                 self.sync_os_media_controls();
 
+                // 350ms debounced settings auto-flush so slider/scale/playlist-height drags stick
                 if self.settings_dirty
-                    && self.last_settings_save.elapsed() >= Duration::from_millis(450)
+                    && self
+                        .settings_dirty_since
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
                 {
                     self.persist_settings_now();
                 }
 
+                // Clear hover-pending timer once the 550ms tooltip window has elapsed (this frame draws it)
+                if self
+                    .classic_hover_pending_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(560))
+                {
+                    self.classic_hover_pending_since = None;
+                }
+
                 if self.ui_mode == UiMode::Classic {
                     let cur_sec = self.current_elapsed_secs() as u32;
-                    let cur_marquee = self.marquee_tick / 3;
-                    let marquee_scrolls = self.classic_state_cache.track_marquee.chars().count() > 30;
-                    if visual_changed
-                        || cur_sec != self.last_classic_clock_sec
-                        || (marquee_scrolls && cur_marquee != self.last_classic_marquee_step)
-                    {
+                    if visual_changed || cur_sec != self.last_classic_clock_sec {
                         self.rebuild_classic_static_frame();
+                    }
+                    // Fast 154x6 marquee layer: advance ~160ms only when playing and text > 154px
+                    if !self.shade_mode
+                        && self.current_play_state() == PlayState::Playing
+                        && self.marquee_scrolls()
+                        && self.last_marquee_advance.elapsed() >= Duration::from_millis(160)
+                    {
+                        self.marquee_pixel_offset = self.marquee_pixel_offset.wrapping_add(2);
+                        self.last_marquee_advance = Instant::now();
+                        self.rebuild_classic_marquee_frame();
                     }
                 }
                 if self.shade_mode != prev_shade {
@@ -1591,6 +2083,7 @@ impl AudiaApp {
                 self.ui_mode = mode;
                 self.classic_overlay = ClassicOverlay::None;
                 self.classic_pressed = None;
+                self.modern_cursor_y = None;
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
@@ -1688,6 +2181,7 @@ impl AudiaApp {
                         if !self.user_overrode_skin && !self.prefer_builtin_skin {
                             self.active_skin_idx = idx;
                             self.rebuild_classic_static_frame();
+                            self.rebuild_classic_marquee_frame();
                             if self.ui_mode == UiMode::Classic {
                                 return self.sync_window_size();
                             }
@@ -1733,6 +2227,20 @@ impl AudiaApp {
                 }
                 self.scale_percent = clamped;
                 self.status_line = format!("Scale: {}%", self.scale_percent);
+                self.persist_settings_now();
+                self.sync_mac_menu();
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                }
+                return self.sync_window_size();
+            }
+            Message::DragScalePercent(pct) => {
+                let clamped = pct.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
+                if self.scale_percent == clamped {
+                    return Task::none();
+                }
+                self.scale_percent = clamped;
+                self.status_line = format!("Scale: {}%", self.scale_percent);
                 self.mark_settings_dirty();
                 self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
@@ -1749,6 +2257,112 @@ impl AudiaApp {
             Message::ToggleDoubleSize => {
                 let next = if self.scale_percent == 200 { 100 } else { 200 };
                 return self.update(Message::SetScalePercent(next));
+            }
+            Message::SetPlHeight(h) => {
+                let clamped = h.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+                if self.pl_height == clamped {
+                    return Task::none();
+                }
+                self.pl_height = clamped;
+                let max_scroll = self
+                    .active_playlist_row_count()
+                    .saturating_sub(playlist_visible_rows(self.pl_height));
+                self.classic_playlist_scroll = self.classic_playlist_scroll.min(max_scroll);
+                self.status_line = format!(
+                    "Playlist height: {}px ({} rows)",
+                    self.pl_height,
+                    playlist_visible_rows(self.pl_height)
+                );
+                self.persist_settings_now();
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                }
+                return self.sync_window_size();
+            }
+            Message::DragPlHeight(h) => {
+                let clamped = h.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+                if self.pl_height == clamped {
+                    return Task::none();
+                }
+                self.pl_height = clamped;
+                let max_scroll = self
+                    .active_playlist_row_count()
+                    .saturating_sub(playlist_visible_rows(self.pl_height));
+                self.classic_playlist_scroll = self.classic_playlist_scroll.min(max_scroll);
+                self.status_line = format!(
+                    "Playlist height: {}px ({} rows)",
+                    self.pl_height,
+                    playlist_visible_rows(self.pl_height)
+                );
+                self.mark_settings_dirty();
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                }
+                return self.sync_window_size();
+            }
+            Message::SetModernPlMenu(menu) => {
+                self.modern_pl_menu = if self.modern_pl_menu == menu {
+                    ModernPlMenu::None
+                } else {
+                    menu
+                };
+            }
+            Message::SetPlaylistDisplayMode(mode) => {
+                self.playlist_display_mode = mode;
+                self.classic_playlist_scroll = 0;
+                self.classic_overlay = ClassicOverlay::None;
+                self.modern_pl_menu = ModernPlMenu::None;
+                if mode == PlaylistDisplayMode::LiveQueue {
+                    self.spotify.refresh_queue();
+                    self.status_line = "Playlist view: Live Spotify Queue".to_string();
+                } else {
+                    self.status_line = "Playlist view: Track List".to_string();
+                }
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                    return self.sync_window_size();
+                }
+            }
+            Message::SelectLiveQueueRow(row_idx) => {
+                if self.sp_snap.now_playing.is_some() {
+                    if row_idx == 0 {
+                        if self.sp_snap.play_state != PlayState::Playing {
+                            return self.update(Message::PlayPause);
+                        }
+                    } else if row_idx == 1 {
+                        self.spotify.next_connect();
+                        self.status_line = "Advancing to next Spotify queue track...".to_string();
+                    } else if let Some(tr) = self.sp_snap.queue_upcoming.get(row_idx - 1) {
+                        if let TrackSource::RemoteUri { uri, .. } = &tr.source {
+                            let label = tr.display_line();
+                            self.active_backend = ActiveBackend::Spotify;
+                            self.spotify.play_uri(uri.clone());
+                            self.status_line = format!("Spotify: {label}");
+                        }
+                    }
+                } else if let Some(tr) = self.sp_snap.queue_upcoming.get(row_idx) {
+                    if let TrackSource::RemoteUri { uri, .. } = &tr.source {
+                        let label = tr.display_line();
+                        self.active_backend = ActiveBackend::Spotify;
+                        self.spotify.play_uri(uri.clone());
+                        self.status_line = format!("Spotify: {label}");
+                    }
+                }
+            }
+            Message::JumpToPlayingTrack => {
+                self.classic_overlay = ClassicOverlay::None;
+                self.modern_pl_menu = ModernPlMenu::None;
+                let vis_rows = playlist_visible_rows(self.pl_height);
+                if self.showing_live_spotify_queue() {
+                    self.classic_playlist_scroll = 0;
+                } else if let Some(idx) = self.current_idx {
+                    let max_scroll = self.queue.len().saturating_sub(vis_rows);
+                    self.classic_playlist_scroll = idx.min(max_scroll);
+                }
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                    return self.sync_window_size();
+                }
             }
             Message::ToggleTimeMode => {
                 self.time_remaining = !self.time_remaining;
@@ -1781,6 +2395,7 @@ impl AudiaApp {
             Message::CloseClassicOverlay => {
                 if self.classic_overlay != ClassicOverlay::None {
                     self.classic_overlay = ClassicOverlay::None;
+                    self.add_to_playlist_target = None;
                     if self.settings_dirty {
                         self.persist_settings_now();
                     }
@@ -1789,65 +2404,88 @@ impl AudiaApp {
                     }
                 }
             }
-            Message::PlayPause => match self.active_backend {
-                ActiveBackend::Local => match self.local_snap.state {
-                    PlayState::Playing => {
-                        self.audio.pause();
-                        self.local_snap.state = PlayState::Paused;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Paused => {
-                        self.audio.play();
-                        self.local_snap.state = PlayState::Playing;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Stopped => {
-                        if let Some(i) = self.current_idx {
-                            self.play_track_at(i, true);
-                        } else if !self.queue.is_empty() {
-                            self.play_track_at(0, true);
+            Message::PlayOnly => {
+                if self.current_play_state() != PlayState::Playing {
+                    return self.update(Message::PlayPause);
+                }
+            }
+            Message::PauseOnly => {
+                if matches!(
+                    self.current_play_state(),
+                    PlayState::Playing | PlayState::Paused
+                ) {
+                    return self.update(Message::PlayPause);
+                }
+            }
+            Message::PlayPause => {
+                match self.active_backend {
+                    ActiveBackend::Local => match self.local_snap.state {
+                        PlayState::Playing => {
+                            self.audio.pause();
+                            self.local_snap.state = PlayState::Paused;
+                            self.rebuild_classic_static_frame();
                         }
-                    }
-                },
-                ActiveBackend::Spotify => match self.sp_snap.play_state {
-                    PlayState::Playing => {
-                        self.spotify.pause();
-                        self.sp_snap.play_state = PlayState::Paused;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Paused => {
-                        self.spotify.play();
-                        self.sp_snap.play_state = PlayState::Playing;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Stopped => {
-                        if let Some(i) = self.current_idx {
-                            self.play_track_at(i, true);
-                        } else if !self.queue.is_empty() {
-                            self.play_track_at(0, true);
+                        PlayState::Paused => {
+                            self.audio.play();
+                            self.local_snap.state = PlayState::Playing;
+                            self.rebuild_classic_static_frame();
                         }
-                    }
-                },
-                ActiveBackend::YouTube => match self.yt_snap.play_state {
-                    PlayState::Playing => {
-                        self.youtube.pause();
-                        self.yt_snap.play_state = PlayState::Paused;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Paused => {
-                        self.youtube.play();
-                        self.yt_snap.play_state = PlayState::Playing;
-                        self.rebuild_classic_static_frame();
-                    }
-                    PlayState::Stopped => {
-                        if let Some(i) = self.current_idx {
-                            self.play_track_at(i, true);
-                        } else if !self.queue.is_empty() {
-                            self.play_track_at(0, true);
+                        PlayState::Stopped => {
+                            if let Some(i) = self.current_idx {
+                                self.play_track_at(i, true);
+                            } else if !self.queue.is_empty() {
+                                self.play_track_at(0, true);
+                            }
                         }
-                    }
-                },
-            },
+                    },
+                    ActiveBackend::Spotify => match self.sp_snap.play_state {
+                        PlayState::Playing => {
+                            self.spotify.pause();
+                            self.sp_snap.play_state = PlayState::Paused;
+                            self.rebuild_classic_static_frame();
+                        }
+                        PlayState::Paused => {
+                            self.spotify.play();
+                            self.sp_snap.play_state = PlayState::Playing;
+                            self.rebuild_classic_static_frame();
+                        }
+                        PlayState::Stopped => {
+                            if self.sp_snap.now_playing.is_some() {
+                                self.spotify.play();
+                                self.sp_snap.play_state = PlayState::Playing;
+                                self.sp_snap.position_secs = 0.0;
+                                self.rebuild_classic_static_frame();
+                            } else if let Some(i) = self.current_idx {
+                                self.play_track_at(i, true);
+                            } else if !self.queue.is_empty() {
+                                self.play_track_at(0, true);
+                            }
+                        }
+                    },
+                    ActiveBackend::YouTube => match self.yt_snap.play_state {
+                        PlayState::Playing => {
+                            self.youtube.pause();
+                            self.yt_snap.play_state = PlayState::Paused;
+                            self.rebuild_classic_static_frame();
+                        }
+                        PlayState::Paused => {
+                            self.youtube.play();
+                            self.yt_snap.play_state = PlayState::Playing;
+                            self.rebuild_classic_static_frame();
+                        }
+                        PlayState::Stopped => {
+                            if let Some(i) = self.current_idx {
+                                self.play_track_at(i, true);
+                            } else if !self.queue.is_empty() {
+                                self.play_track_at(0, true);
+                            }
+                        }
+                    },
+                }
+                self.sync_external_vis_pid();
+                self.sync_win_taskbar();
+                self.sync_os_media_controls();
+            }
             Message::Stop => {
                 self.audio.stop();
                 self.spotify.stop();
@@ -1858,11 +2496,21 @@ impl AudiaApp {
                 self.sp_snap.position_secs = 0.0;
                 self.yt_snap.play_state = PlayState::Stopped;
                 self.yt_snap.position_secs = 0.0;
+                self.sync_external_vis_pid();
+                self.sync_win_taskbar();
                 self.sync_os_media_controls();
                 self.rebuild_classic_static_frame();
             }
             Message::PrevTrack => self.advance_prev(),
-            Message::NextTrack => self.advance_next(),
+            Message::NextTrack => {
+                self.advance_next();
+                if self.classic_overlay == ClassicOverlay::PlRem {
+                    self.classic_overlay = ClassicOverlay::None;
+                    if self.ui_mode == UiMode::Classic {
+                        return self.sync_window_size();
+                    }
+                }
+            }
             Message::SelectTrack(idx) => self.play_track_at(idx, true),
             Message::Seek(secs) => {
                 let clamped = secs.clamp(0.0, self.current_duration_secs().max(0.0));
@@ -1893,6 +2541,11 @@ impl AudiaApp {
                     self.rebuild_classic_static_frame();
                 }
             }
+            Message::AdjustVolume(delta) => {
+                let next = (self.volume + delta).clamp(0.0, 1.0);
+                self.status_line = format!("Volume: {}%", (next * 100.0).round() as u32);
+                return self.update(Message::SetVolume(next));
+            }
             Message::SetBalance(b) => {
                 self.balance = b.clamp(-1.0, 1.0);
                 self.audio.set_balance(self.balance);
@@ -1900,6 +2553,32 @@ impl AudiaApp {
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
                 }
+            }
+            Message::SetMono(mono) => {
+                self.mono = mono;
+                self.audio.set_mono(mono);
+                if self.active_backend == ActiveBackend::Spotify && self.sp_snap.soloist_is_active {
+                    self.status_line = if mono {
+                        "Mono DSP ON (applies to Local/YouTube; Soloist uses direct OS audio)"
+                            .to_string()
+                    } else {
+                        "Stereo output".to_string()
+                    };
+                } else {
+                    self.status_line = if mono {
+                        "Output mode: MONO".to_string()
+                    } else {
+                        "Output mode: STEREO".to_string()
+                    };
+                }
+                self.persist_settings_now();
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                }
+            }
+            Message::ToggleMono => {
+                let next = !self.mono;
+                return self.update(Message::SetMono(next));
             }
             Message::ToggleNormalize => {
                 self.normalize = !self.normalize;
@@ -1921,10 +2600,32 @@ impl AudiaApp {
                     "Spotify Autoplay: OFF".to_string()
                 };
                 self.persist_settings_now();
+                if self.ui_mode == UiMode::Classic {
+                    self.rebuild_classic_static_frame();
+                }
             }
             Message::ToggleShuffle => {
-                self.shuffle = !self.shuffle;
-                self.spotify.set_shuffle(self.shuffle);
+                match self.classic_shuffle_mode() {
+                    ClassicShuffleMode::Off => {
+                        self.shuffle = true;
+                        self.smart_shuffle = false;
+                        self.spotify.set_shuffle_mode(true, false);
+                        self.status_line = "Shuffle: ON".to_string();
+                    }
+                    ClassicShuffleMode::On => {
+                        self.shuffle = true;
+                        self.smart_shuffle = true;
+                        self.autoplay = true;
+                        self.spotify.set_shuffle_mode(true, true);
+                        self.status_line = "Shuffle: SMART (Recommendations)".to_string();
+                    }
+                    ClassicShuffleMode::Smart => {
+                        self.shuffle = false;
+                        self.smart_shuffle = false;
+                        self.spotify.set_shuffle_mode(false, false);
+                        self.status_line = "Shuffle: OFF".to_string();
+                    }
+                }
                 self.persist_settings_now();
                 self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
@@ -1932,8 +2633,26 @@ impl AudiaApp {
                 }
             }
             Message::ToggleRepeat => {
-                self.repeat = !self.repeat;
-                self.spotify.set_repeat(self.repeat, false);
+                match self.classic_repeat_mode() {
+                    ClassicRepeatMode::Off => {
+                        self.repeat = true;
+                        self.repeat_track = false;
+                        self.spotify.set_repeat(true, false);
+                        self.status_line = "Repeat: ALL".to_string();
+                    }
+                    ClassicRepeatMode::All => {
+                        self.repeat = true;
+                        self.repeat_track = true;
+                        self.spotify.set_repeat(false, true);
+                        self.status_line = "Repeat: ONE (Track)".to_string();
+                    }
+                    ClassicRepeatMode::One => {
+                        self.repeat = false;
+                        self.repeat_track = false;
+                        self.spotify.set_repeat(false, false);
+                        self.status_line = "Repeat: OFF".to_string();
+                    }
+                }
                 self.persist_settings_now();
                 self.sync_mac_menu();
                 if self.ui_mode == UiMode::Classic {
@@ -2052,9 +2771,14 @@ impl AudiaApp {
                 self.sp_snap.play_state = PlayState::Stopped;
                 self.yt_snap.play_state = PlayState::Stopped;
                 self.status_line = "Queue cleared.".to_string();
+                self.classic_overlay = ClassicOverlay::None;
+                self.modern_pl_menu = ModernPlMenu::None;
+                self.sync_external_vis_pid();
+                self.sync_win_taskbar();
                 self.sync_os_media_controls();
                 if self.ui_mode == UiMode::Classic {
                     self.rebuild_classic_static_frame();
+                    return self.sync_window_size();
                 }
             }
             Message::OpenWszSkinDialog => {
@@ -2080,6 +2804,7 @@ impl AudiaApp {
                     self.ui_mode = UiMode::Classic;
                     self.classic_overlay = ClassicOverlay::None;
                     self.rebuild_classic_static_frame();
+                    self.rebuild_classic_marquee_frame();
                     self.persist_settings_now();
                     self.sync_mac_menu();
                     return self.sync_window_size();
@@ -2137,7 +2862,8 @@ impl AudiaApp {
                 }
             }
             Message::ClassicPlaylistScroll(delta) => {
-                let max_scroll = self.queue.len().saturating_sub(8);
+                let vis_rows = playlist_visible_rows(self.pl_height);
+                let max_scroll = self.active_playlist_row_count().saturating_sub(vis_rows);
                 if delta < 0 {
                     self.classic_playlist_scroll =
                         self.classic_playlist_scroll.saturating_sub((-delta) as usize);
@@ -2221,15 +2947,33 @@ impl AudiaApp {
             }
             Message::SpotifySignOut => {
                 self.sp_view = SpotifyPanelView::Playlists;
+                self.add_to_playlist_target = None;
                 self.spotify.sign_out();
+                self.sp_snap.play_state = PlayState::Stopped;
+                self.sp_snap.soloist_pid = None;
+                self.sync_external_vis_pid();
+                self.sync_win_taskbar();
                 self.status_line = "Signed out of Spotify.".to_string();
             }
             Message::SpotifySelectView(view) => {
                 self.sp_view = view;
+                self.add_to_playlist_target = None;
+                self.modern_pl_menu = ModernPlMenu::None;
                 if view == SpotifyPanelView::Devices {
                     self.spotify.load_devices();
                 } else if view == SpotifyPanelView::Playlists && self.sp_snap.playlists.is_empty() {
                     self.spotify.refresh_playlists();
+                }
+                match self.ui_mode {
+                    UiMode::Classic if self.classic_overlay != ClassicOverlay::Spotify => {
+                        self.classic_overlay = ClassicOverlay::Spotify;
+                        return self.sync_window_size();
+                    }
+                    UiMode::Modernized if self.drawer_tab != DrawerTab::Spotify => {
+                        self.drawer_tab = DrawerTab::Spotify;
+                        return self.sync_window_size();
+                    }
+                    _ => {}
                 }
             }
             Message::SpotifySearchInput(q) => {
@@ -2244,11 +2988,37 @@ impl AudiaApp {
             }
             Message::SpotifyLoadLiked => {
                 self.sp_view = SpotifyPanelView::Tracks;
+                self.add_to_playlist_target = None;
+                self.modern_pl_menu = ModernPlMenu::None;
                 self.spotify.load_liked_songs();
+                match self.ui_mode {
+                    UiMode::Classic if self.classic_overlay != ClassicOverlay::Spotify => {
+                        self.classic_overlay = ClassicOverlay::Spotify;
+                        return self.sync_window_size();
+                    }
+                    UiMode::Modernized if self.drawer_tab != DrawerTab::Spotify => {
+                        self.drawer_tab = DrawerTab::Spotify;
+                        return self.sync_window_size();
+                    }
+                    _ => {}
+                }
             }
             Message::SpotifyLoadRecent => {
                 self.sp_view = SpotifyPanelView::Tracks;
+                self.add_to_playlist_target = None;
+                self.modern_pl_menu = ModernPlMenu::None;
                 self.spotify.load_recently_played();
+                match self.ui_mode {
+                    UiMode::Classic if self.classic_overlay != ClassicOverlay::Spotify => {
+                        self.classic_overlay = ClassicOverlay::Spotify;
+                        return self.sync_window_size();
+                    }
+                    UiMode::Modernized if self.drawer_tab != DrawerTab::Spotify => {
+                        self.drawer_tab = DrawerTab::Spotify;
+                        return self.sync_window_size();
+                    }
+                    _ => {}
+                }
             }
             Message::SpotifyRefreshPlaylists => {
                 self.sp_view = SpotifyPanelView::Playlists;
@@ -2274,6 +3044,7 @@ impl AudiaApp {
                         return Task::none();
                     }
                     self.queue = tracks;
+                    self.playlist_display_mode = PlaylistDisplayMode::TrackList;
                     self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(idx, true);
                     if self.ui_mode == UiMode::Classic {
@@ -2294,11 +3065,124 @@ impl AudiaApp {
                         return Task::none();
                     }
                     self.queue = tracks;
+                    self.playlist_display_mode = PlaylistDisplayMode::TrackList;
                     self.classic_overlay = ClassicOverlay::None;
                     self.play_track_at(0, true);
                     if self.ui_mode == UiMode::Classic {
                         return self.sync_window_size();
                     }
+                }
+            }
+            Message::SpotifyAddToQueue(uri) => {
+                self.spotify.add_to_queue(uri);
+                self.status_line = "Added track to Spotify queue.".to_string();
+            }
+            Message::SpotifyToggleLikeCurrent => {
+                if let Some(uri) = self.current_spotify_track_uri() {
+                    let was_liked = self.sp_snap.liked_uris.contains(&uri);
+                    if was_liked {
+                        self.spotify.remove_saved_track(uri.clone());
+                        self.sp_snap.liked_uris.remove(&uri);
+                        self.status_line = "Removed from Liked Songs.".to_string();
+                    } else {
+                        self.spotify.save_track(uri.clone());
+                        self.sp_snap.liked_uris.insert(uri);
+                        self.status_line = "Saved to Liked Songs.".to_string();
+                    }
+                    self.sync_win_taskbar();
+                } else {
+                    self.status_line = "Play a Spotify track to save to Liked Songs.".to_string();
+                }
+            }
+            Message::SpotifyUnlikeCurrent => {
+                if let Some(uri) = self.current_spotify_track_uri() {
+                    self.spotify.remove_saved_track(uri.clone());
+                    self.sp_snap.liked_uris.remove(&uri);
+                    self.status_line = "Removed from Liked Songs.".to_string();
+                    self.sync_win_taskbar();
+                }
+                self.classic_overlay = ClassicOverlay::None;
+                self.modern_pl_menu = ModernPlMenu::None;
+                if self.ui_mode == UiMode::Classic {
+                    return self.sync_window_size();
+                }
+            }
+            Message::SpotifyToggleLikeTrack(uri) => {
+                let was_liked = self.sp_snap.liked_uris.contains(&uri);
+                if was_liked {
+                    self.spotify.remove_saved_track(uri.clone());
+                    self.sp_snap.liked_uris.remove(&uri);
+                    self.status_line = "Removed from Liked Songs.".to_string();
+                } else {
+                    self.spotify.save_track(uri.clone());
+                    self.sp_snap.liked_uris.insert(uri);
+                    self.status_line = "Saved to Liked Songs.".to_string();
+                }
+                self.sync_win_taskbar();
+            }
+            Message::SpotifyOpenAddToPlaylist { uri, label } => {
+                self.add_to_playlist_target = Some((uri, label));
+                if self.sp_snap.playlists.is_empty() {
+                    self.spotify.refresh_playlists();
+                }
+                self.modern_pl_menu = ModernPlMenu::None;
+                match self.ui_mode {
+                    UiMode::Classic => {
+                        self.classic_overlay = ClassicOverlay::AddToPlaylist;
+                        return self.sync_window_size();
+                    }
+                    UiMode::Modernized => {
+                        self.drawer_tab = DrawerTab::Spotify;
+                        return self.sync_window_size();
+                    }
+                }
+            }
+            Message::SpotifyOpenAddCurrentToPlaylist => {
+                if let Some(uri) = self.current_spotify_track_uri() {
+                    let label = self.current_spotify_track_label();
+                    return self.update(Message::SpotifyOpenAddToPlaylist { uri, label });
+                } else {
+                    self.status_line = "Play a Spotify track first to add to a playlist.".to_string();
+                }
+            }
+            Message::SpotifyAddTrackToPlaylist {
+                playlist_id,
+                playlist_name,
+                track_uri,
+            } => {
+                self.spotify.add_track_to_playlist(playlist_id, track_uri);
+                self.add_to_playlist_target = None;
+                self.status_line = format!("Added track to {playlist_name}");
+                if self.ui_mode == UiMode::Classic
+                    && self.classic_overlay == ClassicOverlay::AddToPlaylist
+                {
+                    self.classic_overlay = ClassicOverlay::None;
+                    return self.sync_window_size();
+                }
+            }
+            Message::SpotifyRemoveCurrentFromActivePlaylist => {
+                if let (Some(pl_id), Some(uri)) = (
+                    self.sp_snap.active_playlist_id.clone(),
+                    self.current_spotify_track_uri(),
+                ) {
+                    self.spotify.remove_track_from_playlist(pl_id, uri);
+                    self.status_line = "Removing current track from active playlist...".to_string();
+                } else {
+                    self.status_line = "No active Spotify playlist track selected.".to_string();
+                }
+                self.classic_overlay = ClassicOverlay::None;
+                self.modern_pl_menu = ModernPlMenu::None;
+                if self.ui_mode == UiMode::Classic {
+                    return self.sync_window_size();
+                }
+            }
+            Message::SpotifyCloseAddToPlaylist => {
+                self.add_to_playlist_target = None;
+                if self.ui_mode == UiMode::Classic
+                    && self.classic_overlay == ClassicOverlay::AddToPlaylist
+                {
+                    self.classic_overlay = ClassicOverlay::None;
+                    return self.sync_window_size();
                 }
             }
             Message::SpotifyStartRadio => {
@@ -2320,7 +3204,20 @@ impl AudiaApp {
                     });
                 if let Some((uri, title)) = seed {
                     self.sp_view = SpotifyPanelView::Tracks;
+                    self.add_to_playlist_target = None;
+                    self.modern_pl_menu = ModernPlMenu::None;
                     self.spotify.start_track_radio(uri, title);
+                    match self.ui_mode {
+                        UiMode::Classic if self.classic_overlay != ClassicOverlay::Spotify => {
+                            self.classic_overlay = ClassicOverlay::Spotify;
+                            return self.sync_window_size();
+                        }
+                        UiMode::Modernized if self.drawer_tab != DrawerTab::Spotify => {
+                            self.drawer_tab = DrawerTab::Spotify;
+                            return self.sync_window_size();
+                        }
+                        _ => {}
+                    }
                 } else {
                     self.status_line = "Play a Spotify track first to start Radio.".to_string();
                 }
@@ -2367,6 +3264,8 @@ impl AudiaApp {
             }
             Message::SpotifySoloistStop => {
                 self.spotify.stop_soloist();
+                self.sp_snap.soloist_pid = None;
+                self.sync_external_vis_pid();
                 self.status_line = "Stopped Spotify Soloist engine.".to_string();
             }
             Message::SpotifySoloistClearKey => {
@@ -2435,6 +3334,8 @@ impl AudiaApp {
                     self.audio.stop();
                     self.spotify.pause();
                     self.active_backend = ActiveBackend::YouTube;
+                    self.sync_external_vis_pid();
+                    self.sync_win_taskbar();
                     self.yt_snap.busy_message = Some("Resolving YouTube URL...".to_string());
                     self.youtube.play_url(q);
                 } else if self.yt_view == YouTubePanelView::Music {
@@ -2451,6 +3352,8 @@ impl AudiaApp {
                     self.audio.stop();
                     self.spotify.pause();
                     self.active_backend = ActiveBackend::YouTube;
+                    self.sync_external_vis_pid();
+                    self.sync_win_taskbar();
                     self.yt_view = YouTubePanelView::Tracks;
                     self.yt_snap.busy_message = Some("Resolving YouTube URL...".to_string());
                     self.youtube.play_url(q);
@@ -2542,6 +3445,9 @@ impl AudiaApp {
                 self.youtube.load_more_mix_tracks();
             }
             Message::AppEvent(ev, status) => match ev {
+                Event::Window(window::Event::CloseRequested) => {
+                    return self.update(Message::CloseWindow);
+                }
                 Event::Window(window::Event::Focused) => {
                     self.window_active = true;
                     if self.ui_mode == UiMode::Classic {
@@ -2553,6 +3459,44 @@ impl AudiaApp {
                     self.classic_pressed = None;
                     if self.ui_mode == UiMode::Classic {
                         self.rebuild_classic_static_frame();
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    self.modern_cursor_y = Some(position.y);
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => {
+                    self.modern_cursor_y = None;
+                }
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    let over_modern_main = self.shade_mode
+                        || self.modern_cursor_y.is_some_and(|y| y <= MODERN_MAIN_H);
+                    if self.ui_mode == UiMode::Modernized
+                        && status == iced::event::Status::Ignored
+                        && over_modern_main
+                    {
+                        let dir = match delta {
+                            mouse::ScrollDelta::Lines { y, .. } => {
+                                if y > 0.0 {
+                                    1
+                                } else if y < 0.0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            }
+                            mouse::ScrollDelta::Pixels { y, .. } => {
+                                if y > 4.0 {
+                                    1
+                                } else if y < -4.0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        if dir != 0 {
+                            return self.update(Message::AdjustVolume(dir as f32 * 0.05));
+                        }
                     }
                 }
                 Event::Window(window::Event::FileDropped(path)) => {
@@ -2582,6 +3526,9 @@ impl AudiaApp {
                         if let Key::Character(ref c) = key {
                             if c.eq_ignore_ascii_case("c") {
                                 return self.update(Message::ToggleMode);
+                            }
+                            if c.eq_ignore_ascii_case("r") {
+                                return self.update(Message::HotSwapReload);
                             }
                             if c == "+" || c == "=" {
                                 return self.update(Message::AdjustScalePercent(5));
@@ -2643,25 +3590,11 @@ impl AudiaApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen_with(|event, status, _id| match &event {
-            Event::Window(
-                window::Event::Focused
-                | window::Event::Unfocused
-                | window::Event::FileDropped(_),
-            ) => Some(Message::AppEvent(event, status)),
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                let cmd = modifiers.control() || modifiers.command();
-                let always_active = (cmd && modifiers.shift())
-                    || (cmd && !modifiers.shift() && !modifiers.alt())
-                    || matches!(key, Key::Named(Named::Escape));
-                if always_active || status == iced::event::Status::Ignored {
-                    Some(Message::AppEvent(event, status))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        });
+        let events = if self.ui_mode == UiMode::Modernized {
+            iced::event::listen_with(modern_event_filter)
+        } else {
+            iced::event::listen_with(classic_event_filter)
+        };
 
         let reactive = Subscription::run(reactive_event_stream);
         let playing = self.current_play_state() == PlayState::Playing;
@@ -2673,8 +3606,8 @@ impl AudiaApp {
         if playing {
             let ticks = iced::time::every(Duration::from_millis(33)).map(|_| Message::Tick);
             Subscription::batch([events, reactive, ticks])
-        } else if self.settings_dirty {
-            let ticks = iced::time::every(Duration::from_millis(180)).map(|_| Message::Tick);
+        } else if self.settings_dirty || self.classic_hover_pending_since.is_some() {
+            let ticks = iced::time::every(Duration::from_millis(120)).map(|_| Message::Tick);
             Subscription::batch([events, reactive, ticks])
         } else if media_keys_watch {
             let ticks = iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick);
@@ -2699,15 +3632,33 @@ impl AudiaApp {
         }
     }
 
-    // ---------- Modernized Winamp (Exact 275px Winamp Stacked Geometry) ----------
+    // ---------- Modernized Winamp (1-to-1 Classic Winamp Spatial Parity) ----------
+
+    fn with_tooltip<'a>(
+        content: impl Into<Element<'a, Message>>,
+        tip: &'static str,
+    ) -> Element<'a, Message> {
+        tooltip(
+            content,
+            text(tip).size(8).color(TEXT_PRIMARY),
+            tooltip::Position::FollowCursor,
+        )
+        .delay(Duration::from_millis(550))
+        .gap(4)
+        .padding(4)
+        .style(panel_style)
+        .into()
+    }
 
     fn view_modernized(&self) -> Element<'_, Message> {
         let (track_title, _track_sub, _) = self.current_display_meta();
-        let (codec, bitrate, khz, channels) = self.current_telemetry();
+        let (_codec, bitrate, khz, _channels) = self.current_telemetry();
         let (bars, peaks, osc) = self.current_vis();
         let elapsed = self.current_elapsed_secs();
         let duration = self.current_duration_secs();
-        let playing = self.current_play_state() == PlayState::Playing;
+        let play_state = self.current_play_state();
+        let playing = play_state == PlayState::Playing;
+        let paused = play_state == PlayState::Paused;
         let play_lbl = if playing { "||" } else { ">" };
         let clock_str = if self.time_remaining && duration > 0.0 {
             format!("-{}", fmt_mmss((duration - elapsed).max(0.0) as u32))
@@ -2760,77 +3711,93 @@ impl AudiaApp {
             .into();
         }
 
-        // Exact 275 x 116 Modernized Main Deck matching Winamp's faceplate silhouette
-        let badge = match &self.sp_snap.auth {
-            SpotifyAuthState::Connected { .. } => text("SP").size(8).color(MINT),
-            SpotifyAuthState::WaitingForBrowser | SpotifyAuthState::Connecting => {
-                text("SP..").size(8).color(AMBER)
-            }
-            _ => text(format!("{}%", self.scale_percent)).size(8).color(TEXT_MUTED),
-        };
-
+        // Exact 275 x 116 Modernized Main Deck matching Classic Winamp's spatial blueprint:
+        // 14px titlebar (Menu left, "AUDIA" center, WSZ/Min/Shade/Close right)
         let title_drag = mouse_area(
             row![
+                space::horizontal(),
                 text("AUDIA").size(9).color(AMBER),
-                text("|").size(8).color(TEXT_MUTED),
-                badge,
                 space::horizontal(),
             ]
-            .spacing(3)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
         .on_press(Message::DragWindow);
 
-        let title_bar = row![
-            title_drag,
-            button(text("WSZ").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::ToggleMode),
-            button(text("_").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::MinimizeWindow),
-            button(text("^").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::ToggleShade),
-            button(text("X").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::CloseWindow),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center);
+        let title_bar = container(
+            row![
+                Self::with_tooltip(
+                    button(text("O").size(7))
+                        .padding([0, 4])
+                        .style(keycap_style(self.drawer_tab == DrawerTab::Opts))
+                        .on_press(Message::OpenOptions),
+                    "Options & Menu",
+                ),
+                title_drag,
+                Self::with_tooltip(
+                    button(text("WSZ").size(7))
+                        .padding([0, 3])
+                        .style(keycap_style(false))
+                        .on_press(Message::ToggleMode),
+                    "Switch to Classic .wsz Skin",
+                ),
+                Self::with_tooltip(
+                    button(text("_").size(7))
+                        .padding([0, 3])
+                        .style(keycap_style(false))
+                        .on_press(Message::MinimizeWindow),
+                    "Minimize",
+                ),
+                Self::with_tooltip(
+                    button(text("^").size(7))
+                        .padding([0, 3])
+                        .style(keycap_style(false))
+                        .on_press(Message::ToggleShade),
+                    "Window Shade",
+                ),
+                Self::with_tooltip(
+                    button(text("X").size(7))
+                        .padding([0, 3])
+                        .style(keycap_style(false))
+                        .on_press(Message::CloseWindow),
+                    "Close Audia",
+                ),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .height(14)
+        .width(Length::Fill);
 
-        let state_tag = match self.current_play_state() {
-            PlayState::Playing => "PLAY",
-            PlayState::Paused => "PAUS",
-            PlayState::Stopped => "STOP",
+        // Left LCD well: play/pause LED + MM:SS clock + live 76x16 visualizer
+        let (state_tag, state_col) = match play_state {
+            PlayState::Playing => ("PLAY", MINT),
+            PlayState::Paused => ("PAUS", AMBER),
+            PlayState::Stopped => ("STOP", TEXT_MUTED),
         };
-        let clock_btn = mouse_area(text(clock_str).size(13).color(AMBER))
+        let clock_btn = mouse_area(text(clock_str).size(12).color(AMBER))
             .on_press(Message::ToggleTimeMode);
 
         let lcd_well = container(
             column![
                 row![
-                    text(state_tag).size(7).color(MINT),
+                    text(state_tag).size(7).color(state_col),
                     space::horizontal(),
                     clock_btn,
                 ]
                 .align_y(Alignment::Center),
-                visualizer_canvas(bars, peaks, osc, self.vis_mode, 76.0, 18.0),
+                visualizer_canvas(bars, peaks, osc, self.vis_mode, 76.0, 16.0),
             ]
             .spacing(2),
         )
-        .padding([3, 4])
+        .padding([2, 4])
         .width(86)
         .style(lcd_well_style);
 
+        // Right LCD: track readout + kbps/kHz + clickable MONO / STEREO badges
         let marquee_box = container(
-            text(truncate_ascii(&track_title, 24))
-                .size(9)
+            text(truncate_ascii(&track_title, 25))
+                .size(8)
                 .color(MINT),
         )
         .padding([2, 4])
@@ -2838,52 +3805,63 @@ impl AudiaApp {
         .style(lcd_well_style);
 
         let telemetry_row = row![
-            text(format!(
-                "{} {}K {:.0}K {}",
-                truncate_ascii(&codec, 6),
-                bitrate,
-                khz,
-                if channels >= 2 { "ST" } else { "MO" }
-            ))
-            .size(7)
-            .color(TEXT_MUTED)
-            .width(Length::Fill),
-            button(text(self.quality.short_label()).size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::CycleQuality),
+            text(format!("{bitrate:>3}k {:.0}kHz", khz))
+                .size(7)
+                .color(TEXT_MUTED)
+                .width(Length::Fill),
+            Self::with_tooltip(
+                button(text("MONO").size(6))
+                    .padding([1, 3])
+                    .style(keycap_mint_style(self.mono))
+                    .on_press(Message::SetMono(true)),
+                "Mono Output (Local/YouTube DSP)",
+            ),
+            Self::with_tooltip(
+                button(text("STEREO").size(6))
+                    .padding([1, 3])
+                    .style(keycap_mint_style(!self.mono))
+                    .on_press(Message::SetMono(false)),
+                "Stereo Output",
+            ),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
+        // Controls row: Volume slider + Balance slider + EQ/PL toggles
         let mix_row = row![
             slider(0.0..=1.0, self.volume, Message::SetVolume)
                 .step(0.01_f32)
                 .style(hw_slider_style)
-                .width(58),
+                .width(62),
             slider(-1.0..=1.0, self.balance, Message::SetBalance)
                 .step(0.05_f32)
                 .style(hw_slider_style)
                 .width(34),
             space::horizontal(),
-            button(text("EQ").size(7))
-                .padding([1, 4])
-                .style(keycap_style(
-                    self.drawer_tab == DrawerTab::Deck && self.show_eq
-                ))
-                .on_press(Message::ToggleShowEq),
-            button(text("PL").size(7))
-                .padding([1, 4])
-                .style(keycap_style(
-                    self.drawer_tab == DrawerTab::Deck && self.show_pl
-                ))
-                .on_press(Message::ToggleShowPl),
+            Self::with_tooltip(
+                button(text("EQ").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(
+                        self.drawer_tab == DrawerTab::Deck && self.show_eq
+                    ))
+                    .on_press(Message::ToggleShowEq),
+                "Toggle Equalizer",
+            ),
+            Self::with_tooltip(
+                button(text("PL").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(
+                        self.drawer_tab == DrawerTab::Deck && self.show_pl
+                    ))
+                    .on_press(Message::ToggleShowPl),
+                "Toggle Playlist",
+            ),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
         let right_deck = column![marquee_box, telemetry_row, mix_row]
-            .spacing(3)
+            .spacing(2)
             .width(Length::Fill);
 
         let seek_max = duration.max(1.0);
@@ -2892,40 +3870,87 @@ impl AudiaApp {
             .style(hw_slider_style)
             .width(Length::Fill);
 
+        // 3-state Shuffle LED (Off / On=Mint / Smart=Amber)
+        let shuf_mode = self.classic_shuffle_mode();
+        let (shuf_lbl, shuf_tip) = match shuf_mode {
+            ClassicShuffleMode::Off => ("SHF", "Shuffle: Off (Click for On)"),
+            ClassicShuffleMode::On => ("SHF", "Shuffle: On (Click for Smart)"),
+            ClassicShuffleMode::Smart => ("SMT", "Smart Shuffle (Click for Off)"),
+        };
+        let shuf_btn = button(text(shuf_lbl).size(7))
+            .padding([1, 4])
+            .style(keycap_tone_style(match shuf_mode {
+                ClassicShuffleMode::Off => KeycapTone::Off,
+                ClassicShuffleMode::On => KeycapTone::Mint,
+                ClassicShuffleMode::Smart => KeycapTone::Amber,
+            }))
+            .on_press(Message::ToggleShuffle);
+
+        // 3-state Repeat LED (Off / All=Mint / One=Amber)
+        let rep_mode = self.classic_repeat_mode();
+        let (rep_lbl, rep_tip) = match rep_mode {
+            ClassicRepeatMode::Off => ("REP", "Repeat: Off (Click for All)"),
+            ClassicRepeatMode::All => ("REP", "Repeat: All (Click for One)"),
+            ClassicRepeatMode::One => ("RP1", "Repeat: One (Click for Off)"),
+        };
+        let rep_btn = button(text(rep_lbl).size(7))
+            .padding([1, 4])
+            .style(keycap_tone_style(match rep_mode {
+                ClassicRepeatMode::Off => KeycapTone::Off,
+                ClassicRepeatMode::All => KeycapTone::Mint,
+                ClassicRepeatMode::One => KeycapTone::Amber,
+            }))
+            .on_press(Message::ToggleRepeat);
+
+        // Like button (pure ASCII `<3` when liked, `+` when unliked)
+        let has_sp_track = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. })
+            && self.current_spotify_track_uri().is_some();
+        let cur_liked = self.current_is_liked();
+        let like_lbl = if cur_liked { "<3" } else { "+" };
+        let like_tip = if !has_sp_track {
+            "Play a Spotify track to save"
+        } else if cur_liked {
+            "Remove from Liked Songs"
+        } else {
+            "Save to Liked Songs"
+        };
+        let mut like_btn = button(text(like_lbl).size(7))
+            .padding([1, 4])
+            .style(keycap_mint_style(cur_liked));
+        if has_sp_track {
+            like_btn = like_btn.on_press(Message::SpotifyToggleLikeCurrent);
+        }
+
+        // Bottom transport row matching Classic: |< > || [] >| ^ + SHF + REP + Like
         let transport_row = row![
-            button(text("|<").size(8))
-                .padding([2, 5])
+            button(text("|<").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::PrevTrack),
-            button(text(play_lbl).size(8))
-                .padding([2, 7])
-                .style(keycap_style(playing))
-                .on_press(Message::PlayPause),
-            button(text("[]").size(8))
-                .padding([2, 5])
+            button(text(">").size(7))
+                .padding([1, 5])
+                .style(keycap_mint_style(playing))
+                .on_press(Message::PlayOnly),
+            button(text("||").size(7))
+                .padding([1, 4])
+                .style(keycap_style(paused))
+                .on_press(Message::PauseOnly),
+            button(text("[]").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::Stop),
-            button(text(">|").size(8))
-                .padding([2, 5])
+            button(text(">|").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::NextTrack),
-            button(text("^").size(8))
-                .padding([2, 5])
+            button(text("^").size(7))
+                .padding([1, 4])
                 .style(keycap_style(false))
                 .on_press(Message::OpenAudioFiles),
             space::horizontal(),
-            button(text("SHF").size(7))
-                .padding([2, 4])
-                .style(keycap_style(self.shuffle))
-                .on_press(Message::ToggleShuffle),
-            button(text("RPT").size(7))
-                .padding([2, 4])
-                .style(keycap_style(self.repeat))
-                .on_press(Message::ToggleRepeat),
-            button(text("OPT").size(7))
-                .padding([2, 4])
-                .style(keycap_style(self.drawer_tab == DrawerTab::Opts))
-                .on_press(Message::OpenOptions),
+            Self::with_tooltip(shuf_btn, shuf_tip),
+            Self::with_tooltip(rep_btn, rep_tip),
+            Self::with_tooltip(like_btn, like_tip),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
@@ -2939,38 +3964,38 @@ impl AudiaApp {
                 seek_slider,
                 transport_row,
             ]
-            .spacing(3),
+            .spacing(2),
         )
-        .padding([4, 5])
+        .padding([3, 4])
         .width(Length::Fill)
         .height(MODERN_MAIN_H)
         .style(panel_style);
 
         let tab_bar = container(
             row![
-                button(text("DECK").size(8).align_x(Alignment::Center).width(Length::Fill))
+                button(text("PL").size(8).align_x(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
-                    .padding([3, 2])
+                    .padding([2, 2])
                     .style(tab_style(self.drawer_tab == DrawerTab::Deck))
                     .on_press(Message::SelectDrawerTab(DrawerTab::Deck)),
-                button(text("SPOTIFY").size(8).align_x(Alignment::Center).width(Length::Fill))
+                button(text("SP").size(8).align_x(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
-                    .padding([3, 2])
+                    .padding([2, 2])
                     .style(tab_style(self.drawer_tab == DrawerTab::Spotify))
                     .on_press(Message::SelectDrawerTab(DrawerTab::Spotify)),
-                button(text("YOUTUBE").size(8).align_x(Alignment::Center).width(Length::Fill))
+                button(text("YT").size(8).align_x(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
-                    .padding([3, 2])
+                    .padding([2, 2])
                     .style(tab_style(self.drawer_tab == DrawerTab::YouTube))
                     .on_press(Message::SelectDrawerTab(DrawerTab::YouTube)),
-                button(text("SKINS").size(8).align_x(Alignment::Center).width(Length::Fill))
+                button(text("SKIN").size(8).align_x(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
-                    .padding([3, 2])
+                    .padding([2, 2])
                     .style(tab_style(self.drawer_tab == DrawerTab::Skins))
                     .on_press(Message::SelectDrawerTab(DrawerTab::Skins)),
                 button(text("OPTS").size(8).align_x(Alignment::Center).width(Length::Fill))
                     .width(Length::Fill)
-                    .padding([3, 2])
+                    .padding([2, 2])
                     .style(tab_style(self.drawer_tab == DrawerTab::Opts))
                     .on_press(Message::SelectDrawerTab(DrawerTab::Opts)),
             ]
@@ -3030,6 +4055,28 @@ impl AudiaApp {
             }
         }
 
+        let can_stretch_pl = self.show_pl || self.drawer_tab != DrawerTab::Deck;
+        let (eff_pl_h, min_pl_h) = if self.drawer_tab == DrawerTab::Deck {
+            (
+                self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT),
+                PL_MIN_HEIGHT,
+            )
+        } else {
+            let panel_min = MODERN_PANEL_MIN_H as u32;
+            (
+                self.pl_height.max(panel_min).min(PL_MAX_HEIGHT),
+                panel_min,
+            )
+        };
+        let win_h = self.desired_window_size().height;
+        root = root.push(modern_resize_bar(
+            self.scale_percent,
+            eff_pl_h,
+            min_pl_h,
+            can_stretch_pl,
+            win_h,
+        ));
+
         root.into()
     }
 
@@ -3039,21 +4086,46 @@ impl AudiaApp {
             .map(|(n, _)| *n)
             .unwrap_or("FLAT");
 
+        // Exact 14px EQ titlebar
+        let eq_title = container(
+            row![
+                space::horizontal(),
+                text("EQUALIZER").size(8).color(AMBER),
+                space::horizontal(),
+                button(text("X").size(7))
+                    .padding([0, 3])
+                    .style(keycap_style(false))
+                    .on_press(Message::ToggleShowEq),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(14)
+        .width(Length::Fill);
+
+        // ON + AUTO (Spotify Autoplay) + PRESETS row matching Classic EQMAIN.BMP
         let top = row![
-            text("EQ").size(8).color(AMBER),
-            button(text(if self.eq.enabled { "ON" } else { "OFF" }).size(7))
-                .padding([1, 4])
-                .style(keycap_style(self.eq.enabled))
-                .on_press(Message::ToggleEqEnabled),
-            button(text(if self.normalize { "NORM" } else { "RAW" }).size(7))
-                .padding([1, 4])
-                .style(keycap_style(self.normalize))
-                .on_press(Message::ToggleNormalize),
+            Self::with_tooltip(
+                button(text(if self.eq.enabled { "ON" } else { "OFF" }).size(7))
+                    .padding([1, 4])
+                    .style(keycap_mint_style(self.eq.enabled))
+                    .on_press(Message::ToggleEqEnabled),
+                "Toggle 10-Band EQ",
+            ),
+            Self::with_tooltip(
+                button(text("AUTO").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(self.autoplay))
+                    .on_press(Message::ToggleAutoplay),
+                "Toggle Spotify Autoplay",
+            ),
             space::horizontal(),
-            button(text(format!("PRE:{preset_name}")).size(7))
-                .padding([1, 5])
-                .style(keycap_style(false))
-                .on_press(Message::CycleEqPreset),
+            Self::with_tooltip(
+                button(text(format!("PRESETS:{preset_name}")).size(7))
+                    .padding([1, 5])
+                    .style(keycap_style(false))
+                    .on_press(Message::CycleEqPreset),
+                "Cycle EQ Preset",
+            ),
         ]
         .spacing(3)
         .align_y(Alignment::Center);
@@ -3063,8 +4135,8 @@ impl AudiaApp {
                 vertical_slider(-12.0..=12.0, self.eq.preamp_db, Message::SetPreamp)
                     .step(0.5)
                     .style(eq_fader_style)
-                    .height(62),
-                text("P").size(7).color(AMBER),
+                    .height(54),
+                text("PRE").size(6).color(AMBER),
             ]
             .spacing(2)
             .align_x(Alignment::Center)
@@ -3073,7 +4145,7 @@ impl AudiaApp {
         .spacing(1)
         .align_y(Alignment::Center);
 
-        const SHORT_BANDS: [&str; 10] = ["60", "170", "310", "600", "1K", "3K", "6K", "12", "14", "16"];
+        const SHORT_BANDS: [&str; 10] = ["60", "170", "310", "600", "1K", "3K", "6K", "12K", "14K", "16K"];
         for i in 0..10 {
             let db = self.eq.bands_db[i];
             let _ = EQ_BAND_LABELS[i];
@@ -3082,8 +4154,8 @@ impl AudiaApp {
                     vertical_slider(-12.0..=12.0, db, move |v| Message::SetEqBand(i, v))
                         .step(0.5)
                         .style(eq_fader_style)
-                        .height(62),
-                    text(SHORT_BANDS[i]).size(7).color(TEXT_MUTED),
+                        .height(54),
+                    text(SHORT_BANDS[i]).size(6).color(TEXT_MUTED),
                 ]
                 .spacing(2)
                 .align_x(Alignment::Center)
@@ -3091,37 +4163,71 @@ impl AudiaApp {
             );
         }
 
-        container(column![top, sliders].spacing(4))
-            .padding([4, 5])
+        container(column![eq_title, top, sliders].spacing(2))
+            .padding([3, 4])
             .width(Length::Fill)
-            .height(Length::FillPortion(1))
+            .height(MODERN_EQ_H)
             .style(panel_style)
             .into()
     }
 
     fn view_modern_queue_module(&self) -> Element<'_, Message> {
+        let live_mode = self.showing_live_spotify_queue();
+        let header_title = if live_mode {
+            format!("LIVE QUEUE ({})", self.active_playlist_row_count())
+        } else {
+            format!("PLAYLIST ({})", self.queue.len())
+        };
+
         let header = row![
-            text(format!("PLAYLIST ({})", self.queue.len()))
-                .size(8)
-                .color(AMBER),
+            text(header_title).size(8).color(AMBER),
             space::horizontal(),
-            button(text("+FILE").size(7))
+            button(text(if live_mode { "LIVE" } else { "LIST" }).size(7))
                 .padding([1, 4])
+                .style(keycap_mint_style(live_mode))
+                .on_press(Message::SetPlaylistDisplayMode(if live_mode {
+                    PlaylistDisplayMode::TrackList
+                } else {
+                    PlaylistDisplayMode::LiveQueue
+                })),
+            button(text("X").size(7))
+                .padding([1, 3])
                 .style(keycap_style(false))
-                .on_press(Message::OpenAudioFiles),
-            button(text("+DIR").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::OpenAudioFolder),
-            button(text("CLR").size(7))
-                .padding([1, 4])
-                .style(keycap_style(false))
-                .on_press(Message::ClearQueue),
+                .on_press(Message::ToggleShowPl),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
-        let list: Element<'_, Message> = if self.queue.is_empty() {
+        let list: Element<'_, Message> = if live_mode {
+            let mut rows = column![].spacing(1);
+            for (idx, (label, dur, is_cur, _uri)) in
+                self.live_spotify_queue_rows().into_iter().enumerate()
+            {
+                rows = rows.push(
+                    button(
+                        row![
+                            text(format!("{}.", idx + 1))
+                                .size(8)
+                                .color(if is_cur { AMBER } else { TEXT_MUTED })
+                                .width(18),
+                            text(truncate_ascii(&label, 28))
+                                .size(8)
+                                .width(Length::Fill),
+                            text(dur)
+                                .size(7)
+                                .color(if is_cur { AMBER } else { TEXT_MUTED }),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([2, 4])
+                    .style(row_style(is_cur, idx % 2 == 1))
+                    .on_press(Message::SelectLiveQueueRow(idx)),
+                );
+            }
+            scrollable(rows).height(Length::Fill).into()
+        } else if self.queue.is_empty() {
             column![
                 button(text("1. Sign in / Open Spotify").size(8))
                     .width(Length::Fill)
@@ -3175,22 +4281,406 @@ impl AudiaApp {
             scrollable(rows).height(Length::Fill).into()
         };
 
-        container(
-            column![
-                header,
+        let bottom_bar = row![
+            Self::with_tooltip(
+                button(text("ADD").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(self.modern_pl_menu == ModernPlMenu::Add))
+                    .on_press(Message::SetModernPlMenu(ModernPlMenu::Add)),
+                "Add Music / Like / Playlist",
+            ),
+            Self::with_tooltip(
+                button(text("REM").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(self.modern_pl_menu == ModernPlMenu::Rem))
+                    .on_press(Message::SetModernPlMenu(ModernPlMenu::Rem)),
+                "Remove / Unlike / Clear",
+            ),
+            Self::with_tooltip(
+                button(text("SEL").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(self.modern_pl_menu == ModernPlMenu::Sel))
+                    .on_press(Message::SetModernPlMenu(ModernPlMenu::Sel)),
+                "Select Queue / View",
+            ),
+            Self::with_tooltip(
+                button(text("MISC").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(self.modern_pl_menu == ModernPlMenu::Misc))
+                    .on_press(Message::SetModernPlMenu(ModernPlMenu::Misc)),
+                "Radio / Devices / Info",
+            ),
+            space::horizontal(),
+            Self::with_tooltip(
+                button(text("LIST OPTS").size(7))
+                    .padding([1, 4])
+                    .style(keycap_style(false))
+                    .on_press(Message::SelectDrawerTab(DrawerTab::Opts)),
+                "Options & Scale",
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let mut col = column![header].spacing(2);
+
+        if self.modern_pl_menu != ModernPlMenu::None {
+            let popup: Element<'_, Message> = match self.modern_pl_menu {
+                ModernPlMenu::Add => row![
+                    button(text("FILES").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::OpenAudioFiles),
+                    button(text("DIR").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::OpenAudioFolder),
+                    button(text(if self.current_is_liked() { "UNLIKE" } else { "LIKE" }).size(7))
+                        .padding([1, 4])
+                        .style(keycap_mint_style(self.current_is_liked()))
+                        .on_press(Message::SpotifyToggleLikeCurrent),
+                    button(text("+PL").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifyOpenAddCurrentToPlaylist),
+                    button(text("SP").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::QuickStartSpotify),
+                ]
+                .spacing(2)
+                .into(),
+                ModernPlMenu::Rem => {
+                    let mut r = row![].spacing(2);
+                    if self.current_is_liked() {
+                        r = r.push(
+                            button(text("UNLIKE").size(7))
+                                .padding([1, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::SpotifyUnlikeCurrent),
+                        );
+                    }
+                    if self.sp_snap.active_playlist_id.is_some()
+                        && self.current_spotify_track_uri().is_some()
+                    {
+                        r = r.push(
+                            button(text("REM PL").size(7))
+                                .padding([1, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::SpotifyRemoveCurrentFromActivePlaylist),
+                        );
+                    }
+                    r = r
+                        .push(
+                            button(text("SKIP").size(7))
+                                .padding([1, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::NextTrack),
+                        )
+                        .push(
+                            button(text("CLR").size(7))
+                                .padding([1, 4])
+                                .style(keycap_style(false))
+                                .on_press(Message::ClearQueue),
+                        );
+                    r.into()
+                }
+                ModernPlMenu::Sel => row![
+                    button(text("LIVE Q").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(
+                            self.playlist_display_mode == PlaylistDisplayMode::LiveQueue
+                        ))
+                        .on_press(Message::SetPlaylistDisplayMode(
+                            PlaylistDisplayMode::LiveQueue
+                        )),
+                    button(text("TRACKS").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(
+                            self.playlist_display_mode == PlaylistDisplayMode::TrackList
+                        ))
+                        .on_press(Message::SetPlaylistDisplayMode(
+                            PlaylistDisplayMode::TrackList
+                        )),
+                    button(text("LIKED").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifyLoadLiked),
+                    button(text("REC").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifyLoadRecent),
+                ]
+                .spacing(2)
+                .into(),
+                ModernPlMenu::Misc => row![
+                    button(text("RADIO").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifyStartRadio),
+                    button(text("DEV").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Devices)),
+                    button(text("ENG").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifySelectView(SpotifyPanelView::Engine)),
+                    button(text("INFO").size(7))
+                        .padding([1, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SetModernPlMenu(ModernPlMenu::TrackInfo)),
+                ]
+                .spacing(2)
+                .into(),
+                ModernPlMenu::TrackInfo => self.view_track_info_panel(),
+                ModernPlMenu::None => space::horizontal().into(),
+            };
+            col = col.push(
+                container(popup)
+                    .width(Length::Fill)
+                    .padding([2, 3])
+                    .style(lcd_well_style),
+            );
+        }
+
+        col = col
+            .push(
                 container(list)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .padding(2)
                     .style(lcd_well_style),
-            ]
-            .spacing(3),
-        )
-        .padding([4, 5])
-        .width(Length::Fill)
-        .height(Length::FillPortion(1))
-        .style(panel_style)
+            )
+            .push(bottom_bar);
+
+        container(col)
+            .padding([3, 4])
+            .width(Length::Fill)
+            .height(self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT) as f32)
+            .style(panel_style)
+            .into()
+    }
+
+    fn view_add_to_playlist_picker(&self) -> Element<'_, Message> {
+        let (target_uri, target_label) = self
+            .add_to_playlist_target
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| (String::new(), "No track selected".to_string()));
+
+        let hdr = row![
+            text("ADD TO PLAYLIST").size(8).color(AMBER).width(Length::Fill),
+            button(text("SYNC").size(7))
+                .padding([1, 4])
+                .style(keycap_style(false))
+                .on_press(Message::SpotifyRefreshPlaylists),
+            button(text("BACK").size(7))
+                .padding([1, 4])
+                .style(keycap_style(false))
+                .on_press(Message::SpotifyCloseAddToPlaylist),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        let mut list = column![
+            text(truncate_ascii(&target_label, 34))
+                .size(8)
+                .color(MINT),
+        ]
+        .spacing(2);
+
+        let editable: Vec<_> = self
+            .sp_snap
+            .playlists
+            .iter()
+            .filter(|pl| pl.can_edit)
+            .collect();
+
+        if editable.is_empty() {
+            list = list.push(
+                text("No editable Spotify playlists loaded. Click SYNC to refresh.")
+                    .size(8)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for (i, pl) in editable.into_iter().enumerate() {
+                list = list.push(
+                    button(
+                        row![
+                            text(truncate_ascii(&pl.name, 26))
+                                .size(8)
+                                .width(Length::Fill),
+                            text(format!("{}", pl.track_count))
+                                .size(7)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([3, 5])
+                    .style(row_style(false, i % 2 == 1))
+                    .on_press(Message::SpotifyAddTrackToPlaylist {
+                        playlist_id: pl.id.clone(),
+                        playlist_name: pl.name.clone(),
+                        track_uri: target_uri.clone(),
+                    }),
+                );
+            }
+        }
+
+        column![
+            hdr,
+            container(scrollable(list).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(3)
+                .style(lcd_well_style),
+        ]
+        .spacing(3)
+        .height(Length::Fill)
         .into()
+    }
+
+    fn view_track_info_panel(&self) -> Element<'_, Message> {
+        let (codec, bitrate, khz, _ch) = self.current_telemetry();
+        let (title, artist, album, device, uri) = match self.active_backend {
+            ActiveBackend::Spotify => {
+                if let Some(ref np) = self.sp_snap.now_playing {
+                    (
+                        np.title.clone(),
+                        np.artist.clone(),
+                        np.album.clone(),
+                        self.sp_snap
+                            .active_device_name
+                            .clone()
+                            .unwrap_or_else(|| "Spotify".to_string()),
+                        np.uri.clone(),
+                    )
+                } else {
+                    (
+                        "No track".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "Spotify".to_string(),
+                        "-".to_string(),
+                    )
+                }
+            }
+            ActiveBackend::YouTube => {
+                if let Some(ref np) = self.yt_snap.now_playing {
+                    (
+                        np.title.clone(),
+                        np.artist.clone(),
+                        np.provider.display_name().to_string(),
+                        "YouTube Audio".to_string(),
+                        np.uri.clone(),
+                    )
+                } else {
+                    (
+                        "No track".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "YouTube".to_string(),
+                        "-".to_string(),
+                    )
+                }
+            }
+            ActiveBackend::Local => {
+                if let Some(t) = self.current_idx.and_then(|i| self.queue.get(i)) {
+                    let uri_str = match &t.source {
+                        TrackSource::LocalPath(p) => p.display().to_string(),
+                        TrackSource::RemoteUri { uri, .. } => uri.clone(),
+                    };
+                    (
+                        t.title.clone(),
+                        t.artist.clone(),
+                        t.album.clone(),
+                        "Local Audio".to_string(),
+                        uri_str,
+                    )
+                } else {
+                    (
+                        "No track loaded".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "Local Audio".to_string(),
+                        "-".to_string(),
+                    )
+                }
+            }
+        };
+
+        let sp_uri = self.current_spotify_track_uri();
+        let liked_str = if sp_uri.is_some() {
+            if self.current_is_liked() {
+                "LIKED (YES)"
+            } else {
+                "NOT LIKED"
+            }
+        } else {
+            "N/A"
+        };
+
+        let mut col = column![
+            text("TRACK INFO / DETAILS").size(8).color(AMBER),
+            text(format!("Title: {}", truncate_ascii(&title, 34)))
+                .size(8)
+                .color(TEXT_PRIMARY),
+            text(format!("Artist: {}", truncate_ascii(&artist, 33)))
+                .size(8)
+                .color(TEXT_PRIMARY),
+            text(format!("Album: {}", truncate_ascii(&album, 34)))
+                .size(8)
+                .color(TEXT_MUTED),
+            text(format!(
+                "Audio: {} {} kbps | {:.1} kHz | {}",
+                codec,
+                bitrate,
+                khz,
+                if self.mono { "MONO" } else { "STEREO" }
+            ))
+            .size(8)
+            .color(MINT),
+            text(format!("Device: {}", truncate_ascii(&device, 32)))
+                .size(8)
+                .color(TEXT_MUTED),
+            text(format!("URI: {}", truncate_ascii(&uri, 36)))
+                .size(7)
+                .color(TEXT_MUTED),
+            text(format!("Liked: {liked_str}"))
+                .size(8)
+                .color(if self.current_is_liked() { MINT } else { TEXT_MUTED }),
+        ]
+        .spacing(2);
+
+        if sp_uri.is_some() {
+            col = col.push(
+                row![
+                    button(
+                        text(if self.current_is_liked() {
+                            "REMOVE LIKE"
+                        } else {
+                            "SAVE TO LIKED"
+                        })
+                        .size(7)
+                    )
+                    .width(Length::Fill)
+                    .padding([3, 4])
+                    .style(keycap_mint_style(self.current_is_liked()))
+                    .on_press(Message::SpotifyToggleLikeCurrent),
+                    button(text("+ PLAYLIST").size(7))
+                        .width(Length::Fill)
+                        .padding([3, 4])
+                        .style(keycap_style(false))
+                        .on_press(Message::SpotifyOpenAddCurrentToPlaylist),
+                ]
+                .spacing(3),
+            );
+        }
+
+        scrollable(col).height(Length::Fill).into()
     }
 
     // ---------- Compact 260px Shared Panels (Used in BOTH Modernized & Classic Overlays) ----------
@@ -3241,6 +4731,9 @@ impl AudiaApp {
             .spacing(6)
             .into(),
             SpotifyAuthState::Connected { username } => {
+                if self.add_to_playlist_target.is_some() && self.ui_mode == UiMode::Modernized {
+                    return self.view_add_to_playlist_picker();
+                }
                 let rate_tag = if self.sp_snap.soloist_status == SoloistStatus::Ready {
                     format!("{} {}k", self.sp_snap.codec, self.sp_snap.bitrate_kbps)
                 } else {
@@ -3408,22 +4901,67 @@ impl AudiaApp {
                                     .duration_secs
                                     .map(fmt_mmss)
                                     .unwrap_or_else(|| "--:--".to_string());
-                                col = col.push(
+                                let sp_uri = match &tr.source {
+                                    TrackSource::RemoteUri {
+                                        provider: ProviderId::Spotify,
+                                        uri,
+                                    } if uri.starts_with("spotify:track:") => Some(uri.clone()),
+                                    _ => None,
+                                };
+                                let mut tr_row = row![
                                     button(
                                         row![
-                                            text(truncate_ascii(&tr.display_line(), 28))
-                                                .size(9)
+                                            text(truncate_ascii(&tr.display_line(), 20))
+                                                .size(8)
                                                 .width(Length::Fill),
-                                            text(dur).size(8).color(TEXT_MUTED),
+                                            text(dur).size(7).color(TEXT_MUTED),
                                         ]
-                                        .spacing(3)
+                                        .spacing(2)
                                         .align_y(Alignment::Center),
                                     )
                                     .width(Length::Fill)
-                                    .padding([2, 4])
+                                    .padding([2, 3])
                                     .style(row_style(false, i % 2 == 1))
                                     .on_press(Message::SpotifyPlayTrackFromList(i)),
-                                );
+                                ]
+                                .spacing(2)
+                                .align_y(Alignment::Center);
+
+                                if let Some(uri) = sp_uri {
+                                    let is_liked = self.sp_snap.liked_uris.contains(&uri);
+                                    tr_row = tr_row
+                                        .push(Self::with_tooltip(
+                                            button(text("+Q").size(6))
+                                                .padding([2, 3])
+                                                .style(keycap_style(false))
+                                                .on_press(Message::SpotifyAddToQueue(uri.clone())),
+                                            "Add to Spotify Queue",
+                                        ))
+                                        .push(Self::with_tooltip(
+                                            button(text(if is_liked { "<3" } else { "+" }).size(6))
+                                                .padding([2, 3])
+                                                .style(keycap_mint_style(is_liked))
+                                                .on_press(Message::SpotifyToggleLikeTrack(
+                                                    uri.clone(),
+                                                )),
+                                            if is_liked {
+                                                "Remove from Liked Songs"
+                                            } else {
+                                                "Save to Liked Songs"
+                                            },
+                                        ))
+                                        .push(Self::with_tooltip(
+                                            button(text("+PL").size(6))
+                                                .padding([2, 3])
+                                                .style(keycap_style(false))
+                                                .on_press(Message::SpotifyOpenAddToPlaylist {
+                                                    uri,
+                                                    label: tr.display_line(),
+                                                }),
+                                            "Add Track to Playlist",
+                                        ));
+                                }
+                                col = col.push(tr_row);
                             }
                         }
                         scrollable(col).height(Length::Fill).into()
@@ -4125,9 +5663,36 @@ impl AudiaApp {
         let scale_slider = slider(
             MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
             self.scale_percent,
-            Message::SetScalePercent,
+            Message::DragScalePercent,
         )
         .step(1u16)
+        .style(hw_slider_style)
+        .width(Length::Fill);
+
+        let pl_h_header = row![
+            text("PLAYLIST HEIGHT").size(8).color(AMBER),
+            space::horizontal(),
+            text(format!(
+                "{}px ({} rows)",
+                self.pl_height,
+                playlist_visible_rows(self.pl_height)
+            ))
+            .size(8)
+            .color(MINT),
+            button(text("145px").size(7))
+                .padding([1, 4])
+                .style(keycap_style(self.pl_height == PL_HEIGHT))
+                .on_press(Message::SetPlHeight(PL_HEIGHT)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let pl_h_slider = slider(
+            PL_MIN_HEIGHT..=PL_MAX_HEIGHT,
+            self.pl_height,
+            Message::DragPlHeight,
+        )
+        .step(1u32)
         .style(hw_slider_style)
         .width(Length::Fill);
 
@@ -4233,7 +5798,7 @@ impl AudiaApp {
                     .width(Length::Fill)
             )
             .width(Length::Fill)
-            .padding([2, 3])
+            .padding([2, 2])
             .style(keycap_style(self.normalize))
             .on_press(Message::ToggleNormalize),
             button(
@@ -4243,21 +5808,31 @@ impl AudiaApp {
                     .width(Length::Fill)
             )
             .width(Length::Fill)
-            .padding([2, 3])
+            .padding([2, 2])
             .style(keycap_style(self.autoplay))
             .on_press(Message::ToggleAutoplay),
             button(
+                text(if self.mono { "MONO" } else { "STEREO" })
+                    .size(7)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .padding([2, 2])
+            .style(keycap_mint_style(self.mono))
+            .on_press(Message::ToggleMono),
+            button(
                 text(if self.time_remaining {
-                    "TIME: REM"
+                    "REM"
                 } else {
-                    "TIME: ELAP"
+                    "ELAP"
                 })
                 .size(7)
                 .align_x(Alignment::Center)
                 .width(Length::Fill)
             )
             .width(Length::Fill)
-            .padding([2, 3])
+            .padding([2, 2])
             .style(keycap_style(self.time_remaining))
             .on_press(Message::ToggleTimeMode),
         ]
@@ -4296,6 +5871,10 @@ impl AudiaApp {
                 .padding(4)
                 .width(Length::Fill)
                 .style(lcd_well_style),
+                container(column![pl_h_header, pl_h_slider].spacing(3))
+                    .padding(4)
+                    .width(Length::Fill)
+                    .style(lcd_well_style),
                 container(
                     column![
                         text("TEXTURE FILTERING (SCALING)").size(8).color(AMBER),
@@ -4319,7 +5898,18 @@ impl AudiaApp {
                 .style(lcd_well_style),
                 container(
                     column![
-                        text("PLAYER MODE").size(8).color(AMBER),
+                        row![
+                            text("PLAYER MODE").size(8).color(AMBER).width(Length::Fill),
+                            Self::with_tooltip(
+                                button(text("RELOAD GUI").size(7))
+                                    .padding([1, 5])
+                                    .style(keycap_style(false))
+                                    .on_press(Message::HotSwapReload),
+                                "Reload Audia GUI without stopping Spotify Soloist audio (Ctrl+Shift+R)",
+                            ),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
                         mode_row,
                     ]
                     .spacing(3)
@@ -4348,18 +5938,42 @@ impl AudiaApp {
             iced::widget::image::FilterMethod::Nearest
         };
 
-        // Layer 0: Cached native 1x Winamp Classic skin image scaled by iced `scale_factor`
-        // using the user-selected Crisp (Nearest) or Smooth (Linear) texture filter.
+        // Layer 0: Cached native 1x Winamp Classic skin image (without marquee) scaled by
+        // iced `scale_factor` using the user-selected Crisp (Nearest) or Smooth (Linear) filter.
         let skin_layer: Element<'_, Message> = iced::widget::image(self.classic_frame.clone())
             .width(disp_w)
             .height(disp_h)
             .filter_method(filter)
             .into();
 
-        // Layer 1: Live 30fps VISCOLOR.TXT visualizer + interactive hit/drag/wheel canvas on top.
+        // Layer 1 (when not shaded): Fast 154x6 marquee strip layered at exact (111, 27).
+        let marquee_layer: Option<Element<'_, Message>> = if !self.shade_mode {
+            Some(
+                container(
+                    iced::widget::image(self.classic_marquee_frame.clone())
+                        .width(MARQUEE_WIDTH as f32)
+                        .height(MARQUEE_HEIGHT as f32)
+                        .filter_method(filter),
+                )
+                .padding(iced::Padding {
+                    top: MARQUEE_Y as f32,
+                    left: MARQUEE_X as f32,
+                    right: 0.0,
+                    bottom: 0.0,
+                })
+                .width(disp_w)
+                .height(disp_h)
+                .into(),
+            )
+        } else {
+            None
+        };
+
+        // Layer 2: Live 30fps VISCOLOR.TXT visualizer + interactive hit/drag/wheel/tooltip canvas.
         let vis_overlay: Element<'_, Message> = canvas(ClassicViewport {
             skin: Arc::clone(self.active_skin()),
             state: self.classic_state_cache.clone(),
+            scale_percent: self.scale_percent,
             bars,
             peaks,
             osc,
@@ -4369,10 +5983,11 @@ impl AudiaApp {
         .into();
 
         if self.classic_overlay == ClassicOverlay::None {
-            return stack![skin_layer, vis_overlay]
-                .width(disp_w)
-                .height(disp_h)
-                .into();
+            let mut layers = stack![skin_layer];
+            if let Some(ml) = marquee_layer {
+                layers = layers.push(ml);
+            }
+            return layers.push(vis_overlay).width(disp_w).height(disp_h).into();
         }
 
         // Overlay card stays right inside Classic Winamp mode (never switches to Modernized!)
@@ -4411,6 +6026,9 @@ impl AudiaApp {
         } else {
             "Sign in to Spotify"
         };
+
+        let cur_sp_track = self.current_spotify_track_uri().is_some();
+        let cur_liked = self.current_is_liked();
 
         let card_body: Element<'_, Message> = match self.classic_overlay {
             ClassicOverlay::Menu => column![
@@ -4476,6 +6094,156 @@ impl AudiaApp {
             ]
             .spacing(3)
             .into(),
+            ClassicOverlay::PlAdd => {
+                let like_btn_lbl = if cur_liked {
+                    "Remove Liked Song (<3)"
+                } else {
+                    "Save to Liked Songs (+)"
+                };
+                let mut like_btn = button(text(like_btn_lbl).size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_mint_style(cur_liked));
+                if cur_sp_track {
+                    like_btn = like_btn.on_press(Message::SpotifyToggleLikeCurrent);
+                }
+                let mut add_pl_btn = button(text("Add Current Track to Playlist...").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false));
+                if cur_sp_track {
+                    add_pl_btn = add_pl_btn.on_press(Message::SpotifyOpenAddCurrentToPlaylist);
+                }
+                column![
+                    text("PLAYLIST ADD").size(8).color(AMBER),
+                    button(text("Browse Spotify Library / Search").size(8))
+                        .width(Length::Fill)
+                        .padding([4, 6])
+                        .style(keycap_style(true))
+                        .on_press(Message::QuickStartSpotify),
+                    like_btn,
+                    add_pl_btn,
+                    button(text("Add Local Audio Files...").size(8))
+                        .width(Length::Fill)
+                        .padding([4, 6])
+                        .style(keycap_style(false))
+                        .on_press(Message::OpenAudioFiles),
+                    button(text("Add Local Folder...").size(8))
+                        .width(Length::Fill)
+                        .padding([4, 6])
+                        .style(keycap_style(false))
+                        .on_press(Message::OpenAudioFolder),
+                ]
+                .spacing(3)
+                .into()
+            }
+            ClassicOverlay::PlRem => {
+                let mut col = column![text("PLAYLIST REMOVE").size(8).color(AMBER)].spacing(3);
+                if cur_liked {
+                    col = col.push(
+                        button(text("Unlike Current Track").size(8))
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .style(keycap_style(true))
+                            .on_press(Message::SpotifyUnlikeCurrent),
+                    );
+                }
+                if self.sp_snap.active_playlist_id.is_some() && cur_sp_track {
+                    col = col.push(
+                        button(text("Remove from Active Playlist").size(8))
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .style(keycap_style(false))
+                            .on_press(Message::SpotifyRemoveCurrentFromActivePlaylist),
+                    );
+                }
+                col = col
+                    .push(
+                        button(text("Skip to Next Track").size(8))
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .style(keycap_style(false))
+                            .on_press(Message::NextTrack),
+                    )
+                    .push(
+                        button(text("Clear Local Queue").size(8))
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .style(keycap_style(false))
+                            .on_press(Message::ClearQueue),
+                    );
+                col.into()
+            }
+            ClassicOverlay::PlSel => column![
+                text("PLAYLIST VIEW / SELECT").size(8).color(AMBER),
+                button(text("Show Live Spotify Queue").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_mint_style(
+                        self.playlist_display_mode == PlaylistDisplayMode::LiveQueue
+                    ))
+                    .on_press(Message::SetPlaylistDisplayMode(
+                        PlaylistDisplayMode::LiveQueue
+                    )),
+                button(text("Show Current Track List").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(
+                        self.playlist_display_mode == PlaylistDisplayMode::TrackList
+                    ))
+                    .on_press(Message::SetPlaylistDisplayMode(
+                        PlaylistDisplayMode::TrackList
+                    )),
+                button(text("Open Liked Songs").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::SpotifyLoadLiked),
+                button(text("Open Recently Played").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::SpotifyLoadRecent),
+                button(text("Jump to Playing Track").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::JumpToPlayingTrack),
+            ]
+            .spacing(3)
+            .into(),
+            ClassicOverlay::PlMisc => column![
+                text("PLAYLIST MISC").size(8).color(AMBER),
+                button(text("Start Spotify Track Radio").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(true))
+                    .on_press(Message::SpotifyStartRadio),
+                button(text("Spotify Connect Devices").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::SpotifySelectView(SpotifyPanelView::Devices)),
+                button(text("Soloist Lossless Engine (ENG)").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::SpotifySelectView(SpotifyPanelView::Engine)),
+                button(text("Track Info / Details").size(8))
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(keycap_style(false))
+                    .on_press(Message::SetClassicOverlay(ClassicOverlay::TrackInfo)),
+            ]
+            .spacing(3)
+            .into(),
+            ClassicOverlay::AddToPlaylist => self.view_add_to_playlist_picker(),
+            ClassicOverlay::TrackInfo => container(self.view_track_info_panel())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(4)
+                .style(lcd_well_style)
+                .into(),
             ClassicOverlay::Spotify => self.view_spotify_panel(),
             ClassicOverlay::YouTube => self.view_youtube_panel(),
             ClassicOverlay::Skins => self.view_skins_panel(),
@@ -4483,10 +6251,14 @@ impl AudiaApp {
             ClassicOverlay::None => space::horizontal().into(),
         };
 
-        let card_height = if self.classic_overlay == ClassicOverlay::Menu {
-            Length::Shrink
-        } else {
-            Length::Fixed(256.0)
+        let card_height = match self.classic_overlay {
+            ClassicOverlay::Menu
+            | ClassicOverlay::PlAdd
+            | ClassicOverlay::PlRem
+            | ClassicOverlay::PlSel
+            | ClassicOverlay::PlMisc => Length::Shrink,
+            ClassicOverlay::TrackInfo | ClassicOverlay::AddToPlaylist => Length::Fixed(214.0),
+            _ => Length::Fixed(256.0),
         };
 
         let menu_card = container(column![nav_bar, card_body].spacing(4))
@@ -4518,11 +6290,88 @@ impl AudiaApp {
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
-        stack![skin_layer, vis_overlay, backdrop, centered_card]
+        let mut layers = stack![skin_layer];
+        if let Some(ml) = marquee_layer {
+            layers = layers.push(ml);
+        }
+        layers
+            .push(vis_overlay)
+            .push(backdrop)
+            .push(centered_card)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
+}
+
+fn classic_event_filter(
+    event: Event,
+    status: iced::event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    match &event {
+        Event::Window(
+            window::Event::CloseRequested
+            | window::Event::Focused
+            | window::Event::Unfocused
+            | window::Event::FileDropped(_),
+        ) => Some(Message::AppEvent(event, status)),
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            let cmd = modifiers.control() || modifiers.command();
+            let always_active = (cmd && modifiers.shift())
+                || (cmd && !modifiers.shift() && !modifiers.alt())
+                || matches!(key, Key::Named(Named::Escape));
+            if always_active || status == iced::event::Status::Ignored {
+                Some(Message::AppEvent(event, status))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn modern_event_filter(
+    event: Event,
+    status: iced::event::Status,
+    id: window::Id,
+) -> Option<Message> {
+    match &event {
+        Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+            Some(Message::AppEvent(event, status))
+        }
+        Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+            if status == iced::event::Status::Ignored {
+                Some(Message::AppEvent(event, status))
+            } else {
+                None
+            }
+        }
+        _ => classic_event_filter(event, status, id),
+    }
+}
+
+fn resolve_hotswap_exe_path_from(current_exe: &std::path::Path) -> PathBuf {
+    if let Some(dir) = current_exe.parent() {
+        let is_exe = current_exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let preferred = if cfg!(target_os = "windows") || is_exe {
+            dir.join("audia.exe")
+        } else {
+            dir.join("audia")
+        };
+        if preferred.is_file() {
+            return preferred;
+        }
+    }
+    current_exe.to_path_buf()
+}
+
+fn resolve_hotswap_exe_path() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    Some(resolve_hotswap_exe_path_from(&current))
 }
 
 fn truncate_ascii(s: &str, max_chars: usize) -> String {
@@ -4549,6 +6398,7 @@ fn fmt_mmss(total_secs: u32) -> String {
 
 fn initial_window_size(cli: &CliArgs) -> Size {
     let saved = AppSettings::load();
+    let pl_h = saved.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
     let mode = if cli.skin_path.is_some() {
         cli.force_mode.unwrap_or(UiMode::Classic)
     } else {
@@ -4556,11 +6406,13 @@ fn initial_window_size(cli: &CliArgs) -> Size {
     };
     match mode {
         UiMode::Modernized => {
-            let h = match (saved.classic_show_eq, saved.classic_show_pl) {
-                (true, true) => MODERN_FULL_H,
-                (true, false) | (false, true) => MODERN_MAIN_H + MODERN_EQ_H,
-                (false, false) => MODERN_MAIN_H + MODERN_TABS_H,
-            };
+            let mut h = MODERN_MAIN_H + MODERN_TABS_H + MODERN_GRIP_H;
+            if saved.classic_show_eq {
+                h += MODERN_EQ_H;
+            }
+            if saved.classic_show_pl {
+                h += pl_h as f32;
+            }
             Size::new(MODERN_WIDTH, h)
         }
         UiMode::Classic => {
@@ -4569,7 +6421,7 @@ fn initial_window_size(cli: &CliArgs) -> Size {
                 lh += EQ_HEIGHT;
             }
             if saved.classic_show_pl {
-                lh += PL_HEIGHT;
+                lh += pl_h;
             }
             Size::new(WINAMP_WIDTH as f32, lh as f32)
         }
@@ -4582,6 +6434,7 @@ fn main() -> iced::Result {
     if let Some(ms) = cli.exit_after_ms {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
+            win_taskbar::detach();
             if let Some(hook) = EXIT_SHUTDOWN_HOOK
                 .get()
                 .and_then(|m| m.lock().ok())
@@ -4594,14 +6447,60 @@ fn main() -> iced::Result {
     }
 
     iced::application(AudiaApp::boot, AudiaApp::update, AudiaApp::view)
-        .title("Audia")
+        .title(AudiaApp::title)
         .theme(Theme::Dark)
         .style(AudiaApp::app_style)
         .scale_factor(AudiaApp::scale_factor)
         .transparent(true)
         .decorations(false)
         .resizable(false)
+        .exit_on_close_request(false)
         .window_size(start_size)
         .subscription(AudiaApp::subscription)
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_hotswap_exe_prefers_sibling_audia_exe_when_present() {
+        let tmp = TempDirGuard::new("audia_hotswap_test");
+        let prev_exe = tmp.0.join("audia.prev.exe");
+        let fresh_exe = tmp.0.join("audia.exe");
+        fs::write(&prev_exe, b"old").expect("write prev");
+
+        // Without sibling audia.exe, falls back to current executable path
+        assert_eq!(resolve_hotswap_exe_path_from(&prev_exe), prev_exe);
+
+        // With sibling audia.exe present, prefers audia.exe for live hot-swap
+        fs::write(&fresh_exe, b"new").expect("write fresh");
+        assert_eq!(resolve_hotswap_exe_path_from(&prev_exe), fresh_exe);
+    }
 }

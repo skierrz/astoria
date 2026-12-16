@@ -145,6 +145,77 @@ pub fn keycap_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> bu
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeycapTone {
+    Off,
+    Mint,
+    Amber,
+}
+
+pub fn keycap_tone_style(
+    tone: KeycapTone,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_col, txt) = match (tone, status) {
+            (KeycapTone::Amber, button::Status::Pressed) => (KEYCAP_DOWN, AMBER, AMBER),
+            (KeycapTone::Mint, button::Status::Pressed) => (KEYCAP_DOWN, MINT, MINT),
+            (KeycapTone::Off, button::Status::Pressed) => (KEYCAP_DOWN, AMBER, AMBER),
+            (KeycapTone::Amber, button::Status::Hovered) => (KEYCAP_HOVER, AMBER, AMBER),
+            (KeycapTone::Mint, button::Status::Hovered) => (KEYCAP_HOVER, MINT, MINT),
+            (KeycapTone::Off, button::Status::Hovered) => {
+                (KEYCAP_HOVER, BORDER_STRONG, TEXT_PRIMARY)
+            }
+            (KeycapTone::Amber, _) => (Color::from_rgb(0.180, 0.160, 0.112), AMBER, AMBER),
+            (KeycapTone::Mint, _) => (Color::from_rgb(0.086, 0.165, 0.125), MINT, MINT),
+            (KeycapTone::Off, _) => (KEYCAP_BG, BORDER_SUBTLE, TEXT_PRIMARY),
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: txt,
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+pub fn keycap_mint_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, border_col, txt) = match status {
+            button::Status::Pressed => (KEYCAP_DOWN, MINT, MINT),
+            button::Status::Hovered => (
+                KEYCAP_HOVER,
+                if active { MINT } else { BORDER_STRONG },
+                if active { MINT } else { TEXT_PRIMARY },
+            ),
+            _ => (
+                if active {
+                    Color::from_rgb(0.086, 0.165, 0.125)
+                } else {
+                    KEYCAP_BG
+                },
+                if active { MINT } else { BORDER_SUBTLE },
+                if active { MINT } else { TEXT_PRIMARY },
+            ),
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: txt,
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 2.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
 pub fn tab_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = if active {
@@ -310,6 +381,7 @@ mod tests {
         ];
         for active in [false, true] {
             let keycap = keycap_style(active);
+            let keycap_mint = keycap_mint_style(active);
             let tab = tab_style(active);
             for status in statuses {
                 assert_eq!(
@@ -318,9 +390,24 @@ mod tests {
                     "keycap_style({active}) status={status:?} must have zero shadow"
                 );
                 assert_eq!(
+                    keycap_mint(&theme, status).shadow.color.a,
+                    0.0,
+                    "keycap_mint_style({active}) status={status:?} must have zero shadow"
+                );
+                assert_eq!(
                     tab(&theme, status).shadow.color.a,
                     0.0,
                     "tab_style({active}) status={status:?} must have zero shadow"
+                );
+            }
+        }
+        for tone in [KeycapTone::Off, KeycapTone::Mint, KeycapTone::Amber] {
+            let styled = keycap_tone_style(tone);
+            for status in statuses {
+                assert_eq!(
+                    styled(&theme, status).shadow.color.a,
+                    0.0,
+                    "keycap_tone_style({tone:?}) status={status:?} must have zero shadow"
                 );
             }
         }

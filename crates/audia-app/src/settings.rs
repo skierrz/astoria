@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use audia_providers::{is_wsz_path, QualityTier};
+use audia_wsz::{PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_SCALE_PERCENT: u16 = 50;
@@ -39,16 +40,21 @@ pub struct AppSettings {
     pub smooth_filter: bool,
     pub classic_show_eq: bool,
     pub classic_show_pl: bool,
+    /// Playlist window logical height (`PL_MIN_HEIGHT..=PL_MAX_HEIGHT`, default `PL_HEIGHT`).
+    pub pl_height: u32,
     pub time_remaining: bool,
     pub volume: f32,
     pub balance: f32,
+    pub mono: bool,
     pub normalize: bool,
     pub eq_enabled: bool,
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; 10],
     pub quality: QualityTier,
     pub shuffle: bool,
+    pub smart_shuffle: bool,
     pub repeat: bool,
+    pub repeat_track: bool,
     pub autoplay: bool,
 }
 
@@ -59,19 +65,23 @@ impl Default for AppSettings {
             active_skin_path: None,
             prefer_builtin_skin: false,
             scale_percent: DEFAULT_SCALE_PERCENT,
-            smooth_filter: false,
+            smooth_filter: true,
             classic_show_eq: true,
             classic_show_pl: true,
+            pl_height: PL_HEIGHT,
             time_remaining: false,
             volume: 0.80,
             balance: 0.0,
+            mono: false,
             normalize: true,
             eq_enabled: true,
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; 10],
             quality: QualityTier::Highest,
             shuffle: false,
+            smart_shuffle: false,
             repeat: false,
+            repeat_track: false,
             autoplay: true,
         }
     }
@@ -82,6 +92,7 @@ impl AppSettings {
         self.scale_percent = self
             .scale_percent
             .clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
+        self.pl_height = self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.balance = self.balance.clamp(-1.0, 1.0);
         self.eq_preamp_db = self.eq_preamp_db.clamp(-12.0, 12.0);
@@ -252,41 +263,59 @@ mod tests {
         let mut cfg = AppSettings::default();
         assert_eq!(cfg.ui_mode, UiMode::Classic);
         assert_eq!(cfg.scale_percent, 100);
-        assert!(!cfg.smooth_filter);
+        assert!(cfg.smooth_filter);
+        assert!(!cfg.mono);
+        assert_eq!(cfg.pl_height, PL_HEIGHT);
+        assert!(!cfg.repeat_track);
+        assert!(!cfg.smart_shuffle);
         assert_eq!(cfg.quality, QualityTier::Highest);
         assert!(cfg.normalize);
 
         cfg.ui_mode = UiMode::Modernized;
         cfg.scale_percent = 137;
-        cfg.smooth_filter = true;
+        cfg.smooth_filter = false;
+        cfg.mono = true;
+        cfg.pl_height = 280;
         cfg.volume = 0.65;
         cfg.balance = -0.25;
         cfg.eq_preamp_db = 3.5;
         cfg.eq_bands_db[0] = 6.0;
         cfg.shuffle = true;
+        cfg.smart_shuffle = true;
         cfg.repeat = true;
+        cfg.repeat_track = true;
         cfg.save_to(&path).expect("save settings");
 
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.ui_mode, UiMode::Modernized);
         assert_eq!(loaded.scale_percent, 137);
-        assert!(loaded.smooth_filter);
+        assert!(!loaded.smooth_filter);
+        assert!(loaded.mono);
+        assert_eq!(loaded.pl_height, 280);
         assert!((loaded.volume - 0.65).abs() < 1e-5);
         assert!((loaded.balance + 0.25).abs() < 1e-5);
         assert!((loaded.eq_preamp_db - 3.5).abs() < 1e-5);
         assert!((loaded.eq_bands_db[0] - 6.0).abs() < 1e-5);
         assert!(loaded.shuffle);
+        assert!(loaded.smart_shuffle);
         assert!(loaded.repeat);
+        assert!(loaded.repeat_track);
 
-        // Legacy classic_scale migration when scale_percent is absent
+        // Legacy JSON missing new fields gets clean serde defaults
         let legacy_path = dir.join("legacy.json");
         fs::write(&legacy_path, r#"{ "classic_scale": 2, "ui_mode": "classic" }"#)
             .expect("write legacy");
         let migrated = AppSettings::load_from(&legacy_path);
         assert_eq!(migrated.scale_percent, 200);
+        assert!(migrated.smooth_filter);
+        assert!(!migrated.mono);
+        assert_eq!(migrated.pl_height, PL_HEIGHT);
+        assert!(!migrated.repeat_track);
+        assert!(!migrated.smart_shuffle);
 
         let clamped_hi = AppSettings {
             scale_percent: 999,
+            pl_height: 999,
             volume: 2.5,
             balance: -3.0,
             eq_preamp_db: 25.0,
@@ -294,16 +323,19 @@ mod tests {
         }
         .sanitized();
         assert_eq!(clamped_hi.scale_percent, MAX_SCALE_PERCENT);
+        assert_eq!(clamped_hi.pl_height, PL_MAX_HEIGHT);
         assert_eq!(clamped_hi.volume, 1.0);
         assert_eq!(clamped_hi.balance, -1.0);
         assert_eq!(clamped_hi.eq_preamp_db, 12.0);
 
         let clamped_lo = AppSettings {
             scale_percent: 10,
+            pl_height: 12,
             ..AppSettings::default()
         }
         .sanitized();
         assert_eq!(clamped_lo.scale_percent, MIN_SCALE_PERCENT);
+        assert_eq!(clamped_lo.pl_height, PL_MIN_HEIGHT);
 
         let _ = fs::remove_dir_all(&dir);
     }
