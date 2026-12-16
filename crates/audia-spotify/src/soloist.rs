@@ -15,11 +15,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use audia_audio::PlayState;
-use audia_providers::QualityTier;
+use audia_providers::{ProviderId, QualityTier, Track, TrackSource};
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -32,6 +31,7 @@ pub fn open_soloist_docs() {
 pub const SOLOIST_EXIT_BUILD_EXPIRED: i32 = 10;
 pub const WS_ADDR_FILE: &str = "ws.addr";
 pub const WS_PORT_FILE: &str = "ws.port";
+pub const SOLOIST_PID_FILE: &str = "soloist.pid";
 
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BINARY_BYTES: usize = 96 * 1024 * 1024;
@@ -78,6 +78,36 @@ pub struct SoloistTrackMeta {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SoloistQueueEntry {
+    pub uid: String,
+    pub source: String,
+    pub track: SoloistTrackMeta,
+}
+
+impl SoloistQueueEntry {
+    pub fn to_track(&self) -> Track {
+        let duration_secs = if self.track.duration_secs.is_finite() && self.track.duration_secs > 0.0
+        {
+            Some(self.track.duration_secs.round() as u32)
+        } else {
+            None
+        };
+        Track {
+            id: self.track.uri.clone(),
+            title: self.track.title.clone(),
+            artist: self.track.artist.clone(),
+            album: self.track.album.clone(),
+            duration_secs,
+            provider: ProviderId::Spotify,
+            source: TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri: self.track.uri.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SoloistPosition {
     pub position_ms: u64,
     pub timestamp_ms: u64,
@@ -119,6 +149,7 @@ pub enum SoloistEvent {
         volume_pct: Option<u8>,
         is_active: Option<bool>,
         shuffle: Option<bool>,
+        smart_shuffle: Option<bool>,
         repeat_context: Option<bool>,
         repeat_track: Option<bool>,
     },
@@ -132,15 +163,20 @@ pub enum SoloistEvent {
     },
     OptionsChanged {
         shuffle: bool,
+        smart_shuffle: Option<bool>,
         repeat_context: bool,
         repeat_track: bool,
+    },
+    QueueChanged {
+        previous: Vec<SoloistQueueEntry>,
+        upcoming: Vec<SoloistQueueEntry>,
     },
     CommandResult(String),
     Error(String),
     Unknown(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SoloistWsCmd {
     Activate,
     Play { uri: Option<String> },
@@ -155,6 +191,25 @@ pub enum SoloistWsCmd {
     AddToQueue(String),
     GetState,
     GetAuthState,
+    GetQueue,
+}
+
+/// Returns the ordered Soloist WebSocket commands for 3-state Repeat (Off / Context / Track).
+/// Track repeat sends only `SetRepeatTrack(true)` so Soloist does not clear track repeat.
+pub fn repeat_commands_for_soloist(context: bool, track: bool) -> Vec<SoloistWsCmd> {
+    if track {
+        vec![SoloistWsCmd::SetRepeatTrack(true)]
+    } else if context {
+        vec![
+            SoloistWsCmd::SetRepeatTrack(false),
+            SoloistWsCmd::SetRepeatContext(true),
+        ]
+    } else {
+        vec![
+            SoloistWsCmd::SetRepeatTrack(false),
+            SoloistWsCmd::SetRepeatContext(false),
+        ]
+    }
 }
 
 pub fn soloist_root_dir() -> PathBuf {
@@ -634,6 +689,7 @@ pub fn build_command_json(cmd: &SoloistWsCmd) -> String {
         }
         SoloistWsCmd::GetState => json!({ "type": "command", "command": "get_state" }),
         SoloistWsCmd::GetAuthState => json!({ "type": "command", "command": "get_auth_state" }),
+        SoloistWsCmd::GetQueue => json!({ "type": "command", "command": "get_queue" }),
     };
     val.to_string()
 }
@@ -659,6 +715,7 @@ fn parse_entity_track(item: &Value) -> Option<SoloistTrackMeta> {
     let title = non_empty_str(dec.pointer("/identity/name"))
         .or_else(|| non_empty_str(dec.pointer("/identity/title")))
         .or_else(|| non_empty_str(item.get("name")))
+        .or_else(|| non_empty_str(item.get("title")))
         .unwrap_or_else(|| "Spotify Track".to_string());
 
     let mut artists = Vec::new();
@@ -670,15 +727,34 @@ fn parse_entity_track(item: &Value) -> Option<SoloistTrackMeta> {
             }
         }
     }
+    if artists.is_empty() {
+        if let Some(arr) = item.get("artists").and_then(|v| v.as_array()) {
+            for creator in arr {
+                let target = creator.get("entity").unwrap_or(creator);
+                if let Some(name) = entity_display_name(target) {
+                    artists.push(name);
+                }
+            }
+        } else if let Some(a) = non_empty_str(item.get("artist")) {
+            artists.push(a);
+        }
+    }
     let artist = artists.join(", ");
 
     let album = dec
         .get("parent")
         .and_then(|p| entity_display_name(p.get("entity").unwrap_or(p)))
+        .or_else(|| {
+            item.get("album").and_then(|a| {
+                non_empty_str(Some(a))
+                    .or_else(|| entity_display_name(a.get("entity").unwrap_or(a)))
+            })
+        })
         .unwrap_or_default();
 
     let duration_secs = dec
         .pointer("/playback/duration_ms")
+        .or_else(|| item.get("duration_ms"))
         .and_then(|v| v.as_f64())
         .map(|ms| (ms / 1000.0).max(0.0))
         .unwrap_or(0.0);
@@ -690,6 +766,46 @@ fn parse_entity_track(item: &Value) -> Option<SoloistTrackMeta> {
         album,
         duration_secs,
     })
+}
+
+fn parse_queue_entries(val: Option<&Value>) -> Vec<SoloistQueueEntry> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if entry.is_null() {
+            continue;
+        }
+        let Some(track) = entry
+            .get("item")
+            .filter(|v| !v.is_null())
+            .and_then(parse_entity_track)
+        else {
+            continue;
+        };
+        if track.uri == "spotify:delimiter" {
+            continue;
+        }
+        let uid = non_empty_str(entry.get("uid")).unwrap_or_default();
+        let source = non_empty_str(entry.get("source"))
+            .unwrap_or_else(|| "context".to_string());
+        out.push(SoloistQueueEntry { uid, source, track });
+    }
+    out
+}
+
+fn parse_smart_shuffle(opts: Option<&Value>) -> Option<bool> {
+    let raw = opts
+        .and_then(|o| o.pointer("/modes/context_enhancement"))
+        .and_then(|v| v.as_str())?;
+    if raw.eq_ignore_ascii_case("RECOMMENDATION") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("NONE") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn parse_u64_or_f64(v: &Value) -> Option<u64> {
@@ -767,6 +883,7 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
             let is_active = val.get("is_active").and_then(|v| v.as_bool());
             let opts = val.get("options");
             let shuffle = opts.and_then(|o| o.get("shuffle")).and_then(|v| v.as_bool());
+            let smart_shuffle = parse_smart_shuffle(opts);
             let (repeat_context, repeat_track) =
                 parse_repeat_mode(opts.and_then(|o| o.get("repeat")));
 
@@ -778,6 +895,7 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
                 volume_pct,
                 is_active,
                 shuffle,
+                smart_shuffle,
                 repeat_context,
                 repeat_track,
             }
@@ -816,13 +934,19 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
                 .get("shuffle")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let smart_shuffle = parse_smart_shuffle(Some(opts));
             let (rc, rt) = parse_repeat_mode(opts.get("repeat"));
             SoloistEvent::OptionsChanged {
                 shuffle,
+                smart_shuffle,
                 repeat_context: rc.unwrap_or(false),
                 repeat_track: rt.unwrap_or(false),
             }
         }
+        "queue_changed" => SoloistEvent::QueueChanged {
+            previous: parse_queue_entries(val.get("previous")),
+            upcoming: parse_queue_entries(val.get("upcoming")),
+        },
         "command_result" => SoloistEvent::CommandResult(
             val.get("command")
                 .and_then(|v| v.as_str())
@@ -857,6 +981,79 @@ pub fn read_ws_endpoint(data_dir: &Path) -> Option<(String, u16)> {
     Some((addr, port))
 }
 
+pub fn write_soloist_pid(data_dir: &Path, pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("Soloist PID cannot be zero.".to_string());
+    }
+    fs::create_dir_all(data_dir).map_err(|e| format!("create soloist data dir: {e}"))?;
+    let path = data_dir.join(SOLOIST_PID_FILE);
+    let tmp = path.with_extension("tmp");
+    let body = format!("{pid}\n");
+    fs::write(&tmp, &body).map_err(|e| format!("write temp soloist pid: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &body).map_err(|e| format!("write soloist pid: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+pub fn read_soloist_pid(data_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(data_dir.join(SOLOIST_PID_FILE)).ok()?;
+    let pid: u32 = raw.trim().parse().ok()?;
+    if pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+fn terminate_attached_soloist_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args([
+                "/FI",
+                "IMAGENAME eq soloist.exe",
+                "/PID",
+                &pid.to_string(),
+                "/F",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let is_soloist = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("soloist")
+            })
+            .unwrap_or(false);
+        if is_soloist {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SoloistDriverMsg {
     Event(SoloistEvent),
@@ -865,22 +1062,26 @@ pub enum SoloistDriverMsg {
     ProcessExited(Option<i32>),
 }
 
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+struct KillChildOnDrop(Option<Child>);
 
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
+impl KillChildOnDrop {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
     }
 
-    fn disarm(&mut self) -> tokio::task::JoinHandle<()> {
-        self.0.take().expect("task handle already taken")
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("soloist child already taken")
+    }
+
+    fn disarm(&mut self) -> Child {
+        self.0.take().expect("soloist child already taken")
     }
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for KillChildOnDrop {
     fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            h.abort();
+        if let Some(ref mut child) = self.0 {
+            let _ = child.start_kill();
         }
     }
 }
@@ -888,23 +1089,73 @@ impl Drop for AbortOnDrop {
 /// Running, supervised Spotify Soloist child process + WebSocket connection handle.
 pub struct RunningSoloist {
     cmd_tx: UnboundedSender<SoloistWsCmd>,
-    child: Child,
+    child: Option<Child>,
+    pid: Option<u32>,
     ws_task: tokio::task::JoinHandle<()>,
-    stdout_task: tokio::task::JoinHandle<()>,
     exited: bool,
+    keep_alive_on_drop: bool,
+    attached: bool,
 }
 
 impl Drop for RunningSoloist {
     fn drop(&mut self) {
         self.ws_task.abort();
-        self.stdout_task.abort();
-        if !self.exited {
-            let _ = self.child.start_kill();
+        if self.keep_alive_on_drop || self.exited {
+            return;
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.start_kill();
+        } else if let Some(pid) = self.pid {
+            terminate_attached_soloist_pid(pid);
         }
     }
 }
 
 impl RunningSoloist {
+    /// Probes `soloist_data_dir()` for an already-running Soloist WebSocket endpoint and attaches
+    /// directly without restarting playback (used for zero-interruption hot-swap).
+    pub async fn try_attach_existing(
+        event_tx: UnboundedSender<SoloistDriverMsg>,
+    ) -> Option<Self> {
+        Self::try_attach_existing_in_dir(&soloist_data_dir(), event_tx).await
+    }
+
+    pub async fn try_attach_existing_in_dir(
+        data_dir: &Path,
+        event_tx: UnboundedSender<SoloistDriverMsg>,
+    ) -> Option<Self> {
+        let (addr, port) = read_ws_endpoint(data_dir)?;
+        let connect_addr = if addr.contains(':') {
+            format!("[{addr}]:{port}")
+        } else {
+            format!("{addr}:{port}")
+        };
+        let probe = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(&connect_addr),
+        )
+        .await;
+        let Ok(Ok(stream)) = probe else {
+            return None;
+        };
+        drop(stream);
+
+        let pid = read_soloist_pid(data_dir);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let ws_url = format!("ws://{connect_addr}/");
+        let ws_task = tokio::spawn(run_ws_loop(ws_url, cmd_rx, event_tx));
+
+        Some(Self {
+            cmd_tx,
+            child: None,
+            pid,
+            ws_task,
+            exited: false,
+            keep_alive_on_drop: false,
+            attached: true,
+        })
+    }
+
     pub async fn spawn(
         binary: &Path,
         api_key: &str,
@@ -951,9 +1202,10 @@ impl RunningSoloist {
         // Write official audio quality (5 = Lossless 24-bit/44.1 kHz FLAC) & normalization prefs
         write_audio_prefs(&data_dir, quality, normalize)?;
 
-        // Remove stale endpoint files before spawning so we only connect to the freshly bound port
+        // Remove stale endpoint & PID files before spawning so we only connect to the freshly bound port
         let _ = fs::remove_file(data_dir.join(WS_ADDR_FILE));
         let _ = fs::remove_file(data_dir.join(WS_PORT_FILE));
+        let _ = fs::remove_file(data_dir.join(SOLOIST_PID_FILE));
 
         let mut proc_cmd = Command::new(binary);
         proc_cmd
@@ -972,9 +1224,9 @@ impl RunningSoloist {
             .arg("--ws")
             .arg("127.0.0.1:0")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
 
         // Suppress Windows console popup (`CREATE_NO_WINDOW`)
         #[cfg(target_os = "windows")]
@@ -983,41 +1235,24 @@ impl RunningSoloist {
             proc_cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = proc_cmd
+        let child = proc_cmd
             .spawn()
             .map_err(|e| format!("Failed to start Spotify Soloist: {e}"))?;
-
-        // Drain stdout and stderr silently so pipes never block (and never log the API key).
-        let stdout_opt = child.stdout.take();
-        let stderr_opt = child.stderr.take();
-        let mut stdout_guard = AbortOnDrop::new(tokio::spawn(async move {
-            let drain_out = async move {
-                if let Some(out) = stdout_opt {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(_)) = lines.next_line().await {}
-                }
-            };
-            let drain_err = async move {
-                if let Some(err) = stderr_opt {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(_)) = lines.next_line().await {}
-                }
-            };
-            tokio::join!(drain_out, drain_err);
-        }));
+        let mut child_guard = KillChildOnDrop::new(child);
 
         // Poll up to 15s for Soloist to publish ws.addr + ws.port (or exit early with an error)
         let deadline = Instant::now() + Duration::from_secs(15);
         let endpoint = loop {
             if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
-                drop(stdout_guard);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child_guard.as_mut().kill().await;
+                let _ = child_guard.as_mut().wait().await;
                 let _ = fs::remove_file(data_dir.join(WS_ADDR_FILE));
                 let _ = fs::remove_file(data_dir.join(WS_PORT_FILE));
+                let _ = fs::remove_file(data_dir.join(SOLOIST_PID_FILE));
                 return Err("Soloist start cancelled.".to_string());
             }
-            if let Some(status) = child
+            if let Some(status) = child_guard
+                .as_mut()
                 .try_wait()
                 .map_err(|e| format!("check Soloist status: {e}"))?
             {
@@ -1034,11 +1269,11 @@ impl RunningSoloist {
                 break ep;
             }
             if Instant::now() >= deadline {
-                drop(stdout_guard);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child_guard.as_mut().kill().await;
+                let _ = child_guard.as_mut().wait().await;
                 let _ = fs::remove_file(data_dir.join(WS_ADDR_FILE));
                 let _ = fs::remove_file(data_dir.join(WS_PORT_FILE));
+                let _ = fs::remove_file(data_dir.join(SOLOIST_PID_FILE));
                 return Err("Timed out waiting for Spotify Soloist WebSocket port.".to_string());
             }
             tokio::select! {
@@ -1054,15 +1289,21 @@ impl RunningSoloist {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    drop(stdout_guard);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = child_guard.as_mut().kill().await;
+                    let _ = child_guard.as_mut().wait().await;
                     let _ = fs::remove_file(data_dir.join(WS_ADDR_FILE));
                     let _ = fs::remove_file(data_dir.join(WS_PORT_FILE));
+                    let _ = fs::remove_file(data_dir.join(SOLOIST_PID_FILE));
                     return Err("Soloist start cancelled.".to_string());
                 }
             }
         };
+
+        let child = child_guard.disarm();
+        let pid = child.id();
+        if let Some(p) = pid {
+            let _ = write_soloist_pid(&data_dir, p);
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let ws_url = if endpoint.0.contains(':') {
@@ -1071,16 +1312,29 @@ impl RunningSoloist {
             format!("ws://{}:{}/", endpoint.0, endpoint.1)
         };
 
-        let stdout_task = stdout_guard.disarm();
         let ws_task = tokio::spawn(run_ws_loop(ws_url, cmd_rx, event_tx));
 
         Ok(Self {
             cmd_tx,
-            child,
+            child: Some(child),
+            pid,
             ws_task,
-            stdout_task,
             exited: false,
+            keep_alive_on_drop: false,
+            attached: false,
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        if self.exited {
+            None
+        } else {
+            self.child.as_ref().and_then(|c| c.id()).or(self.pid)
+        }
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.attached
     }
 
     pub fn send(&self, cmd: SoloistWsCmd) {
@@ -1088,7 +1342,8 @@ impl RunningSoloist {
     }
 
     pub fn try_check_exited(&mut self) -> Option<Option<i32>> {
-        match self.child.try_wait() {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
             Ok(Some(status)) => {
                 self.exited = true;
                 Some(status.code())
@@ -1098,7 +1353,8 @@ impl RunningSoloist {
     }
 
     pub async fn wait_exit(&mut self) -> Option<i32> {
-        match self.child.wait().await {
+        let child = self.child.as_mut()?;
+        match child.wait().await {
             Ok(status) => {
                 self.exited = true;
                 status.code()
@@ -1107,17 +1363,30 @@ impl RunningSoloist {
         }
     }
 
-    pub async fn shutdown(mut self) {
+    /// Detaches from the running Soloist process without killing it or deleting `ws.addr`,
+    /// `ws.port`, or `soloist.pid`, allowing a newly launched Audia process to re-attach cleanly.
+    pub fn detach_keep_running(mut self) {
+        self.keep_alive_on_drop = true;
         self.ws_task.abort();
-        self.stdout_task.abort();
+    }
+
+    pub async fn shutdown(mut self) {
+        self.keep_alive_on_drop = false;
+        self.ws_task.abort();
         if !self.exited {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            if let Some(ref mut child) = self.child {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            } else if let Some(pid) = self.pid {
+                let _ = tokio::task::spawn_blocking(move || terminate_attached_soloist_pid(pid))
+                    .await;
+            }
             self.exited = true;
         }
         let data_dir = soloist_data_dir();
         let _ = fs::remove_file(data_dir.join(WS_ADDR_FILE));
         let _ = fs::remove_file(data_dir.join(WS_PORT_FILE));
+        let _ = fs::remove_file(data_dir.join(SOLOIST_PID_FILE));
     }
 }
 
@@ -1153,12 +1422,15 @@ async fn run_ws_loop(
     let _ = event_tx.send(SoloistDriverMsg::Connected);
     let (mut write, mut read) = ws_stream.split();
 
-    // Immediately query auth & playback state upon connection
+    // Immediately query auth, playback state, and live queue upon connection
     let _ = write
         .send(WsMessage::Text(build_command_json(&SoloistWsCmd::GetAuthState).into()))
         .await;
     let _ = write
         .send(WsMessage::Text(build_command_json(&SoloistWsCmd::GetState).into()))
+        .await;
+    let _ = write
+        .send(WsMessage::Text(build_command_json(&SoloistWsCmd::GetQueue).into()))
         .await;
 
     loop {
@@ -1177,7 +1449,25 @@ async fn run_ws_loop(
                 match maybe_msg {
                     Some(Ok(WsMessage::Text(txt))) => {
                         if let Ok(ev) = parse_event_json(txt.as_str()) {
+                            let refresh_queue = matches!(
+                                ev,
+                                SoloistEvent::TrackChanged { .. }
+                                    | SoloistEvent::OptionsChanged { .. }
+                            ) || matches!(
+                                &ev,
+                                SoloistEvent::CommandResult(cmd)
+                                    if cmd == "add_to_queue" || cmd == "set_shuffle"
+                            );
                             let _ = event_tx.send(SoloistDriverMsg::Event(ev));
+                            if refresh_queue {
+                                let q_payload = build_command_json(&SoloistWsCmd::GetQueue);
+                                if write.send(WsMessage::Text(q_payload.into())).await.is_err() {
+                                    let _ = event_tx.send(SoloistDriverMsg::Disconnected(
+                                        "Soloist WebSocket write closed.".to_string(),
+                                    ));
+                                    break;
+                                }
+                            }
                         }
                     }
                     Some(Ok(WsMessage::Ping(data))) => {

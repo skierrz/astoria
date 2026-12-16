@@ -38,6 +38,8 @@ struct ApiPlaylistItem {
     owner: Option<ApiOwner>,
     #[serde(default)]
     tracks: Option<ApiTracksMeta>,
+    #[serde(default)]
+    collaborative: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -232,11 +234,14 @@ pub fn parse_playlists_json(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Spotify".to_string());
             let track_count = p.tracks.and_then(|t| t.total).unwrap_or(0);
+            let collaborative = p.collaborative.unwrap_or(false);
             Some(SpotifyPlaylistSummary {
                 id,
                 name,
                 owner,
                 track_count,
+                collaborative,
+                can_edit: collaborative,
             })
         })
         .collect();

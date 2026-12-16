@@ -13,15 +13,20 @@ use audia_spotify::oauth::{
 use audia_spotify::soloist::{
     build_command_json, extract_soloist_from_tar_bytes, extract_soloist_from_zip_bytes,
     official_cdn_asset_for, parse_event_json, quality_tier_to_soloist_enum,
-    quality_tier_to_soloist_telemetry, read_ws_endpoint, validate_binary_magic, write_audio_prefs,
-    SoloistEvent, SoloistStatus, SoloistWsCmd, WS_ADDR_FILE, WS_PORT_FILE,
+    quality_tier_to_soloist_telemetry, read_soloist_pid, read_ws_endpoint,
+    repeat_commands_for_soloist, validate_binary_magic, write_audio_prefs, write_soloist_pid,
+    RunningSoloist, SoloistEvent, SoloistStatus, SoloistWsCmd, SOLOIST_PID_FILE, WS_ADDR_FILE,
+    WS_PORT_FILE,
 };
 use audia_spotify::{
-    encode_query_component, extract_radio_track_uris, extract_spotify_uris,
-    parse_connect_cluster_json, parse_devices_json, parse_playlists_json, parse_retry_after_secs,
-    parse_search_tracks_json, parse_track_wrapper_page_json, quality_to_bitrate_kbps,
+    apply_shuffle_mode_to_snapshot, build_playlist_add_changes, build_playlist_remove_changes,
+    encode_collection_write_request, encode_query_component, extract_radio_track_uris,
+    extract_spotify_uris, normalize_playlist_id, parse_connect_cluster_json, parse_devices_json,
+    parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
+    parse_track_wrapper_page_json, quality_to_bitrate_kbps, resolve_soloist_playback_state,
     SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
 };
+use librespot_protocol::playlist4_external::op as playlist_op;
 
 #[test]
 fn quality_tier_maps_to_expected_spotify_vorbis_bitrates() {
@@ -293,11 +298,19 @@ fn retry_after_and_radio_uri_extraction_helpers() {
 
     let snap = SpotifySnapshot::default();
     assert_eq!(snap.auth, SpotifyAuthState::SignedOut);
+    assert_eq!(snap.owner_username, None);
+    assert_eq!(snap.active_playlist_id, None);
+    assert!(snap.liked_uris.is_empty());
     assert!(snap.autoplay_enabled);
     assert!(snap.devices.is_empty());
     assert!(!snap.shuffle);
+    assert!(!snap.smart_shuffle);
     assert!(!snap.repeat_context);
     assert!(!snap.repeat_track);
+    assert_eq!(snap.soloist_pid, None);
+    assert!(snap.queue_previous.is_empty());
+    assert!(snap.queue_upcoming.is_empty());
+    assert!(snap.queue_upcoming_sources.is_empty());
 }
 
 #[test]
@@ -660,6 +673,7 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
             volume_pct,
             is_active,
             shuffle,
+            smart_shuffle,
             repeat_context,
             repeat_track,
         } => {
@@ -675,6 +689,7 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
             assert_eq!(volume_pct, Some(85));
             assert_eq!(is_active, Some(true));
             assert_eq!(shuffle, Some(true));
+            assert_eq!(smart_shuffle, None);
             assert_eq!(repeat_context, Some(true));
             assert_eq!(repeat_track, Some(false));
         }
@@ -694,6 +709,7 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
             .unwrap(),
         SoloistEvent::OptionsChanged {
             shuffle: false,
+            smart_shuffle: None,
             repeat_context: false,
             repeat_track: true,
         }
@@ -716,4 +732,484 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
         other => panic!("unexpected event: {other:?}"),
     }
     assert!(parse_event_json("{bad json").is_err());
+}
+
+#[test]
+fn soloist_queue_changed_and_get_queue_and_add_to_queue_protocol() {
+    let get_q_json = build_command_json(&SoloistWsCmd::GetQueue);
+    let parsed_get_q: serde_json::Value = serde_json::from_str(&get_q_json).unwrap();
+    assert_eq!(parsed_get_q["type"], "command");
+    assert_eq!(parsed_get_q["command"], "get_queue");
+
+    let add_q_json = build_command_json(&SoloistWsCmd::AddToQueue(
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+    ));
+    let parsed_add_q: serde_json::Value = serde_json::from_str(&add_q_json).unwrap();
+    assert_eq!(parsed_add_q["type"], "command");
+    assert_eq!(parsed_add_q["command"], "add_to_queue");
+    assert_eq!(parsed_add_q["uri"], "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
+
+    let queue_ev = parse_event_json(
+        r#"{
+            "type": "queue_changed",
+            "previous": [
+                null,
+                { "uid": "bad", "source": "context", "item": null },
+                {
+                    "uid": "prev-1",
+                    "source": "context",
+                    "item": {
+                        "uri": "spotify:track:prev111",
+                        "decorations": {
+                            "identity": { "name": "Previous Song" },
+                            "creators": [{ "entity": { "identity": { "name": "Prev Artist" } } }],
+                            "parent": { "entity": { "identity": { "name": "Prev Album" } } },
+                            "playback": { "duration_ms": 185400 }
+                        }
+                    }
+                }
+            ],
+            "upcoming": [
+                {
+                    "uid": "up-1",
+                    "source": "queue",
+                    "item": {
+                        "uri": "spotify:track:up111",
+                        "decorations": {
+                            "identity": { "name": "Queued Track" },
+                            "creators": [{ "entity": { "name": "Manual Queue Artist" } }],
+                            "parent": { "entity": { "name": "Queue Album" } },
+                            "playback": { "duration_ms": 210000 }
+                        }
+                    }
+                },
+                {
+                    "uid": "delim",
+                    "source": "context",
+                    "item": { "uri": "spotify:delimiter" }
+                },
+                {
+                    "uid": "up-2",
+                    "source": "context",
+                    "item": {
+                        "uri": "spotify:track:up222",
+                        "decorations": {
+                            "identity": { "name": "Context Track" },
+                            "creators": [{ "entity": { "identity": { "name": "Band" } } }],
+                            "playback": { "duration_ms": 150000 }
+                        }
+                    }
+                },
+                {
+                    "uid": "up-3",
+                    "source": "autoplay",
+                    "item": {
+                        "uri": "spotify:track:up333",
+                        "name": "Autoplay Rec"
+                    }
+                }
+            ]
+        }"#,
+    )
+    .expect("parse queue_changed");
+
+    match queue_ev {
+        SoloistEvent::QueueChanged { previous, upcoming } => {
+            assert_eq!(previous.len(), 1);
+            assert_eq!(previous[0].uid, "prev-1");
+            assert_eq!(previous[0].source, "context");
+            let prev_tr = previous[0].to_track();
+            assert_eq!(prev_tr.id, "spotify:track:prev111");
+            assert_eq!(prev_tr.title, "Previous Song");
+            assert_eq!(prev_tr.artist, "Prev Artist");
+            assert_eq!(prev_tr.album, "Prev Album");
+            assert_eq!(prev_tr.duration_secs, Some(185));
+            assert_eq!(prev_tr.provider, ProviderId::Spotify);
+
+            assert_eq!(upcoming.len(), 3);
+            assert_eq!(upcoming[0].source, "queue");
+            assert_eq!(upcoming[1].source, "context");
+            assert_eq!(upcoming[2].source, "autoplay");
+            let up0 = upcoming[0].to_track();
+            assert_eq!(up0.title, "Queued Track");
+            assert_eq!(up0.duration_secs, Some(210));
+            assert!(matches!(
+                up0.source,
+                TrackSource::RemoteUri {
+                    provider: ProviderId::Spotify,
+                    ref uri
+                } if uri == "spotify:track:up111"
+            ));
+            let up2 = upcoming[2].to_track();
+            assert_eq!(up2.title, "Autoplay Rec");
+            assert_eq!(up2.duration_secs, None);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Missing or null previous/upcoming arrays still parse cleanly to empty vecs
+    assert_eq!(
+        parse_event_json(r#"{"type":"queue_changed","previous":null}"#).unwrap(),
+        SoloistEvent::QueueChanged {
+            previous: Vec::new(),
+            upcoming: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn soloist_smart_shuffle_context_enhancement_and_three_state_repeat() {
+    // PlaybackState with Smart Shuffle RECOMMENDATION
+    match parse_event_json(
+        r#"{
+            "type": "playback_state",
+            "status": "playing",
+            "options": {
+                "shuffle": true,
+                "repeat": "off",
+                "modes": { "context_enhancement": "RECOMMENDATION" }
+            }
+        }"#,
+    )
+    .unwrap()
+    {
+        SoloistEvent::PlaybackState {
+            shuffle,
+            smart_shuffle,
+            repeat_context,
+            repeat_track,
+            ..
+        } => {
+            assert_eq!(shuffle, Some(true));
+            assert_eq!(smart_shuffle, Some(true));
+            assert_eq!(repeat_context, Some(false));
+            assert_eq!(repeat_track, Some(false));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // PlaybackState with explicit NONE enhancement
+    match parse_event_json(
+        r#"{
+            "type": "playback_state",
+            "status": "paused",
+            "options": {
+                "shuffle": true,
+                "repeat": "context",
+                "modes": { "context_enhancement": "NONE" }
+            }
+        }"#,
+    )
+    .unwrap()
+    {
+        SoloistEvent::PlaybackState {
+            shuffle,
+            smart_shuffle,
+            ..
+        } => {
+            assert_eq!(shuffle, Some(true));
+            assert_eq!(smart_shuffle, Some(false));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // OptionsChanged with RECOMMENDATION vs NONE
+    assert_eq!(
+        parse_event_json(
+            r#"{"type":"options_changed","options":{"shuffle":true,"repeat":"off","modes":{"context_enhancement":"RECOMMENDATION"}}}"#
+        )
+        .unwrap(),
+        SoloistEvent::OptionsChanged {
+            shuffle: true,
+            smart_shuffle: Some(true),
+            repeat_context: false,
+            repeat_track: false,
+        }
+    );
+    assert_eq!(
+        parse_event_json(
+            r#"{"type":"options_changed","options":{"shuffle":true,"repeat":"context","modes":{"context_enhancement":"NONE"}}}"#
+        )
+        .unwrap(),
+        SoloistEvent::OptionsChanged {
+            shuffle: true,
+            smart_shuffle: Some(false),
+            repeat_context: true,
+            repeat_track: false,
+        }
+    );
+
+    // 3-state Repeat command ordering for Soloist
+    // Track repeat must NOT send SetRepeatContext(false) after SetRepeatTrack(true)
+    assert_eq!(
+        repeat_commands_for_soloist(false, true),
+        vec![SoloistWsCmd::SetRepeatTrack(true)]
+    );
+    assert_eq!(
+        repeat_commands_for_soloist(true, true),
+        vec![SoloistWsCmd::SetRepeatTrack(true)]
+    );
+    assert_eq!(
+        repeat_commands_for_soloist(true, false),
+        vec![
+            SoloistWsCmd::SetRepeatTrack(false),
+            SoloistWsCmd::SetRepeatContext(true),
+        ]
+    );
+    assert_eq!(
+        repeat_commands_for_soloist(false, false),
+        vec![
+            SoloistWsCmd::SetRepeatTrack(false),
+            SoloistWsCmd::SetRepeatContext(false),
+        ]
+    );
+
+    let rt_json: serde_json::Value =
+        serde_json::from_str(&build_command_json(&SoloistWsCmd::SetRepeatTrack(true))).unwrap();
+    assert_eq!(rt_json["command"], "set_repeat_track");
+    assert_eq!(rt_json["enabled"], true);
+    let rc_json: serde_json::Value =
+        serde_json::from_str(&build_command_json(&SoloistWsCmd::SetRepeatContext(true))).unwrap();
+    assert_eq!(rc_json["command"], "set_repeat_context");
+    assert_eq!(rc_json["enabled"], true);
+}
+
+fn read_proto_varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = bytes[*pos];
+        *pos += 1;
+        result |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    result
+}
+
+#[test]
+fn spclient_liked_collection_write_and_playlist_changes_builders() {
+    // 1. collection2v2.WriteRequest protobuf wire encoding (save + remove)
+    let add_bytes = encode_collection_write_request(
+        "alice",
+        "collection",
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        1_700_000_123,
+        false,
+        "audia-123",
+    );
+    let mut pos = 0usize;
+    let mut username = String::new();
+    let mut set_name = String::new();
+    let mut item_buf = Vec::new();
+    let mut client_id = String::new();
+    while pos < add_bytes.len() {
+        let key = read_proto_varint(&add_bytes, &mut pos);
+        let field = key >> 3;
+        let wire = key & 7;
+        assert_eq!(wire, 2);
+        let len = read_proto_varint(&add_bytes, &mut pos) as usize;
+        let slice = &add_bytes[pos..pos + len];
+        pos += len;
+        match field {
+            1 => username = std::str::from_utf8(slice).unwrap().to_string(),
+            2 => set_name = std::str::from_utf8(slice).unwrap().to_string(),
+            3 => item_buf = slice.to_vec(),
+            4 => client_id = std::str::from_utf8(slice).unwrap().to_string(),
+            other => panic!("unexpected WriteRequest field {other}"),
+        }
+    }
+    assert_eq!(username, "alice");
+    assert_eq!(set_name, "collection");
+    assert_eq!(client_id, "audia-123");
+
+    let mut ipos = 0usize;
+    let mut item_uri = String::new();
+    let mut added_at = 0u64;
+    let mut is_removed = false;
+    while ipos < item_buf.len() {
+        let key = read_proto_varint(&item_buf, &mut ipos);
+        let field = key >> 3;
+        let wire = key & 7;
+        match (field, wire) {
+            (1, 2) => {
+                let len = read_proto_varint(&item_buf, &mut ipos) as usize;
+                item_uri = std::str::from_utf8(&item_buf[ipos..ipos + len])
+                    .unwrap()
+                    .to_string();
+                ipos += len;
+            }
+            (2, 0) => added_at = read_proto_varint(&item_buf, &mut ipos),
+            (3, 0) => is_removed = read_proto_varint(&item_buf, &mut ipos) != 0,
+            other => panic!("unexpected CollectionItem field/wire {other:?}"),
+        }
+    }
+    assert_eq!(item_uri, "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
+    assert_eq!(added_at, 1_700_000_123);
+    assert!(!is_removed);
+
+    let rem_bytes = encode_collection_write_request(
+        "alice",
+        "collection",
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        1_700_000_200,
+        true,
+        "audia-124",
+    );
+    // Field 3 (is_removed = true -> tag 0x18, val 0x01) must appear inside the embedded item
+    assert!(rem_bytes.windows(2).any(|w| w == [0x18, 0x01]));
+
+    // 2. Playlist ID normalization and validation
+    assert_eq!(
+        normalize_playlist_id("37i9dQZF1DXcBWIGoYBM5M"),
+        Some("37i9dQZF1DXcBWIGoYBM5M".to_string())
+    );
+    assert_eq!(
+        normalize_playlist_id("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+        Some("37i9dQZF1DXcBWIGoYBM5M".to_string())
+    );
+    assert_eq!(
+        normalize_playlist_id("spotify:user:alice:playlist:5ABHKGoOzxkaa28ttQV9sE?si=abc"),
+        Some("5ABHKGoOzxkaa28ttQV9sE".to_string())
+    );
+    assert_eq!(normalize_playlist_id("spotify:track:111"), None);
+    assert_eq!(normalize_playlist_id("../evil"), None);
+    assert_eq!(normalize_playlist_id("   "), None);
+
+    // 3. playlist4_external::ListChanges add & remove protobuf builders
+    let rev = [0x01u8, 0x02, 0x03, 0x04];
+    let add_changes = build_playlist_add_changes(
+        Some(&rev),
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        "alice",
+        1_700_000_000_000,
+    );
+    assert_eq!(add_changes.base_revision(), &rev);
+    assert!(add_changes.want_resulting_revisions());
+    assert_eq!(add_changes.deltas.len(), 1);
+    assert_eq!(add_changes.deltas[0].base_version(), &rev);
+    assert_eq!(add_changes.deltas[0].info.user(), "alice");
+    assert_eq!(add_changes.deltas[0].info.timestamp(), 1_700_000_000_000);
+    assert_eq!(add_changes.deltas[0].ops.len(), 1);
+    assert_eq!(add_changes.deltas[0].ops[0].kind(), playlist_op::Kind::ADD);
+    assert!(add_changes.deltas[0].ops[0].add.add_last());
+    assert_eq!(
+        add_changes.deltas[0].ops[0].add.items[0].uri(),
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+    );
+
+    let rem_changes = build_playlist_remove_changes(
+        Some(&rev),
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+        "alice",
+        1_700_000_000_500,
+    );
+    assert_eq!(rem_changes.base_revision(), &rev);
+    assert!(rem_changes.want_resulting_revisions());
+    assert_eq!(rem_changes.deltas.len(), 1);
+    assert_eq!(rem_changes.deltas[0].ops[0].kind(), playlist_op::Kind::REM);
+    assert!(rem_changes.deltas[0].ops[0].rem.items_as_key());
+    assert_eq!(
+        rem_changes.deltas[0].ops[0].rem.items[0].uri(),
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+    );
+}
+
+#[test]
+fn soloist_pid_file_write_read_and_attach_probe() {
+    let unique = format!(
+        "audia_soloist_pid_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_guard = TempDirGuard(std::env::temp_dir().join(unique));
+    let dir = &tmp_guard.0;
+
+    assert_eq!(read_soloist_pid(dir), None);
+    assert!(write_soloist_pid(dir, 0).is_err());
+
+    write_soloist_pid(dir, 42424).expect("write soloist pid");
+    assert_eq!(read_soloist_pid(dir), Some(42424));
+
+    write_soloist_pid(dir, 51515).expect("overwrite soloist pid");
+    assert_eq!(read_soloist_pid(dir), Some(51515));
+
+    std::fs::write(dir.join(SOLOIST_PID_FILE), "0\n").unwrap();
+    assert_eq!(read_soloist_pid(dir), None);
+
+    std::fs::write(dir.join(SOLOIST_PID_FILE), "not-a-pid\n").unwrap();
+    assert_eq!(read_soloist_pid(dir), None);
+
+    // Unreachable loopback port in isolated temp dir returns None cleanly from attach probe
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    std::fs::write(dir.join(WS_ADDR_FILE), "127.0.0.1\n").unwrap();
+    std::fs::write(dir.join(WS_PORT_FILE), format!("{dead_port}\n")).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let attached = rt.block_on(RunningSoloist::try_attach_existing_in_dir(dir, ev_tx));
+    assert!(attached.is_none());
+}
+
+#[test]
+fn soloist_stop_vs_pause_state_resolution_and_atomic_shuffle_mode() {
+    // Explicit Stop latch keeps Stopped @ 0.0 when Soloist echoes Paused/Stopped
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Paused, 42.5, true),
+        (PlayState::Stopped, 0.0, true)
+    );
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Paused, 0.0, true),
+        (PlayState::Stopped, 0.0, true)
+    );
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Stopped, 12.0, true),
+        (PlayState::Stopped, 0.0, true)
+    );
+    // Resuming playback clears Stop latch
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Playing, 0.15, true),
+        (PlayState::Playing, 0.15, false)
+    );
+
+    // Pause (latch false) preserves exact playhead position
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Paused, 83.25, false),
+        (PlayState::Paused, 83.25, false)
+    );
+    assert_eq!(
+        resolve_soloist_playback_state(PlayState::Playing, f64::NAN, false),
+        (PlayState::Playing, 0.0, false)
+    );
+
+    // Atomic 3-state shuffle mode updates (Off -> On -> Smart -> Off)
+    let mut snap = SpotifySnapshot::default();
+    snap.autoplay_enabled = false;
+    apply_shuffle_mode_to_snapshot(&mut snap, true, false);
+    assert!(snap.shuffle);
+    assert!(!snap.smart_shuffle);
+    assert!(!snap.autoplay_enabled);
+
+    apply_shuffle_mode_to_snapshot(&mut snap, true, true);
+    assert!(snap.shuffle);
+    assert!(snap.smart_shuffle);
+    assert!(snap.autoplay_enabled);
+
+    apply_shuffle_mode_to_snapshot(&mut snap, false, false);
+    assert!(!snap.shuffle);
+    assert!(!snap.smart_shuffle);
+
+    // Smart=true implies shuffle=true even if shuffle param was false
+    apply_shuffle_mode_to_snapshot(&mut snap, false, true);
+    assert!(snap.shuffle);
+    assert!(snap.smart_shuffle);
 }
