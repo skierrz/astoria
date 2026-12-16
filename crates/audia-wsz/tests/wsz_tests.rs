@@ -1,8 +1,9 @@
 use audia_wsz::bmp::{decode_bmp, RgbaImage};
 use audia_wsz::text_configs::{PleditConfig, RegionMasks, VisColors};
 use audia_wsz::{
-    playlist_visible_rows, ClassicHit, ClassicPlayState, ClassicRenderState, ClassicRepeatMode,
-    ClassicShuffleMode, ClassicTrackRow, WszSkin, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT,
+    playlist_visible_rows, playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState,
+    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, SkinUiPalette,
+    WszSkin, DIALOG_BORDER_PAD, DIALOG_TITLE_HEIGHT, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT,
     MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT,
     WINAMP_WIDTH,
 };
@@ -119,6 +120,17 @@ fn renders_clean_room_default_and_maps_controls() {
     assert_eq!(skin.hit_test(&st, 25.0, 116.0 + 22.0), Some(ClassicHit::EqToggleOn));
     assert_eq!(
         skin.hit_test(&st, 40.0, 116.0 + 116.0 + 24.0),
+        Some(ClassicHit::PlTab(ClassicPlTab::Queue))
+    );
+    assert_eq!(
+        skin.hit_test(&st, 40.0, 116.0 + 116.0 + 36.0),
+        Some(ClassicHit::PlaylistRow(0))
+    );
+
+    let mut st_legacy = st.clone();
+    st_legacy.pl_nav_enabled = false;
+    assert_eq!(
+        skin.hit_test(&st_legacy, 40.0, 116.0 + 116.0 + 24.0),
         Some(ClassicHit::PlaylistRow(0))
     );
 }
@@ -700,6 +712,16 @@ fn smooth_vertical_playlist_stretching_renders_and_hit_tests_cleanly() {
     assert_eq!(playlist_visible_rows(240), 18);
     assert_eq!(playlist_visible_rows(PL_MAX_HEIGHT), 40);
 
+    assert_eq!(playlist_visible_rows_for(PL_MIN_HEIGHT, false), 5);
+    assert_eq!(playlist_visible_rows_for(PL_HEIGHT, false), 8);
+    assert_eq!(playlist_visible_rows_for(240, false), 18);
+    assert_eq!(playlist_visible_rows_for(PL_MAX_HEIGHT, false), 40);
+
+    assert_eq!(playlist_visible_rows_for(PL_MIN_HEIGHT, true), 3);
+    assert_eq!(playlist_visible_rows_for(PL_HEIGHT, true), 6);
+    assert_eq!(playlist_visible_rows_for(240, true), 15);
+    assert_eq!(playlist_visible_rows_for(PL_MAX_HEIGHT, true), 38);
+
     let expected_h = MAIN_HEIGHT + EQ_HEIGHT + 240;
     assert_eq!(skin.logical_height(&st), expected_h);
 
@@ -713,17 +735,17 @@ fn smooth_vertical_playlist_stretching_renders_and_hit_tests_cleanly() {
         assert_eq!(img.get_pixel(0, y)[3], 255, "left border gap at y={y}");
         assert_eq!(img.get_pixel(274, y)[3], 255, "right border gap at y={y}");
     }
-    // Row 12 (current, beyond default 8 rows) is rendered with selected_bg
+    // Row 12 (current, beyond default 6 nav rows) is rendered with selected_bg
     assert!(
         region_contains_color(
             &img,
             12,
-            pl_y_u32 + 20 + 12 * 10,
+            pl_y_u32 + 32 + 12 * 10,
             243,
             10,
             skin.pledit_config.selected_bg
         ),
-        "stretched playlist should render row 12 visibly"
+        "stretched playlist (nav enabled) should render row 12 visibly"
     );
 
     // Hit-test stretched bottom bar controls, ResizePlHeight, and ResizeGrip
@@ -743,7 +765,27 @@ fn smooth_vertical_playlist_stretching_renders_and_hit_tests_cleanly() {
         Some(ClassicHit::ResizeGrip)
     );
     assert_eq!(
-        skin.hit_test(&st, 40.0, pl_y + 21.0 + 12.0 * 10.0 + 3.0),
+        skin.hit_test(&st, 40.0, pl_y + 32.0 + 12.0 * 10.0 + 3.0),
+        Some(ClassicHit::PlaylistRow(12))
+    );
+
+    // Legacy mode (pl_nav_enabled = false) preserves exact py=21 row layout and hit-testing
+    let mut st_legacy = st.clone();
+    st_legacy.pl_nav_enabled = false;
+    let img_legacy = skin.render_composite(&st_legacy);
+    assert!(
+        region_contains_color(
+            &img_legacy,
+            12,
+            pl_y_u32 + 20 + 12 * 10,
+            243,
+            10,
+            skin.pledit_config.selected_bg
+        ),
+        "stretched playlist (legacy mode) should render row 12 visibly"
+    );
+    assert_eq!(
+        skin.hit_test(&st_legacy, 40.0, pl_y + 21.0 + 12.0 * 10.0 + 3.0),
         Some(ClassicHit::PlaylistRow(12))
     );
 
@@ -755,4 +797,852 @@ fn smooth_vertical_playlist_stretching_renders_and_hit_tests_cleanly() {
     let mut st_huge = st.clone();
     st_huge.pl_height = 9999;
     assert_eq!(skin.logical_height(&st_huge), MAIN_HEIGHT + EQ_HEIGHT + PL_MAX_HEIGHT);
+}
+
+#[test]
+fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
+    let skin = WszSkin::default_clean_room();
+    let st = ClassicRenderState::default();
+    assert!(st.pl_nav_enabled);
+    assert_eq!(st.pl_active_tab, ClassicPlTab::Queue);
+    assert!(st.pl_breadcrumb.is_none());
+    assert!(st.pl_search_text.is_empty());
+    assert!(!st.pl_search_focused);
+
+    let pl_y = (MAIN_HEIGHT + EQ_HEIGHT) as f32;
+    let expected_order = [
+        ClassicPlTab::Queue,
+        ClassicPlTab::Playlists,
+        ClassicPlTab::Liked,
+        ClassicPlTab::Recent,
+        ClassicPlTab::Dj,
+        ClassicPlTab::Devices,
+    ];
+
+    for py in 20..31 {
+        let mut seen: Vec<ClassicPlTab> = Vec::new();
+        let mut counts = [0usize; 6];
+        for xi in 12..=255 {
+            let hit = skin.hit_test(&st, xi as f32, pl_y + py as f32);
+            let Some(ClassicHit::PlTab(tab)) = hit else {
+                panic!("gap at ({xi}, py={py}): expected PlTab, got {hit:?}");
+            };
+            if seen.last().copied() != Some(tab) {
+                assert!(
+                    !seen.contains(&tab),
+                    "overlapping or non-contiguous tab {tab:?} at x={xi}, py={py}"
+                );
+                seen.push(tab);
+            }
+            let tab_idx = expected_order
+                .iter()
+                .position(|&t| t == tab)
+                .expect("tab should be one of the 6 ClassicPlTab variants");
+            counts[tab_idx] += 1;
+        }
+        assert_eq!(seen, expected_order, "tab order mismatch at py={py}");
+        for (i, &w) in counts.iter().enumerate() {
+            assert!(
+                (39..=42).contains(&w),
+                "tab {i} width {w} at py={py} should be ~40px"
+            );
+        }
+    }
+
+    // 1px gap row (py=31) between nav strip and row 0 must not hit a tab
+    assert_eq!(skin.hit_test(&st, 40.0, pl_y + 31.0), None);
+}
+
+#[test]
+fn pl_breadcrumb_renders_and_hit_tests_back_and_play_all() {
+    let mut skin = WszSkin::default_clean_room();
+    skin.pledit_config = PleditConfig {
+        normal: [28, 224, 104, 255],
+        current: [255, 248, 224, 255],
+        normal_bg: [8, 10, 14, 255],
+        selected_bg: [36, 72, 208, 255],
+        font: "Arial".to_string(),
+    };
+
+    let mut st = ClassicRenderState::default();
+    st.pl_breadcrumb = Some("Late Night Classics - Playlist".to_string());
+
+    let pl_y_u32 = MAIN_HEIGHT + EQ_HEIGHT;
+    let pl_y = pl_y_u32 as f32;
+
+    for py in 20..31 {
+        for xi in 12..=30 {
+            assert_eq!(
+                skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                Some(ClassicHit::PlBreadcrumbBack),
+                "expected PlBreadcrumbBack at ({xi}, py={py})"
+            );
+        }
+        for xi in 31..=221 {
+            assert_eq!(
+                skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                None,
+                "expected None in breadcrumb title span at ({xi}, py={py})"
+            );
+        }
+        for xi in 222..=255 {
+            assert_eq!(
+                skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                Some(ClassicHit::PlBreadcrumbPlayAll),
+                "expected PlBreadcrumbPlayAll at ({xi}, py={py})"
+            );
+        }
+    }
+
+    let img = skin.render_composite(&st);
+    // [<] back chip: x=12..30, py=20..30
+    assert!(region_contains_color(
+        &img,
+        12,
+        pl_y_u32 + 20,
+        18,
+        10,
+        skin.pledit_config.selected_bg
+    ));
+    assert!(region_contains_color(
+        &img,
+        12,
+        pl_y_u32 + 20,
+        18,
+        10,
+        skin.pledit_config.current
+    ));
+    // Crumb title: x=33..220, py=20..30 (text in current, no selected_bg)
+    assert!(region_contains_color(
+        &img,
+        33,
+        pl_y_u32 + 20,
+        187,
+        10,
+        skin.pledit_config.current
+    ));
+    assert!(!region_contains_color(
+        &img,
+        33,
+        pl_y_u32 + 20,
+        187,
+        10,
+        skin.pledit_config.selected_bg
+    ));
+    // [PLAY] chip: x=223..255, py=20..30
+    assert!(region_contains_color(
+        &img,
+        223,
+        pl_y_u32 + 20,
+        32,
+        10,
+        skin.pledit_config.selected_bg
+    ));
+    assert!(region_contains_color(
+        &img,
+        223,
+        pl_y_u32 + 20,
+        32,
+        10,
+        skin.pledit_config.current
+    ));
+}
+
+#[test]
+fn pl_search_bar_hit_tests_at_default_and_stretched_heights() {
+    let skin = WszSkin::default_clean_room();
+    let pl_y = (MAIN_HEIGHT + EQ_HEIGHT) as f32;
+
+    for &pl_h in &[PL_HEIGHT, 260u32] {
+        let mut st = ClassicRenderState::default();
+        st.pl_height = pl_h;
+        for i in 0..30 {
+            st.playlist_rows.push(ClassicTrackRow {
+                label: format!("Track {i}"),
+                duration_text: "03:00".to_string(),
+                is_current: i == 0,
+            });
+        }
+
+        let search_top = pl_h - 50;
+        let search_bot = pl_h - 38;
+        for py in search_top..search_bot {
+            for xi in 12..236 {
+                assert_eq!(
+                    skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                    Some(ClassicHit::PlSearchBox),
+                    "expected PlSearchBox at pl_h={pl_h}, ({xi}, py={py})"
+                );
+            }
+            for xi in 236..=255 {
+                assert_eq!(
+                    skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                    Some(ClassicHit::PlSearchSubmit),
+                    "expected PlSearchSubmit at pl_h={pl_h}, ({xi}, py={py})"
+                );
+            }
+        }
+
+        // Last visible row hits cleanly and 1px gap above search bar does not leak
+        let vis = playlist_visible_rows_for(pl_h, true);
+        let last_row_py = 32 + (vis - 1) * 10 + 4;
+        assert_eq!(
+            skin.hit_test(&st, 40.0, pl_y + last_row_py as f32),
+            Some(ClassicHit::PlaylistRow(vis - 1))
+        );
+        assert_eq!(skin.hit_test(&st, 40.0, pl_y + (pl_h - 51) as f32), None);
+    }
+}
+
+#[test]
+fn pl_active_tab_highlight_uses_pledit_selected_bg_exclusively() {
+    let mut skin = WszSkin::default_clean_room();
+    skin.pledit_config = PleditConfig {
+        normal: [20, 230, 90, 255],
+        current: [252, 248, 220, 255],
+        normal_bg: [6, 8, 10, 255],
+        selected_bg: [34, 72, 204, 255],
+        font: "Arial".to_string(),
+    };
+
+    let tab_rects: [(ClassicPlTab, u32, u32); 6] = [
+        (ClassicPlTab::Queue, 12, 40),
+        (ClassicPlTab::Playlists, 52, 41),
+        (ClassicPlTab::Liked, 93, 40),
+        (ClassicPlTab::Recent, 133, 41),
+        (ClassicPlTab::Dj, 174, 40),
+        (ClassicPlTab::Devices, 214, 41),
+    ];
+    let pl_y = MAIN_HEIGHT + EQ_HEIGHT;
+
+    let mut rendered: Vec<(ClassicPlTab, RgbaImage)> = Vec::new();
+    for &(active_tab, _, _) in &tab_rects {
+        let mut st = ClassicRenderState::default();
+        st.pl_active_tab = active_tab;
+        let img = skin.render_composite(&st);
+
+        for &(tab, x0, w) in &tab_rects {
+            if tab == active_tab {
+                assert!(
+                    region_contains_color(&img, x0, pl_y + 20, w, 10, skin.pledit_config.selected_bg),
+                    "active tab {active_tab:?} must fill with PLEDIT.TXT selected_bg"
+                );
+                assert!(
+                    region_contains_color(&img, x0, pl_y + 20, w, 10, skin.pledit_config.current),
+                    "active tab {active_tab:?} must draw label in PLEDIT.TXT current"
+                );
+            } else {
+                assert!(
+                    !region_contains_color(&img, x0, pl_y + 20, w, 10, skin.pledit_config.selected_bg),
+                    "inactive tab {tab:?} must NOT contain selected_bg when {active_tab:?} is active"
+                );
+                assert!(
+                    region_contains_color(&img, x0, pl_y + 20, w, 10, skin.pledit_config.normal_bg),
+                    "inactive tab {tab:?} must use normal_bg"
+                );
+                assert!(
+                    region_contains_color(&img, x0, pl_y + 20, w, 10, skin.pledit_config.normal),
+                    "inactive tab {tab:?} must draw label in PLEDIT.TXT normal"
+                );
+            }
+        }
+
+        // Horizontal divider at py=30 must differ from normal_bg across the well
+        assert_ne!(img.get_pixel(20, pl_y + 30), skin.pledit_config.normal_bg);
+        rendered.push((active_tab, img));
+    }
+
+    // Switching active tab changes each tab's pixels cleanly
+    for (idx, &(tab, x0, w)) in tab_rects.iter().enumerate() {
+        let other = (idx + 1) % tab_rects.len();
+        assert!(
+            region_differs(&rendered[idx].1, &rendered[other].1, x0, pl_y + 20, w, 10),
+            "tab {tab:?} pixels must differ between active and inactive states"
+        );
+    }
+}
+
+#[test]
+fn pl_search_bar_renders_focused_text_cursor_and_prevents_row_overlap() {
+    let mut skin = WszSkin::default_clean_room();
+    skin.pledit_config = PleditConfig {
+        normal: [36, 232, 112, 255],
+        current: [255, 250, 232, 255],
+        normal_bg: [5, 7, 9, 255],
+        selected_bg: [42, 82, 214, 255],
+        font: "Arial".to_string(),
+    };
+
+    let pl_y = MAIN_HEIGHT + EQ_HEIGHT;
+
+    for &pl_h in &[PL_HEIGHT, 260u32] {
+        let mut st_idle = ClassicRenderState::default();
+        st_idle.pl_height = pl_h;
+        for i in 0..20 {
+            st_idle.playlist_rows.push(ClassicTrackRow {
+                label: format!("Row {i}"),
+                duration_text: "03:45".to_string(),
+                is_current: true,
+            });
+        }
+        let img_idle = skin.render_composite(&st_idle);
+
+        let search_top = pl_y + pl_h - 50;
+        // Unfocused empty search bar: muted placeholder, idle border, inactive GO chip
+        assert_ne!(img_idle.get_pixel(20, search_top), skin.pledit_config.current);
+        assert_ne!(img_idle.get_pixel(20, search_top), skin.pledit_config.normal_bg);
+        assert!(!region_contains_color(
+            &img_idle,
+            236,
+            search_top + 1,
+            19,
+            10,
+            skin.pledit_config.selected_bg
+        ));
+        // Rows never overwrite nav divider (py=30) or search border (py=pl_h-50)
+        assert_ne!(img_idle.get_pixel(20, pl_y + 30), skin.pledit_config.selected_bg);
+        assert_ne!(img_idle.get_pixel(20, search_top), skin.pledit_config.selected_bg);
+
+        // Focused search bar with query text
+        let mut st_focus = st_idle.clone();
+        st_focus.pl_search_focused = true;
+        st_focus.pl_search_text = "daft punk".to_string();
+        let img_focus = skin.render_composite(&st_focus);
+
+        assert!(region_differs(&img_idle, &img_focus, 12, search_top, 223, 12));
+        // Focused top border uses current text color
+        assert_eq!(img_focus.get_pixel(20, search_top), skin.pledit_config.current);
+        // Focused input contains both FIND: / cursor (current) and query glyphs (normal)
+        assert!(region_contains_color(
+            &img_focus,
+            12,
+            search_top + 1,
+            223,
+            11,
+            skin.pledit_config.current
+        ));
+        assert!(region_contains_color(
+            &img_focus,
+            39,
+            search_top + 1,
+            196,
+            11,
+            skin.pledit_config.normal
+        ));
+
+        // Verify exact 4x7 solid cursor bar in current color inside (12..235, pl_h-50..pl_h-38)
+        let mut found_cursor = false;
+        let cursor_y = search_top + 3;
+        for cx in 39..=(235 - 4) {
+            let mut solid = true;
+            for dy in 0..7u32 {
+                for dx in 0..4u32 {
+                    if img_focus.get_pixel(cx + dx, cursor_y + dy) != skin.pledit_config.current {
+                        solid = false;
+                        break;
+                    }
+                }
+                if !solid {
+                    break;
+                }
+            }
+            if solid {
+                found_cursor = true;
+                break;
+            }
+        }
+        assert!(
+            found_cursor,
+            "focused search bar at pl_h={pl_h} must draw a solid 4x7 pixel cursor inside x=12..235"
+        );
+
+        // Active GO chip lights up with selected_bg + current text
+        assert!(region_contains_color(
+            &img_focus,
+            236,
+            search_top + 1,
+            19,
+            10,
+            skin.pledit_config.selected_bg
+        ));
+        assert!(region_contains_color(
+            &img_focus,
+            236,
+            search_top + 1,
+            19,
+            10,
+            skin.pledit_config.current
+        ));
+
+        // Very long query scrolls to trailing visible slice and keeps 4x7 cursor inside x=12..235
+        let mut st_long_a = st_focus.clone();
+        st_long_a.pl_search_text =
+            "A VERY LONG SPOTIFY PLAYLIST SEARCH QUERY THAT OVERFLOWS THE INPUT WELL ALPHA"
+                .to_string();
+        let mut st_long_b = st_focus.clone();
+        st_long_b.pl_search_text =
+            "A VERY LONG SPOTIFY PLAYLIST SEARCH QUERY THAT OVERFLOWS THE INPUT WELL OMEGA"
+                .to_string();
+        let img_long_a = skin.render_composite(&st_long_a);
+        let img_long_b = skin.render_composite(&st_long_b);
+        assert!(
+            region_differs(&img_long_a, &img_long_b, 39, search_top + 1, 196, 11),
+            "long search query must display its trailing visible slice"
+        );
+    }
+}
+
+fn wcag_luminance(rgba: [u8; 4]) -> f64 {
+    let lin = |c: u8| {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgba[0]) + 0.7152 * lin(rgba[1]) + 0.0722 * lin(rgba[2])
+}
+
+fn wcag_contrast(a: [u8; 4], b: [u8; 4]) -> f64 {
+    let la = wcag_luminance(a);
+    let lb = wcag_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn assert_palette_wcag(label: &str, pal: &SkinUiPalette) {
+    let all = [
+        pal.chassis,
+        pal.panel,
+        pal.chassis_text,
+        pal.chassis_text_muted,
+        pal.bevel_light,
+        pal.bevel_dark,
+        pal.button_bg,
+        pal.button_hover,
+        pal.button_down,
+        pal.button_text,
+        pal.well_bg,
+        pal.well_text,
+        pal.well_text_muted,
+        pal.well_current,
+        pal.selected_bg,
+        pal.selected_text,
+        pal.accent,
+        pal.accent_alt,
+        pal.titlebar_bg,
+        pal.titlebar_text,
+    ];
+    for (idx, c) in all.iter().enumerate() {
+        assert_eq!(c[3], 255, "{label}: palette field {idx} must be opaque");
+    }
+
+    assert!(
+        wcag_contrast(pal.chassis_text, pal.chassis) >= 4.5,
+        "{label}: chassis_text {:?} on chassis {:?} contrast {:.2} < 4.5",
+        pal.chassis_text,
+        pal.chassis,
+        wcag_contrast(pal.chassis_text, pal.chassis)
+    );
+    assert!(
+        wcag_contrast(pal.chassis_text_muted, pal.chassis) >= 3.0,
+        "{label}: chassis_text_muted contrast < 3.0"
+    );
+    assert!(
+        wcag_contrast(pal.button_text, pal.button_bg) >= 4.5,
+        "{label}: button_text {:?} on button_bg {:?} contrast {:.2} < 4.5",
+        pal.button_text,
+        pal.button_bg,
+        wcag_contrast(pal.button_text, pal.button_bg)
+    );
+    assert!(
+        wcag_contrast(pal.button_text, pal.button_hover) >= 4.5,
+        "{label}: button_text {:?} on button_hover {:?} contrast {:.2} < 4.5",
+        pal.button_text,
+        pal.button_hover,
+        wcag_contrast(pal.button_text, pal.button_hover)
+    );
+    assert!(
+        wcag_contrast(pal.well_text, pal.well_bg) >= 4.5,
+        "{label}: well_text {:?} on well_bg {:?} contrast {:.2} < 4.5",
+        pal.well_text,
+        pal.well_bg,
+        wcag_contrast(pal.well_text, pal.well_bg)
+    );
+    assert!(
+        wcag_contrast(pal.well_text_muted, pal.well_bg) >= 3.0,
+        "{label}: well_text_muted contrast < 3.0"
+    );
+    assert!(
+        wcag_contrast(pal.well_current, pal.well_bg) >= 4.5,
+        "{label}: well_current contrast < 4.5"
+    );
+    assert!(
+        wcag_contrast(pal.selected_text, pal.selected_bg) >= 4.5,
+        "{label}: selected_text {:?} on selected_bg {:?} contrast {:.2} < 4.5",
+        pal.selected_text,
+        pal.selected_bg,
+        wcag_contrast(pal.selected_text, pal.selected_bg)
+    );
+    assert!(
+        wcag_contrast(pal.titlebar_text, pal.titlebar_bg) >= 4.5,
+        "{label}: titlebar_text {:?} on titlebar_bg {:?} contrast {:.2} < 4.5",
+        pal.titlebar_text,
+        pal.titlebar_bg,
+        wcag_contrast(pal.titlebar_text, pal.titlebar_bg)
+    );
+    assert!(
+        wcag_contrast(pal.accent, pal.chassis) >= 3.0,
+        "{label}: accent {:?} on chassis {:?} contrast {:.2} < 3.0",
+        pal.accent,
+        pal.chassis,
+        wcag_contrast(pal.accent, pal.chassis)
+    );
+    assert_ne!(pal.panel, pal.chassis, "{label}: panel should differ from chassis");
+    assert_ne!(pal.button_hover, pal.button_bg, "{label}: button_hover should differ");
+    assert_ne!(pal.button_down, pal.button_bg, "{label}: button_down should differ");
+    assert_ne!(pal.selected_bg, pal.well_bg, "{label}: selected_bg should differ from well_bg");
+}
+
+#[test]
+fn sample_ui_palette_enforces_wcag_contrast_across_default_dark_and_light_skins() {
+    // 1. Clean-room Audia Slate default
+    let default_skin = WszSkin::default_clean_room();
+    let pal_default = default_skin.sample_ui_palette();
+    assert_palette_wcag("clean_default", &pal_default);
+    assert_eq!(pal_default.well_bg, default_skin.pledit_config.normal_bg);
+    assert!(wcag_luminance(pal_default.chassis) < 0.15);
+
+    // 2. Synthetic dark neon skin (with broken low-contrast selected_bg & current)
+    let mut dark_skin = default_skin.clone();
+    dark_skin.main = RgbaImage::new(275, 116, [12, 16, 14, 255]);
+    dark_skin.cbuttons = RgbaImage::new(136, 36, [24, 30, 26, 255]);
+    dark_skin.titlebar = RgbaImage::new(344, 87, [14, 20, 16, 255]);
+    dark_skin.titlebar.fill_rect(47, 5, 70, 4, [0, 224, 96, 255]);
+    dark_skin.pledit_config = PleditConfig {
+        normal: [0, 255, 72, 255],
+        current: [18, 22, 18, 255],    // intentionally bad contrast on black
+        normal_bg: [4, 6, 4, 255],
+        selected_bg: [6, 8, 6, 255],   // intentionally indistinguishable from well_bg
+        font: "Arial".to_string(),
+    };
+    let pal_dark = dark_skin.sample_ui_palette();
+    assert_palette_wcag("synthetic_dark", &pal_dark);
+    assert_eq!(pal_dark.chassis, [12, 16, 14, 255]);
+    assert!(wcag_luminance(pal_dark.chassis_text) > 0.5);
+
+    // 3. Synthetic light platinum skin (Windows Classic style)
+    let mut light_skin = default_skin.clone();
+    light_skin.main = RgbaImage::new(275, 116, [204, 204, 204, 255]);
+    light_skin.cbuttons = RgbaImage::new(136, 36, [212, 212, 212, 255]);
+    light_skin.cbuttons.fill_rect(1, 1, 44, 1, [252, 252, 252, 255]);
+    light_skin.cbuttons.fill_rect(2, 16, 44, 1, [76, 76, 76, 255]);
+    light_skin.titlebar = RgbaImage::new(344, 87, [0, 0, 128, 255]);
+    light_skin.pledit_config = PleditConfig {
+        normal: [16, 16, 20, 255],
+        current: [255, 255, 255, 255],
+        normal_bg: [252, 252, 252, 255],
+        selected_bg: [0, 0, 128, 255],
+        font: "Tahoma".to_string(),
+    };
+    let pal_light = light_skin.sample_ui_palette();
+    assert_palette_wcag("synthetic_light_platinum", &pal_light);
+    assert_eq!(pal_light.chassis, [204, 204, 204, 255]);
+    assert!(wcag_luminance(pal_light.chassis_text) < 0.12);
+    assert_eq!(pal_light.titlebar_bg, [0, 0, 128, 255]);
+    assert!(wcag_luminance(pal_light.titlebar_text) > 0.7);
+
+    // 4. Synthetic yellow high-chroma skin & mid-gray worst-case crossover skin
+    let mut yellow_skin = default_skin.clone();
+    yellow_skin.main = RgbaImage::new(275, 116, [244, 210, 44, 255]);
+    yellow_skin.cbuttons = RgbaImage::new(136, 36, [250, 224, 92, 255]);
+    yellow_skin.titlebar = RgbaImage::new(344, 87, [224, 176, 22, 255]);
+    yellow_skin.pledit_config = PleditConfig {
+        normal: [215, 205, 45, 255],
+        current: [245, 240, 120, 255],
+        normal_bg: [255, 244, 180, 255],
+        selected_bg: [232, 180, 16, 255],
+        font: "Arial".to_string(),
+    };
+    assert_palette_wcag("synthetic_yellow", &yellow_skin.sample_ui_palette());
+
+    let mut midgray_skin = default_skin.clone();
+    midgray_skin.main = RgbaImage::new(275, 116, [110, 110, 110, 255]);
+    midgray_skin.cbuttons = RgbaImage::new(136, 36, [110, 110, 110, 255]);
+    midgray_skin.titlebar = RgbaImage::new(344, 87, [118, 118, 118, 255]);
+    assert_palette_wcag("synthetic_midgray", &midgray_skin.sample_ui_palette());
+}
+
+#[test]
+fn render_dialog_frame_draws_exact_opaque_1x_chrome_bevel_and_title() {
+    assert_eq!(DIALOG_TITLE_HEIGHT, 14);
+    assert_eq!(DIALOG_BORDER_PAD, 4);
+
+    let skin = WszSkin::default_clean_room();
+    let pal = skin.sample_ui_palette();
+    let frame = skin.render_dialog_frame(264, 180, "TRACK MENU");
+    assert_eq!(frame.width, 264);
+    assert_eq!(frame.height, 180);
+
+    // Every pixel must be opaque RGBA
+    for (idx, px) in frame.pixels.chunks_exact(4).enumerate() {
+        assert_eq!(px[3], 255, "dialog pixel {idx} must be fully opaque");
+    }
+
+    // Top 14px titlebar must render non-uniform chrome + stamped title badge
+    let blank_title = skin.render_dialog_frame(264, 180, "");
+    assert!(
+        region_differs(&frame, &blank_title, 70, 2, 124, 10),
+        "dialog titlebar must render visible TEXT.BMP title badge"
+    );
+    let other_title = skin.render_dialog_frame(264, 180, "SPOTIFY");
+    assert!(
+        region_differs(&frame, &other_title, 70, 2, 124, 10),
+        "different dialog titles must produce distinct titlebar badge pixels"
+    );
+
+    // Crisp outer 1px hairline + inner 1px raised 3D bevel + chassis fill
+    assert_eq!(frame.get_pixel(0, 40), pal.bevel_dark);
+    assert_eq!(frame.get_pixel(263, 40), pal.bevel_dark);
+    assert_eq!(frame.get_pixel(130, 179), pal.bevel_dark);
+    assert_eq!(frame.get_pixel(1, 40), pal.bevel_light);
+    assert_eq!(frame.get_pixel(130, 14), pal.bevel_light);
+    assert_eq!(frame.get_pixel(262, 40), pal.bevel_dark);
+    assert_eq!(frame.get_pixel(130, 178), pal.bevel_dark);
+    assert_eq!(frame.get_pixel(40, 60), pal.chassis);
+
+    // Fallback path when titlebar/text sprites are minimal still renders cleanly
+    let mut minimal_skin = skin.clone();
+    minimal_skin.titlebar = RgbaImage::new(16, 8, [30, 40, 60, 255]);
+    minimal_skin.text = RgbaImage::new(10, 6, [0, 0, 0, 255]);
+    let min_pal = minimal_skin.sample_ui_palette();
+    let min_a = minimal_skin.render_dialog_frame(200, 120, "OPTIONS");
+    let min_b = minimal_skin.render_dialog_frame(200, 120, "");
+    assert_eq!(min_a.width, 200);
+    assert_eq!(min_a.height, 120);
+    assert!(region_differs(&min_a, &min_b, 40, 2, 120, 10));
+    // Fallback titlebar draws crisp 9x9 [X] close icon at top-right (width-12..width-3, y=2..11)
+    assert!(
+        region_contains_color(&min_a, 188, 2, 9, 9, min_pal.button_text),
+        "fallback dialog titlebar must draw crisp 9x9 [X] close icon at top-right"
+    );
+}
+
+#[test]
+fn hit_rect_matches_hit_test_across_main_shade_eq_and_playlist() {
+    let skin = WszSkin::default_clean_room();
+
+    let same_variant = |a: ClassicHit, b: ClassicHit| -> bool {
+        match (a, b) {
+            (ClassicHit::Seek(_), ClassicHit::Seek(_))
+            | (ClassicHit::Volume(_), ClassicHit::Volume(_))
+            | (ClassicHit::Balance(_), ClassicHit::Balance(_))
+            | (ClassicHit::EqPreamp(_), ClassicHit::EqPreamp(_))
+            | (ClassicHit::PlaylistScroll(_), ClassicHit::PlaylistScroll(_)) => true,
+            (ClassicHit::EqBand(ba, _), ClassicHit::EqBand(bb, _)) => ba == bb,
+            _ => a == b,
+        }
+    };
+
+    let check_roundtrip = |st: &ClassicRenderState, hits: &[ClassicHit]| {
+        let total_h = skin.logical_height(st) as f32;
+        for &hit in hits {
+            let (x, y, w, h) = skin
+                .hit_rect(st, hit)
+                .unwrap_or_else(|| panic!("expected Some hit_rect for {hit:?}"));
+            assert!(w > 0.0 && h > 0.0, "non-positive rect for {hit:?}: ({x},{y},{w},{h})");
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= WINAMP_WIDTH as f32 && y + h <= total_h,
+                "out-of-bounds rect for {hit:?}: ({x},{y},{w},{h}) vs {WINAMP_WIDTH}x{total_h}"
+            );
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            let got = skin
+                .hit_test(st, cx, cy)
+                .unwrap_or_else(|| panic!("center ({cx},{cy}) of {hit:?} missed hit_test"));
+            assert!(
+                same_variant(got, hit),
+                "center ({cx},{cy}) of {hit:?} hit {got:?} instead"
+            );
+        }
+    };
+
+    // 1. Standard full Classic layout (Main + EQ + Playlist with Nav/Search)
+    let st = ClassicRenderState::default();
+    assert_eq!(skin.hit_rect(&st, ClassicHit::DragWindow), None);
+    assert_eq!(skin.hit_rect(&st, ClassicHit::PlaylistRow(0)), None);
+    assert_eq!(skin.hit_rect(&st, ClassicHit::PlBreadcrumbBack), None);
+    assert_eq!(skin.hit_rect(&st, ClassicHit::PlBreadcrumbPlayAll), None);
+    assert_eq!(skin.hit_rect(&st, ClassicHit::EqBand(10, 0.0)), None);
+
+    check_roundtrip(
+        &st,
+        &[
+            ClassicHit::MainMenu,
+            ClassicHit::MinimizeWindow,
+            ClassicHit::ToggleShade,
+            ClassicHit::CloseWindow,
+            ClassicHit::ClutterInfo,
+            ClassicHit::ClutterDoubleSize,
+            ClassicHit::ToggleTimeMode,
+            ClassicHit::SetMono(true),
+            ClassicHit::SetMono(false),
+            ClassicHit::ToggleVis,
+            ClassicHit::Volume(0.5),
+            ClassicHit::Balance(0.0),
+            ClassicHit::ToggleEq,
+            ClassicHit::TogglePl,
+            ClassicHit::Seek(0.5),
+            ClassicHit::Prev,
+            ClassicHit::Play,
+            ClassicHit::Pause,
+            ClassicHit::Stop,
+            ClassicHit::Next,
+            ClassicHit::Eject,
+            ClassicHit::Shuffle,
+            ClassicHit::Repeat,
+            ClassicHit::EqToggleOn,
+            ClassicHit::EqToggleAuto,
+            ClassicHit::EqPresets,
+            ClassicHit::EqPreamp(0.0),
+            ClassicHit::EqBand(0, 0.0),
+            ClassicHit::EqBand(9, 0.0),
+            ClassicHit::PlaylistScroll(1),
+            ClassicHit::PlTab(ClassicPlTab::Queue),
+            ClassicHit::PlTab(ClassicPlTab::Playlists),
+            ClassicHit::PlTab(ClassicPlTab::Liked),
+            ClassicHit::PlTab(ClassicPlTab::Recent),
+            ClassicHit::PlTab(ClassicPlTab::Dj),
+            ClassicHit::PlTab(ClassicPlTab::Devices),
+            ClassicHit::PlSearchBox,
+            ClassicHit::PlSearchSubmit,
+            ClassicHit::PlAdd,
+            ClassicHit::PlRem,
+            ClassicHit::PlSel,
+            ClassicHit::PlMisc,
+            ClassicHit::PlListOpts,
+            ClassicHit::ResizePlHeight,
+            ClassicHit::ResizeGrip,
+        ],
+    );
+
+    // 2. Drilled breadcrumb mode & stretched playlist height
+    let mut st_crumb = st.clone();
+    st_crumb.pl_height = 260;
+    st_crumb.pl_breadcrumb = Some("DISCOVER WEEKLY".to_string());
+    assert_eq!(skin.hit_rect(&st_crumb, ClassicHit::PlTab(ClassicPlTab::Queue)), None);
+    check_roundtrip(
+        &st_crumb,
+        &[
+            ClassicHit::PlBreadcrumbBack,
+            ClassicHit::PlBreadcrumbPlayAll,
+            ClassicHit::PlSearchBox,
+            ClassicHit::PlSearchSubmit,
+            ClassicHit::PlAdd,
+            ClassicHit::ResizePlHeight,
+            ClassicHit::ResizeGrip,
+        ],
+    );
+
+    // 3. Shade mode
+    let mut st_shade = st.clone();
+    st_shade.shade_mode = true;
+    assert_eq!(skin.hit_rect(&st_shade, ClassicHit::EqToggleOn), None);
+    assert_eq!(skin.hit_rect(&st_shade, ClassicHit::PlAdd), None);
+    assert_eq!(skin.hit_rect(&st_shade, ClassicHit::ResizeGrip), None);
+    check_roundtrip(
+        &st_shade,
+        &[
+            ClassicHit::MainMenu,
+            ClassicHit::ToggleTimeMode,
+            ClassicHit::Prev,
+            ClassicHit::Play,
+            ClassicHit::Pause,
+            ClassicHit::Stop,
+            ClassicHit::Next,
+            ClassicHit::Eject,
+            ClassicHit::MinimizeWindow,
+            ClassicHit::ToggleShade,
+            ClassicHit::CloseWindow,
+        ],
+    );
+
+    // 4. Hidden EQ / hidden PL fallback ResizeGrip rects
+    let mut st_no_pl = st.clone();
+    st_no_pl.show_pl = false;
+    assert_eq!(skin.hit_rect(&st_no_pl, ClassicHit::PlAdd), None);
+    assert_eq!(skin.hit_rect(&st_no_pl, ClassicHit::ResizePlHeight), None);
+    check_roundtrip(&st_no_pl, &[ClassicHit::EqBand(4, 0.0), ClassicHit::ResizeGrip]);
+
+    let mut st_main_only = st_no_pl.clone();
+    st_main_only.show_eq = false;
+    assert_eq!(skin.hit_rect(&st_main_only, ClassicHit::EqBand(0, 0.0)), None);
+    check_roundtrip(&st_main_only, &[ClassicHit::Shuffle, ClassicHit::ResizeGrip]);
+}
+
+#[test]
+fn hit_test_with_rect_returns_distinct_exact_rects_for_duplicate_controls() {
+    let skin = WszSkin::default_clean_room();
+    let st = ClassicRenderState::default();
+    let eq_y = MAIN_HEIGHT as f32;
+    let pl_y = (MAIN_HEIGHT + EQ_HEIGHT) as f32;
+    let pl_bot_y = pl_y + (PL_HEIGHT - 38) as f32;
+
+    // 1. Playlist bottom mini-transport Play vs Main window Play
+    let (h_main_play, r_main_play) = skin.hit_test_with_rect(&st, 48.0, 95.0).unwrap();
+    let (h_pl_play, r_pl_play) = skin
+        .hit_test_with_rect(&st, 145.0, pl_bot_y + 25.0)
+        .unwrap();
+    assert_eq!(h_main_play, ClassicHit::Play);
+    assert_eq!(h_pl_play, ClassicHit::Play);
+    assert_ne!(r_main_play, r_pl_play);
+    assert_eq!(r_main_play, (39.0, 88.0, 23.0, 18.0));
+    assert_eq!(r_pl_play, (142.0, pl_bot_y + 20.0, 9.0, 13.0));
+
+    // Playlist bottom mini-clock ToggleTimeMode vs Main LCD clock
+    let (h_main_clk, r_main_clk) = skin.hit_test_with_rect(&st, 65.0, 32.0).unwrap();
+    let (h_pl_clk, r_pl_clk) = skin
+        .hit_test_with_rect(&st, 205.0, pl_bot_y + 25.0)
+        .unwrap();
+    assert_eq!(h_main_clk, ClassicHit::ToggleTimeMode);
+    assert_eq!(h_pl_clk, ClassicHit::ToggleTimeMode);
+    assert_ne!(r_main_clk, r_pl_clk);
+    assert_eq!(r_pl_clk, (188.0, pl_bot_y + 20.0, 35.0, 13.0));
+
+    // 2. EQ top-right [X] vs Main EQ toggle button
+    let (h_main_eq, r_main_eq) = skin.hit_test_with_rect(&st, 225.0, 62.0).unwrap();
+    let (h_eq_x, r_eq_x) = skin.hit_test_with_rect(&st, 268.0, eq_y + 6.0).unwrap();
+    assert_eq!(h_main_eq, ClassicHit::ToggleEq);
+    assert_eq!(h_eq_x, ClassicHit::ToggleEq);
+    assert_ne!(r_main_eq, r_eq_x);
+    assert_eq!(r_eq_x, (264.0, eq_y + 3.0, 10.0, 9.0));
+
+    // 3. PL top-right [X] vs Main PL toggle button
+    let (h_main_pl, r_main_pl) = skin.hit_test_with_rect(&st, 250.0, 62.0).unwrap();
+    let (h_pl_x, r_pl_x) = skin.hit_test_with_rect(&st, 268.0, pl_y + 6.0).unwrap();
+    assert_eq!(h_main_pl, ClassicHit::TogglePl);
+    assert_eq!(h_pl_x, ClassicHit::TogglePl);
+    assert_ne!(r_main_pl, r_pl_x);
+    assert_eq!(r_pl_x, (264.0, pl_y + 3.0, 10.0, 9.0));
+
+    // 4. Main top-left O, Clutterbar O, and Main bottom-right lightning bolt all return distinct MainMenu rects
+    let (h_tb_menu, r_tb_menu) = skin.hit_test_with_rect(&st, 10.0, 6.0).unwrap();
+    let (h_cl_menu, r_cl_menu) = skin.hit_test_with_rect(&st, 13.0, 26.0).unwrap();
+    let (h_bolt_menu, r_bolt_menu) = skin.hit_test_with_rect(&st, 258.0, 96.0).unwrap();
+    assert_eq!(h_tb_menu, ClassicHit::MainMenu);
+    assert_eq!(h_cl_menu, ClassicHit::MainMenu);
+    assert_eq!(h_bolt_menu, ClassicHit::MainMenu);
+    assert_eq!(r_tb_menu, (6.0, 3.0, 10.0, 9.0));
+    assert_eq!(r_cl_menu, (10.0, 22.0, 8.0, 9.0));
+    assert_eq!(r_bolt_menu, (250.0, 88.0, 19.0, 18.0));
+
+    // 5. Clutterbar V vs Main Visualizer well (both ToggleVis, distinct rects)
+    let (h_vis_well, r_vis_well) = skin.hit_test_with_rect(&st, 50.0, 50.0).unwrap();
+    let (h_cl_vis, r_cl_vis) = skin.hit_test_with_rect(&st, 13.0, 58.0).unwrap();
+    assert_eq!(h_vis_well, ClassicHit::ToggleVis);
+    assert_eq!(h_cl_vis, ClassicHit::ToggleVis);
+    assert_ne!(r_vis_well, r_cl_vis);
+    assert_eq!(r_vis_well, (24.0, 43.0, 76.0, 16.0));
+    assert_eq!(r_cl_vis, (10.0, 55.0, 8.0, 10.0));
 }

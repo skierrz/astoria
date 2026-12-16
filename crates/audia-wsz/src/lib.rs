@@ -3,6 +3,7 @@
 pub mod bmp;
 pub mod clean_default;
 pub(crate) mod font;
+pub mod palette;
 pub mod render;
 pub mod text_configs;
 pub mod zip_loader;
@@ -10,11 +11,12 @@ pub mod zip_loader;
 use bmp::RgbaImage;
 use text_configs::{PleditConfig, RegionMasks, VisColors};
 
+pub use palette::{SkinUiPalette, DIALOG_BORDER_PAD, DIALOG_TITLE_HEIGHT};
 pub use render::{
-    playlist_visible_rows, ClassicHit, ClassicPlayState, ClassicRenderState, ClassicRepeatMode,
-    ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT,
-    MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT,
-    WINAMP_WIDTH,
+    playlist_visible_rows, playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState,
+    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode,
+    EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT,
+    PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, WINAMP_WIDTH,
 };
 pub use zip_loader::WszError;
 
