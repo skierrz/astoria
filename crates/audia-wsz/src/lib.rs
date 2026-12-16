@@ -11,8 +11,10 @@ use bmp::RgbaImage;
 use text_configs::{PleditConfig, RegionMasks, VisColors};
 
 pub use render::{
-    ClassicHit, ClassicPlayState, ClassicRenderState, ClassicTrackRow, ClassicVisMode, EQ_HEIGHT,
-    MAIN_HEIGHT, PL_HEIGHT, SHADE_HEIGHT, WINAMP_WIDTH,
+    playlist_visible_rows, ClassicHit, ClassicPlayState, ClassicRenderState, ClassicRepeatMode,
+    ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT,
+    MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT,
+    WINAMP_WIDTH,
 };
 pub use zip_loader::WszError;
 
