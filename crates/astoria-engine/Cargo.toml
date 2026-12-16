@@ -1,0 +1,10 @@
+[package]
+name = "astoria-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+astoria-wsz = { path = "../astoria-wsz" }
+serde = { version = "1", features = ["derive"] }

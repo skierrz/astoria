@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/astoria-wsz",
+    "crates/astoria-engine",
     "crates/astoria-audio",
     "crates/astoria-providers",
     "crates/astoria-spotify",

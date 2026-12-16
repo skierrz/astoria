@@ -209,6 +209,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "astoria-engine"
+version = "0.1.0"
+dependencies = [
+ "astoria-wsz",
+ "serde",
+]
+
+[[package]]
 name = "astoria-providers"
 version = "0.1.0"
 dependencies = [
