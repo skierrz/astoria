@@ -60,4 +60,4 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -c "import struct; b = open('target/release/audia.exe', 'rb').read(); pe = struct.unpack_from('<I', b, 0x3C)[0]; sub = struct.unpack_from('<H', b, pe + 24 + 68)[0]; print(f'PE Subsystem={sub}'); assert sub == 2, f'expected GUI subsystem 2, got {sub}'"
+          python -c "import struct; b = open('target/release/astoria.exe', 'rb').read(); pe = struct.unpack_from('<I', b, 0x3C)[0]; sub = struct.unpack_from('<H', b, pe + 24 + 68)[0]; print(f'PE Subsystem={sub}'); assert sub == 2, f'expected GUI subsystem 2, got {sub}'"

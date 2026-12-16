@@ -1,11 +1,11 @@
 [workspace]
 members = [
-    "crates/audia-wsz",
-    "crates/audia-audio",
-    "crates/audia-providers",
-    "crates/audia-spotify",
-    "crates/audia-youtube",
-    "crates/audia-app",
+    "crates/astoria-wsz",
+    "crates/astoria-audio",
+    "crates/astoria-providers",
+    "crates/astoria-spotify",
+    "crates/astoria-youtube",
+    "crates/astoria-app",
 ]
 resolver = "2"
 
@@ -13,7 +13,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 authors = ["skier"]
-repository = "https://github.com/skierrz/audia"
+repository = "https://github.com/skierrz/astoria"
 
 [profile.release]
 opt-level = "s"

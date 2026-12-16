@@ -176,6 +176,96 @@ dependencies = [
 ]
 
 [[package]]
+name = "astoria-app"
+version = "0.1.0"
+dependencies = [
+ "astoria-audio",
+ "astoria-providers",
+ "astoria-spotify",
+ "astoria-wsz",
+ "astoria-youtube",
+ "dirs",
+ "iced",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "astoria-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "ringbuf",
+ "souvlaki",
+ "symphonia",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "astoria-providers"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "astoria-spotify"
+version = "0.1.0"
+dependencies = [
+ "astoria-audio",
+ "astoria-providers",
+ "base64 0.22.1",
+ "dirs",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "librespot-connect",
+ "librespot-core",
+ "librespot-metadata",
+ "librespot-playback",
+ "librespot-protocol",
+ "open",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "zip",
+]
+
+[[package]]
+name = "astoria-wsz"
+version = "0.1.0"
+dependencies = [
+ "zip",
+]
+
+[[package]]
+name = "astoria-youtube"
+version = "0.1.0"
+dependencies = [
+ "astoria-audio",
+ "astoria-providers",
+ "dirs",
+ "open",
+ "reqwest",
+ "rusty-opus",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,96 +423,6 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
-name = "audia-app"
-version = "0.1.0"
-dependencies = [
- "audia-audio",
- "audia-providers",
- "audia-spotify",
- "audia-wsz",
- "audia-youtube",
- "dirs",
- "iced",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "audia-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "ringbuf",
- "souvlaki",
- "symphonia",
- "windows 0.62.2",
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "audia-providers"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "audia-spotify"
-version = "0.1.0"
-dependencies = [
- "audia-audio",
- "audia-providers",
- "base64 0.22.1",
- "dirs",
- "flate2",
- "futures-util",
- "getrandom 0.3.4",
- "librespot-connect",
- "librespot-core",
- "librespot-metadata",
- "librespot-playback",
- "librespot-protocol",
- "open",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-tungstenite",
- "zip",
-]
-
-[[package]]
-name = "audia-wsz"
-version = "0.1.0"
-dependencies = [
- "zip",
-]
-
-[[package]]
-name = "audia-youtube"
-version = "0.1.0"
-dependencies = [
- "audia-audio",
- "audia-providers",
- "dirs",
- "open",
- "reqwest",
- "rusty-opus",
- "serde",
- "serde_json",
- "symphonia",
- "tokio",
- "url",
-]
 
 [[package]]
 name = "autocfg"

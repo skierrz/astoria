@@ -1,0 +1,475 @@
+//! Resilient Spotify Web API models, safe JSON deserializers, and bounded 429/5xx retry helpers.
+
+use std::collections::HashSet;
+
+use astoria_providers::{ProviderId, Track, TrackSource};
+use serde::Deserialize;
+
+use crate::SpotifyPlaylistSummary;
+
+/// Represents an available Spotify Connect playback target (Astoria itself, desktop app, receiver,
+/// smart speaker, or phone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyDevice {
+    pub id: String,
+    pub name: String,
+    pub device_type: String,
+    pub is_active: bool,
+    pub volume_percent: Option<u32>,
+}
+
+// ---------- Defensive Spotify Web API JSON models ----------
+
+#[derive(Deserialize, Default)]
+struct ApiPlaylistsPage {
+    #[serde(default)]
+    items: Vec<Option<ApiPlaylistItem>>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiPlaylistItem {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    owner: Option<ApiOwner>,
+    #[serde(default)]
+    tracks: Option<ApiTracksMeta>,
+    #[serde(default)]
+    collaborative: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiOwner {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiTracksMeta {
+    #[serde(default)]
+    total: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiTrackWrapperPage {
+    #[serde(default)]
+    items: Vec<Option<ApiTrackWrapper>>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiTrackWrapper {
+    #[serde(default)]
+    track: Option<ApiTrackItem>,
+    #[serde(default)]
+    is_local: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiSearchResp {
+    #[serde(default)]
+    tracks: Option<ApiTracksList>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiTracksList {
+    #[serde(default)]
+    items: Vec<Option<ApiTrackItem>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiTrackItem {
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    is_local: Option<bool>,
+    #[serde(default, rename = "type")]
+    item_type: Option<String>,
+    #[serde(default)]
+    artists: Option<Vec<Option<ApiNamed>>>,
+    #[serde(default)]
+    album: Option<ApiNamed>,
+    #[serde(default)]
+    show: Option<ApiNamed>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiNamed {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiDevicesResp {
+    #[serde(default)]
+    devices: Vec<Option<ApiDeviceItem>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiDeviceItem {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "type")]
+    device_type: Option<String>,
+    #[serde(default)]
+    is_active: Option<bool>,
+    #[serde(default)]
+    volume_percent: Option<u32>,
+}
+
+fn api_item_to_track(item: ApiTrackItem, wrapper_is_local: bool) -> Option<Track> {
+    if wrapper_is_local || item.is_local.unwrap_or(false) {
+        return None;
+    }
+
+    let uri = item.uri?.trim().to_string();
+    if uri.is_empty() || uri.starts_with("spotify:local:") {
+        return None;
+    }
+
+    let title = item
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled".to_string());
+
+    let is_episode = item.item_type.as_deref() == Some("episode")
+        || uri.starts_with("spotify:episode:");
+
+    let artist = if let Some(artists) = item.artists {
+        let joined = artists
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !joined.is_empty() {
+            joined
+        } else if is_episode {
+            item.show
+                .and_then(|s| s.name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Podcast".to_string())
+        } else {
+            String::new()
+        }
+    } else if is_episode {
+        item.show
+            .and_then(|s| s.name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Podcast".to_string())
+    } else {
+        String::new()
+    };
+
+    let album = item
+        .album
+        .and_then(|a| a.name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if is_episode {
+                "Podcast".to_string()
+            } else {
+                String::new()
+            }
+        });
+
+    let duration_secs = item.duration_ms.map(|ms| (ms / 1000) as u32);
+
+    Some(Track {
+        id: uri.clone(),
+        title,
+        artist,
+        album,
+        duration_secs,
+        provider: ProviderId::Spotify,
+        source: TrackSource::RemoteUri {
+            provider: ProviderId::Spotify,
+            uri,
+        },
+    })
+}
+
+/// Parses a `/v1/me/playlists` JSON page, safely skipping null or incomplete entries.
+/// Returns `(playlists, next_page_url)`.
+pub fn parse_playlists_json(
+    raw: &str,
+) -> Result<(Vec<SpotifyPlaylistSummary>, Option<String>), String> {
+    let page: ApiPlaylistsPage =
+        serde_json::from_str(raw).map_err(|e| format!("playlists JSON parse failed: {e}"))?;
+    let list = page
+        .items
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let id = p.id?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let name = p
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Untitled Playlist".to_string());
+            let owner = p
+                .owner
+                .and_then(|o| o.display_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Spotify".to_string());
+            let track_count = p.tracks.and_then(|t| t.total).unwrap_or(0);
+            let collaborative = p.collaborative.unwrap_or(false);
+            Some(SpotifyPlaylistSummary {
+                id,
+                name,
+                owner,
+                track_count,
+                collaborative,
+                can_edit: collaborative,
+            })
+        })
+        .collect();
+    let next = page.next.filter(|u| !u.trim().is_empty());
+    Ok((list, next))
+}
+
+/// Parses a playlist tracks, liked songs, or recently-played wrapper page JSON.
+/// Safely skips null rows, null tracks, and unplayable `is_local` entries, and handles podcast
+/// episodes or empty/null album objects without panicking.
+pub fn parse_track_wrapper_page_json(raw: &str) -> Result<(Vec<Track>, Option<String>), String> {
+    let page: ApiTrackWrapperPage =
+        serde_json::from_str(raw).map_err(|e| format!("tracks JSON parse failed: {e}"))?;
+    let tracks = page
+        .items
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let local_flag = w.is_local.unwrap_or(false);
+            let item = w.track?;
+            api_item_to_track(item, local_flag)
+        })
+        .collect();
+    let next = page.next.filter(|u| !u.trim().is_empty());
+    Ok((tracks, next))
+}
+
+/// Parses a `/v1/search?type=track` JSON response, skipping null or local items safely.
+pub fn parse_search_tracks_json(raw: &str) -> Result<Vec<Track>, String> {
+    let resp: ApiSearchResp =
+        serde_json::from_str(raw).map_err(|e| format!("search JSON parse failed: {e}"))?;
+    let tracks = resp
+        .tracks
+        .map(|t| {
+            t.items
+                .into_iter()
+                .flatten()
+                .filter_map(|it| api_item_to_track(it, false))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(tracks)
+}
+
+/// Parses `/v1/me/player/devices` JSON into clean `SpotifyDevice` descriptors.
+pub fn parse_devices_json(raw: &str) -> Result<Vec<SpotifyDevice>, String> {
+    let resp: ApiDevicesResp =
+        serde_json::from_str(raw).map_err(|e| format!("devices JSON parse failed: {e}"))?;
+    let devices = resp
+        .devices
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let id = d.id?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let name = d
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Spotify Device".to_string());
+            let device_type = d
+                .device_type
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown".to_string());
+            Some(SpotifyDevice {
+                id,
+                name,
+                device_type,
+                is_active: d.is_active.unwrap_or(false),
+                volume_percent: d.volume_percent.map(|v| v.min(100)),
+            })
+        })
+        .collect();
+    Ok(devices)
+}
+
+/// Parses an HTTP `Retry-After` header value (in integer seconds), clamped to `1..=15` seconds
+/// so transient rate-limit waits stay bounded.
+pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(secs.clamp(1, 15))
+}
+
+/// Extracts deduplicated playable Spotify track URIs from a `get_radio_for_track` JSON payload.
+pub fn extract_radio_track_uris(raw: &[u8], exclude_uri: Option<&str>, limit: usize) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    if let Some(ex) = exclude_uri {
+        seen.insert(ex.to_string());
+    }
+    let mut out = Vec::new();
+
+    for key in ["tracks", "mediaItems"] {
+        if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(u) = item.get("uri").and_then(|u| u.as_str()) {
+                    if u.starts_with("spotify:track:") && seen.insert(u.to_string()) {
+                        out.push(u.to_string());
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts deduplicated, order-preserving Spotify URIs of a given entity `kind`
+/// (for example `"playlist"`, `"track"`, `"album"`, `"artist"`) from raw protobuf or text
+/// `spclient` payloads such as rootlist or recently-played responses.
+pub fn extract_spotify_uris(raw: &[u8], kind: &str, limit: usize) -> Vec<String> {
+    if kind.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = format!("spotify:{kind}:");
+    let text = String::from_utf8_lossy(raw);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(&needle) {
+        let start = cursor + rel;
+        let id_start = start + needle.len();
+        let id_len = text[id_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+
+        if id_len >= 20 && id_len <= 24 {
+            let uri = text[start..id_start + id_len].to_string();
+            if seen.insert(uri.clone()) {
+                out.push(uri);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        cursor = id_start + id_len.max(1);
+    }
+
+    out
+}
+
+#[derive(Deserialize, Default)]
+struct SpClusterResp {
+    #[serde(default)]
+    active_device_id: Option<String>,
+    #[serde(default)]
+    devices: std::collections::HashMap<String, SpClusterDevice>,
+}
+
+#[derive(Deserialize, Default)]
+struct SpClusterDevice {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    device_type: Option<String>,
+    #[serde(default)]
+    volume: Option<u32>,
+    #[serde(default)]
+    can_play: Option<bool>,
+}
+
+/// Parses a native `spclient` `/connect-state/v1/cluster` JSON payload into
+/// `(devices, active_device_id)`.
+pub fn parse_connect_cluster_json(
+    raw: &str,
+) -> Result<(Vec<SpotifyDevice>, Option<String>), String> {
+    let cluster: SpClusterResp =
+        serde_json::from_str(raw).map_err(|e| format!("cluster JSON parse failed: {e}"))?;
+    let active_id = cluster
+        .active_device_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut devices: Vec<SpotifyDevice> = cluster
+        .devices
+        .into_iter()
+        .filter_map(|(map_key, d)| {
+            if d.can_play == Some(false) {
+                return None;
+            }
+            let id = d
+                .device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(map_key);
+            if id.is_empty() {
+                return None;
+            }
+            let name = d
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Spotify Device".to_string());
+            let device_type = d
+                .device_type
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown".to_string());
+            let volume_percent = d
+                .volume
+                .map(|v| ((v.min(65535) as f32 / 65535.0) * 100.0).round() as u32);
+            let is_active = active_id.as_deref() == Some(id.as_str());
+            Some(SpotifyDevice {
+                id,
+                name,
+                device_type,
+                is_active,
+                volume_percent,
+            })
+        })
+        .collect();
+
+    devices.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    Ok((devices, active_id))
+}

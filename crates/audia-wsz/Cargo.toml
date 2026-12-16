@@ -1,7 +1,0 @@
-[package]
-name = "audia-wsz"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-zip = { version = "2", default-features = false, features = ["deflate"] }

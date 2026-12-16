@@ -1,0 +1,27 @@
+[package]
+name = "astoria-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "astoria"
+path = "src/main.rs"
+
+[dependencies]
+astoria-audio = { path = "../astoria-audio" }
+astoria-providers = { path = "../astoria-providers" }
+astoria-spotify = { path = "../astoria-spotify" }
+astoria-wsz = { path = "../astoria-wsz" }
+astoria-youtube = { path = "../astoria-youtube" }
+dirs = "6"
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio", "x11", "wayland"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSCell", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
