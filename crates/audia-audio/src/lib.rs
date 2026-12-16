@@ -21,8 +21,13 @@ use ringbuf::HeapRb;
 
 pub use decoder::{DecodedStream, MediaSource, ReadOnlySource, StreamMeta};
 pub use eq::{EqSettings, Equalizer, EQ_BAND_FREQS, EQ_BAND_LABELS};
-pub use external_pcm::{DspParams, ExternalPcmSink, LiveVisData, SharedAudioBus, SharedDspParams};
-pub use fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
+pub use external_pcm::{
+    external_vis_gain_for_volume, DspParams, ExternalPcmSink, LiveVisData, SharedAudioBus,
+    SharedDspParams,
+};
+pub use fft::{
+    bar_bin_spans, SpectrumAnalyzer, FFT_SIZE, MAX_FREQ_HZ, MIN_FREQ_HZ, NUM_BARS, OSC_SAMPLES,
+};
 pub use loopback::ExternalVisTap;
 pub use media_controls::{MediaCommand, MediaTrackMeta, OsMediaControls};
 
@@ -186,6 +191,17 @@ impl AudioEngine {
 
     pub fn external_vis_pid(&self) -> Option<u32> {
         self.vis_tap.target_pid()
+    }
+
+    /// Sets the external loopback player's linear volume (`0.0..=1.0`, default `1.0`) so
+    /// WASAPI loopback visualization compensates for volume attenuation and preserves
+    /// full-scale pre-volume Winamp levels.
+    pub fn set_external_vis_volume(&self, volume: f32) {
+        self.vis_tap.set_external_vis_volume(volume);
+    }
+
+    pub fn external_vis_volume(&self) -> f32 {
+        self.vis_tap.external_vis_volume()
     }
 
     pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
@@ -398,6 +414,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                     resampled.clear();
                     pending_offset = 0;
                     eq.reset_state();
+                    fft.reset();
                     match DecodedStream::open_path(&path) {
                         Ok(dec) => {
                             let meta = dec.meta.clone();
@@ -442,7 +459,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                         play_state = PlayState::Paused;
                         sink = None;
                         prod = None;
-                        fft.decay_idle();
+                        fft.reset();
                         if let Ok(mut snap) = snapshot.lock() {
                             snap.state = PlayState::Paused;
                             snap.spectrum_bars = [0.0; NUM_BARS];
@@ -457,6 +474,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                     prod = None;
                     resampled.clear();
                     pending_offset = 0;
+                    fft.reset();
                     if let Some(s) = stream.as_mut() {
                         let _ = s.seek_secs(0.0);
                     }
@@ -530,6 +548,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                     play_state = PlayState::Stopped;
                     sink = None;
                     prod = None;
+                    fft.reset();
                     finished_seq = finished_seq.wrapping_add(1);
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.state = PlayState::Stopped;
@@ -557,10 +576,10 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
             let l_in = resampled[pending_offset];
             let r_in = resampled[pending_offset + 1];
             pending_offset += 2;
-            let (l_out, r_out) = eq.process_stereo(l_in, r_in, volume, balance);
+            let ((l_out, r_out), vis_mono) = eq.process_stereo_with_vis(l_in, r_in, volume, balance);
             let _ = p.try_push(l_out);
             let _ = p.try_push(r_out);
-            fft.push_mono((l_out + r_out) * 0.5);
+            fft.push_mono(vis_mono);
         }
 
         if last_fft_publish.elapsed() >= Duration::from_millis(33) {

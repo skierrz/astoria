@@ -3,8 +3,10 @@ use std::io::Cursor;
 
 use audia_audio::decoder::{parse_replaygain_db, DecodedStream};
 use audia_audio::eq::{EqSettings, Equalizer};
-use audia_audio::external_pcm::{ExternalPcmSink, SharedAudioBus, SharedDspParams};
-use audia_audio::fft::{SpectrumAnalyzer, FFT_SIZE, NUM_BARS};
+use audia_audio::external_pcm::{
+    external_vis_gain_for_volume, ExternalPcmSink, SharedAudioBus, SharedDspParams,
+};
+use audia_audio::fft::{bar_bin_spans, SpectrumAnalyzer, FFT_SIZE, NUM_BARS};
 use audia_audio::media_controls::{MediaTrackMeta, OsMediaControls};
 use audia_audio::{AudioEngine, AudioSnapshot, DspParams, PlayState};
 
@@ -592,4 +594,257 @@ fn set_external_vis_pid_none_when_inactive_preserves_shared_bus_vis() {
     assert!(cleared.spectrum_bars.iter().all(|&v| v == 0.0));
     assert!(cleared.spectrum_peaks.iter().all(|&v| v == 0.0));
     assert!(cleared.oscilloscope.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn fft_2048_separates_bass_bars_and_enforces_monotonic_bin_spans() {
+    assert_eq!(FFT_SIZE, 2048);
+
+    // Every bar across common sample rates must have strictly increasing, non-overlapping bins
+    for &sr in &[32000.0_f32, 44100.0, 48000.0, 96000.0] {
+        let spans = bar_bin_spans(sr);
+        for b in 0..NUM_BARS {
+            let (b0, b1) = spans[b];
+            assert!(
+                b0 >= 1 && b1 > b0 && b1 <= FFT_SIZE / 2,
+                "invalid bin span [{b0}, {b1}) at sr={sr} bar={b}"
+            );
+            if b + 1 < NUM_BARS {
+                let (next_b0, _) = spans[b + 1];
+                assert!(
+                    b0 < next_b0 && b1 <= next_b0,
+                    "bars {b} and {} overlap or share bin0 at sr={sr}: [{b0},{b1}) vs {next_b0}",
+                    b + 1
+                );
+            }
+        }
+    }
+
+    // 60 Hz vs 120 Hz vs 220 Hz sine waves must peak in distinct, ascending bass bars
+    let amp = 0.70795_f32; // -3 dBFS
+    for &sr in &[44100.0_f32, 48000.0] {
+        let analyze_tone = |freq_hz: f32| -> (usize, [f32; NUM_BARS]) {
+            let mut analyzer = SpectrumAnalyzer::new();
+            for frame in 0..3 {
+                for i in 0..FFT_SIZE {
+                    let idx = (frame * FFT_SIZE + i) as f32;
+                    let s = amp * (2.0 * PI * freq_hz * idx / sr).sin();
+                    analyzer.push_mono(s);
+                }
+                analyzer.analyze(sr);
+            }
+            let (peak_bar, _) = analyzer
+                .bars
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            (peak_bar, analyzer.bars)
+        };
+
+        let (bar_60, bars_60) = analyze_tone(60.0);
+        let (bar_120, _) = analyze_tone(120.0);
+        let (bar_220, _) = analyze_tone(220.0);
+
+        assert!(
+            bar_60 < bar_120 && bar_120 < bar_220,
+            "expected distinct ascending bass bars at {sr} Hz: 60Hz->{bar_60}, 120Hz->{bar_120}, 220Hz->{bar_220}"
+        );
+        // Verify bass bars 0..5 are NOT cloned identical heights on a 60 Hz tone
+        let min_bass = bars_60[0..5]
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let max_bass = bars_60[0..5]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_bass - min_bass) > 0.35,
+            "bass bars 0..5 should separate sharply on 60 Hz at {sr} Hz, got {:?}",
+            &bars_60[0..5]
+        );
+    }
+}
+
+#[test]
+fn fft_full_scale_tones_punch_into_red_zone_with_tilt_and_gravity_peaks() {
+    let sr = 48000.0_f32;
+
+    let run_tone = |freq_hz: f32, amp: f32| -> (SpectrumAnalyzer, usize, f32) {
+        let mut analyzer = SpectrumAnalyzer::new();
+        for frame in 0..3 {
+            for i in 0..FFT_SIZE {
+                let idx = (frame * FFT_SIZE + i) as f32;
+                let s = amp * (2.0 * PI * freq_hz * idx / sr).sin();
+                analyzer.push_mono(s);
+            }
+            analyzer.analyze(sr);
+        }
+        let (bar, &val) = analyzer
+            .bars
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        (analyzer, bar, val)
+    };
+
+    // Full-scale 0 dBFS and -3 dBFS tones punch above 0.85 (Winamp orange/red top zone)
+    for &(freq, amp, label) in &[
+        (120.0_f32, 1.0_f32, "120 Hz 0 dBFS"),
+        (120.0_f32, 0.70795_f32, "120 Hz -3 dBFS"),
+        (1000.0_f32, 1.0_f32, "1 kHz 0 dBFS"),
+        (1000.0_f32, 0.70795_f32, "1 kHz -3 dBFS"),
+        (4000.0_f32, 0.70795_f32, "4 kHz -3 dBFS"),
+    ] {
+        let (_, bar, val) = run_tone(freq, amp);
+        assert!(
+            val > 0.85,
+            "{label} should punch above 0.85 into red zone, got {val} at bar {bar}"
+        );
+    }
+
+    // Perceptual high-frequency tilt (+2.2 dB/oct above 250 Hz) lifts 4 kHz over 120 Hz at equal -18 dBFS
+    let (_, _, val_120_quiet) = run_tone(120.0, 0.12589);
+    let (_, _, val_4k_quiet) = run_tone(4000.0, 0.12589);
+    assert!(
+        val_4k_quiet > val_120_quiet + 0.08,
+        "expected +2.2 dB/oct tilt to lift 4 kHz ({val_4k_quiet}) above 120 Hz ({val_120_quiet})"
+    );
+
+    // Parabolic gravity peak hold: short hold, then accelerating drop, then clean zero
+    let (mut analyzer, peak_bar, initial_bar) = run_tone(1000.0, 1.0);
+    let initial_peak = analyzer.peaks[peak_bar];
+    assert!(initial_peak >= initial_bar && initial_peak > 0.85);
+
+    // Hold frames: bar drops quickly while peak hovers at initial_peak
+    analyzer.decay_idle();
+    assert!(
+        analyzer.bars[peak_bar] < initial_bar * 0.80,
+        "bar should fall snappily on first decay frame"
+    );
+    assert!(
+        (analyzer.peaks[peak_bar] - initial_peak).abs() < 1e-6,
+        "peak dot should hold briefly before gravity drop"
+    );
+
+    // Finish remaining hold frames and observe accelerating downward velocity
+    for _ in 0..3 {
+        analyzer.decay_idle();
+    }
+    let p_before = analyzer.peaks[peak_bar];
+    analyzer.decay_idle();
+    let p_fall_1 = analyzer.peaks[peak_bar];
+    analyzer.decay_idle();
+    let p_fall_2 = analyzer.peaks[peak_bar];
+    let drop_1 = p_before - p_fall_1;
+    let drop_2 = p_fall_1 - p_fall_2;
+    assert!(
+        drop_1 > 0.0 && drop_2 > drop_1,
+        "peak dot must accelerate parabolically downward: drop_1={drop_1}, drop_2={drop_2}"
+    );
+
+    // Decay to complete silence within 30 frames
+    for _ in 0..25 {
+        analyzer.decay_idle();
+    }
+    assert!(analyzer.bars.iter().all(|&v| v == 0.0));
+    assert!(analyzer.peaks.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn pre_volume_dsp_and_external_vis_volume_compensation_preserve_full_scale_levels() {
+    // 1. Pre-volume visualizer tap in Equalizer::process_stereo_with_vis
+    let mut eq_full = Equalizer::new(48000.0);
+    let mut eq_quarter = Equalizer::new(48000.0);
+    let mut eq_muted = Equalizer::new(48000.0);
+
+    let ((l_full, r_full), vis_full) = eq_full.process_stereo_with_vis(0.7, 0.5, 1.0, 0.0);
+    let ((l_q, r_q), vis_q) = eq_quarter.process_stereo_with_vis(0.7, 0.5, 0.25, -0.5);
+    let ((l_m, r_m), vis_m) = eq_muted.process_stereo_with_vis(0.7, 0.5, 0.0, 0.0);
+
+    assert!((l_full - 0.7).abs() < 1e-6 && (r_full - 0.5).abs() < 1e-6);
+    assert!((l_q - 0.175).abs() < 1e-6 && (r_q - 0.0625).abs() < 1e-6);
+    assert_eq!(l_m, 0.0);
+    assert_eq!(r_m, 0.0);
+    // Visualizer tap stays identical across 100%, 25% panned, and 0% muted volume
+    assert!((vis_full - 0.6).abs() < 1e-6);
+    assert!((vis_q - vis_full).abs() < 1e-6);
+    assert!((vis_m - vis_full).abs() < 1e-6);
+
+    // 2. Compensation gain curve invariants
+    assert!((external_vis_gain_for_volume(1.0) - 1.0).abs() < 1e-6);
+    assert!((external_vis_gain_for_volume(0.25) - 4.0).abs() < 1e-6);
+    assert!((external_vis_gain_for_volume(0.10) - 8.0).abs() < 1e-6);
+    assert!((external_vis_gain_for_volume(0.05) - 8.0).abs() < 1e-6);
+    assert!((external_vis_gain_for_volume(0.005) - 1.0).abs() < 1e-6);
+    assert!((external_vis_gain_for_volume(0.0) - 1.0).abs() < 1e-6);
+
+    // 3. SharedAudioBus & AudioEngine external vis volume compensation on a 25%-volume tone
+    let sr = 48000_u32;
+    let make_stereo_sine = |amp: f32, offset: usize, frames: usize| -> Vec<f32> {
+        let mut buf = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = amp * (2.0 * PI * 1000.0 * ((offset + i) as f32) / sr as f32).sin();
+            buf.push(s);
+            buf.push(s);
+        }
+        buf
+    };
+
+    let bus_full = SharedAudioBus::new();
+    let bus_uncomp = SharedAudioBus::new();
+    let engine = AudioEngine::start();
+    assert!((engine.external_vis_volume() - 1.0).abs() < 1e-6);
+    engine.set_external_vis_volume(0.25);
+    assert!((engine.external_vis_volume() - 0.25).abs() < 1e-6);
+    let bus_comp = engine.shared_bus();
+    assert!((bus_comp.external_vis_volume() - 0.25).abs() < 1e-6);
+
+    // Feed 3 analysis hops of full-scale (0.8) vs 25%-scaled (0.2) 1 kHz stereo sine
+    for hop in 0..3 {
+        let full_chunk = make_stereo_sine(0.8, hop * FFT_SIZE, FFT_SIZE);
+        let quarter_chunk = make_stereo_sine(0.2, hop * FFT_SIZE, FFT_SIZE);
+        bus_full.push_vis_samples_with_rate(&full_chunk, 2, sr);
+        bus_uncomp.push_vis_samples_with_rate(&quarter_chunk, 2, sr);
+        bus_comp.push_vis_samples_with_rate(&quarter_chunk, 2, sr);
+    }
+
+    let vis_full_snap = bus_full.vis_snapshot();
+    let vis_uncomp_snap = bus_uncomp.vis_snapshot();
+    let vis_comp_snap = bus_comp.vis_snapshot();
+
+    let (peak_bar, &full_peak) = vis_full_snap
+        .spectrum_bars
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    let uncomp_val = vis_uncomp_snap.spectrum_bars[peak_bar];
+    let comp_val = vis_comp_snap.spectrum_bars[peak_bar];
+
+    assert!(full_peak > 0.85, "full-scale 1 kHz bar expected > 0.85, got {full_peak}");
+    assert!(
+        comp_val > 0.85,
+        "compensated 25%-volume bar expected > 0.85, got {comp_val}"
+    );
+    assert!(
+        (comp_val - full_peak).abs() < 1e-3,
+        "compensated bar ({comp_val}) must match full-scale ({full_peak})"
+    );
+    assert!(
+        comp_val > uncomp_val + 0.15,
+        "compensated bar ({comp_val}) must lift significantly above uncompensated 25% bar ({uncomp_val})"
+    );
+
+    // Muted (< 0.01) reads natural silence without boosting noise floor
+    let bus_mute = SharedAudioBus::new();
+    bus_mute.set_external_vis_volume(0.005);
+    let tiny_noise = make_stereo_sine(0.001, 0, FFT_SIZE);
+    bus_mute.push_vis_samples_with_rate(&tiny_noise, 2, sr);
+    assert!(
+        bus_mute.vis_snapshot().spectrum_bars.iter().all(|&v| v == 0.0),
+        "volume < 0.01 must not boost near-silent signal"
+    );
 }

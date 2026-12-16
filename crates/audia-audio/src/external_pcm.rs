@@ -2,6 +2,7 @@
 //! to route decoded stereo `f32` audio directly through Audia's 10-band biquad EQ, volume/balance,
 //! live FFT spectrum/oscilloscope analyzer, and cross-platform `cpal` output.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,8 +11,22 @@ use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::HeapRb;
 
 use crate::eq::{EqSettings, Equalizer};
-use crate::fft::{SpectrumAnalyzer, FFT_SIZE, NUM_BARS, OSC_SAMPLES};
+use crate::fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
 use crate::{open_output, resample_linear_stereo, OutputSink};
+
+/// Computes inverse volume compensation gain for an external loopback visualizer feed.
+///
+/// When `volume < 0.01` (muted or near-muted), returns `1.0` so the visualizer reads natural
+/// silence instead of boosting background noise. Otherwise applies `(1.0 / vol.clamp(0.10, 1.0)).min(8.0)`
+/// so lowering an external player's volume does not shrink Winamp visualizer levels.
+#[inline]
+pub fn external_vis_gain_for_volume(volume: f32) -> f32 {
+    if !volume.is_finite() || volume < 0.01 {
+        1.0
+    } else {
+        (1.0 / volume.clamp(0.10, 1.0)).min(8.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SharedDspParams {
@@ -79,6 +94,7 @@ pub struct SharedAudioBus {
     pub dsp: Arc<Mutex<SharedDspParams>>,
     pub vis: Arc<Mutex<LiveVisData>>,
     vis_tap: Arc<Mutex<VisTapState>>,
+    external_vis_volume: Arc<AtomicU32>,
 }
 
 impl Default for SharedAudioBus {
@@ -93,6 +109,7 @@ impl SharedAudioBus {
             dsp: Arc::new(Mutex::new(SharedDspParams::default())),
             vis: Arc::new(Mutex::new(LiveVisData::default())),
             vis_tap: Arc::new(Mutex::new(VisTapState::default())),
+            external_vis_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         }
     }
 
@@ -152,8 +169,31 @@ impl SharedAudioBus {
         self.vis.lock().map(|v| v.clone()).unwrap_or_default()
     }
 
+    /// Sets the external loopback player's linear volume (`0.0..=1.0`, default `1.0`) so
+    /// [`Self::push_vis_samples_with_rate`] can apply inverse gain compensation and preserve
+    /// pre-volume Winamp visualizer levels.
+    pub fn set_external_vis_volume(&self, volume: f32) {
+        let clean = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.external_vis_volume
+            .store(clean.to_bits(), Ordering::Release);
+    }
+
+    /// Returns the currently configured external loopback volume reference (`0.0..=1.0`).
+    pub fn external_vis_volume(&self) -> f32 {
+        f32::from_bits(self.external_vis_volume.load(Ordering::Acquire))
+    }
+
+    /// Returns the active inverse gain multiplier for external loopback visualizer samples.
+    pub fn external_vis_compensation_gain(&self) -> f32 {
+        external_vis_gain_for_volume(self.external_vis_volume())
+    }
+
     /// Feeds interleaved `f32` PCM samples from an external capture source (such as WASAPI
-    /// loopback) into the shared 512-pt Hann FFT spectrum and 76-sample oscilloscope state
+    /// loopback) into the shared 2048-pt Hann FFT spectrum and 76-sample oscilloscope state
     /// without outputting audio to speakers. Assumes a 48 kHz mix rate; use
     /// [`Self::push_vis_samples_with_rate`] when the exact sample rate is known.
     pub fn push_vis_samples(&self, interleaved_f32: &[f32], channels: u16) {
@@ -162,6 +202,9 @@ impl SharedAudioBus {
 
     /// Feeds interleaved `f32` PCM samples at `sample_rate_hz` into the shared visualizer FFT
     /// and oscilloscope analyzer without playing audio back out to speakers.
+    ///
+    /// Automatically applies inverse gain compensation based on [`Self::external_vis_volume`]
+    /// so external loopback audio (e.g. Soloist WASAPI loopback) stays volume-independent.
     pub fn push_vis_samples_with_rate(
         &self,
         interleaved_f32: &[f32],
@@ -178,7 +221,8 @@ impl SharedAudioBus {
         }
 
         let sr = sample_rate_hz.max(8000) as f32;
-        let frame_cadence = ((sr as usize) / 30).max(FFT_SIZE);
+        let frame_cadence = ((sr as usize) / 30).max(512);
+        let gain = self.external_vis_compensation_gain();
 
         let published = {
             let Ok(mut tap) = self.vis_tap.lock() else {
@@ -188,14 +232,14 @@ impl SharedAudioBus {
                 1 => {
                     for &s in interleaved_f32 {
                         let clean = if s.is_finite() { s } else { 0.0 };
-                        tap.fft.push_mono(clean);
+                        tap.fft.push_mono((clean * gain).clamp(-2.0, 2.0));
                     }
                 }
                 2 => {
                     for frame in interleaved_f32.chunks_exact(2) {
                         let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
                         let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-                        tap.fft.push_mono((l + r) * 0.5);
+                        tap.fft.push_mono(((l + r) * 0.5 * gain).clamp(-2.0, 2.0));
                     }
                 }
                 _ => {
@@ -207,7 +251,7 @@ impl SharedAudioBus {
                                 sum += s;
                             }
                         }
-                        tap.fft.push_mono(sum * inv_ch);
+                        tap.fft.push_mono((sum * inv_ch * gain).clamp(-2.0, 2.0));
                     }
                 }
             }
@@ -259,7 +303,7 @@ impl SharedAudioBus {
                 && osc.iter().all(|&v| v == 0.0);
             if fully_quiet {
                 // Clear stale samples from the FFT ring buffer and allow immediate wakeup on resume.
-                tap.fft = SpectrumAnalyzer::new();
+                tap.fft.reset();
                 tap.last_analyze = None;
             } else {
                 tap.last_analyze = Some(Instant::now());
@@ -278,7 +322,7 @@ impl SharedAudioBus {
     /// Immediately resets visualizer bars, peaks, oscilloscope, and analyzer state to zero.
     pub fn clear_vis(&self) {
         if let Ok(mut tap) = self.vis_tap.lock() {
-            tap.fft = SpectrumAnalyzer::new();
+            tap.fft.reset();
             tap.pending_frames = 0;
             tap.last_analyze = None;
         }
@@ -343,7 +387,7 @@ impl ExternalPcmSink {
     pub fn stop(&mut self) {
         self.sink = None;
         self.prod = None;
-        self.fft.decay_idle();
+        self.fft.reset();
         if let Ok(mut v) = self.bus.vis.lock() {
             v.active = false;
             v.spectrum_bars = [0.0; NUM_BARS];
@@ -378,12 +422,12 @@ impl ExternalPcmSink {
                 let l_in = self.resampled[offset];
                 let r_in = self.resampled[offset + 1];
                 offset += 2;
-                let (l_out, r_out) =
+                let ((l_out, r_out), vis_mono) =
                     self.eq
-                        .process_stereo(l_in, r_in, params.volume, params.balance);
+                        .process_stereo_with_vis(l_in, r_in, params.volume, params.balance);
                 let _ = prod.try_push(l_out);
                 let _ = prod.try_push(r_out);
-                self.fft.push_mono((l_out + r_out) * 0.5);
+                self.fft.push_mono(vis_mono);
             }
         }
 

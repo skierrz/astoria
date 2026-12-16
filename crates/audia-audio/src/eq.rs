@@ -216,11 +216,26 @@ impl Equalizer {
     #[inline]
     pub fn process_stereo(
         &mut self,
+        l: f32,
+        r: f32,
+        volume: f32,
+        balance: f32,
+    ) -> (f32, f32) {
+        self.process_stereo_with_vis(l, r, volume, balance).0
+    }
+
+    /// Processes stereo samples through ReplayGain normalization, 10-band EQ, optional mono
+    /// downmix, master volume, balance, and soft-clipping, returning `((l_out, r_out), vis_mono)`
+    /// where `vis_mono` is tapped pre-volume and pre-balance (matching Winamp 2.91 pre-fader
+    /// visualizer levels).
+    #[inline]
+    pub fn process_stereo_with_vis(
+        &mut self,
         mut l: f32,
         mut r: f32,
         volume: f32,
         balance: f32,
-    ) -> (f32, f32) {
+    ) -> ((f32, f32), f32) {
         if self.normalize && (self.normalize_gain - 1.0).abs() > 1e-6 {
             l *= self.normalize_gain;
             r *= self.normalize_gain;
@@ -239,11 +254,17 @@ impl Equalizer {
             l = m;
             r = m;
         }
+        let raw_vis = (l + r) * 0.5;
+        let vis_mono = if raw_vis.is_finite() {
+            raw_vis.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
         let vol = volume.clamp(0.0, 1.0);
         let bal = balance.clamp(-1.0, 1.0);
         let l_gain = vol * (1.0 - bal.max(0.0));
         let r_gain = vol * (1.0 + bal.min(0.0));
-        (soft_clip(l * l_gain), soft_clip(r * r_gain))
+        ((soft_clip(l * l_gain), soft_clip(r * r_gain)), vis_mono)
     }
 }
 

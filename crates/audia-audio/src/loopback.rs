@@ -51,6 +51,18 @@ impl ExternalVisTap {
         self.state.lock().map(|g| g.is_active()).unwrap_or(false)
     }
 
+    /// Sets the external player's current linear volume (`0.0..=1.0`, default `1.0`) so
+    /// loopback visualization compensates for output attenuation and preserves pre-volume
+    /// Winamp levels.
+    pub fn set_external_vis_volume(&self, volume: f32) {
+        self.bus.set_external_vis_volume(volume);
+    }
+
+    /// Returns the currently configured external loopback volume reference (`0.0..=1.0`).
+    pub fn external_vis_volume(&self) -> f32 {
+        self.bus.external_vis_volume()
+    }
+
     /// Stops any active loopback capture immediately and clears live visualizer state.
     pub fn stop(&self) {
         self.set_target_pid(None);
@@ -743,6 +755,8 @@ mod imp {
                         let non_zero =
                             decode_pcm_bytes(raw_bytes, active.format.encoding, &mut pcm_scratch);
                         if non_zero && !pcm_scratch.is_empty() {
+                            // SharedAudioBus applies external_vis_volume inverse gain compensation
+                            // so lowering Soloist's volume does not shrink the Winamp visualizer.
                             bus.push_vis_samples_with_rate(
                                 &pcm_scratch,
                                 active.format.channels,

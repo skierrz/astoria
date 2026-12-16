@@ -3,9 +3,54 @@
 
 use std::f32::consts::PI;
 
-pub const FFT_SIZE: usize = 512;
+pub const FFT_SIZE: usize = 2048;
 pub const NUM_BARS: usize = 19;
 pub const OSC_SAMPLES: usize = 76;
+pub const MIN_FREQ_HZ: f32 = 32.0;
+pub const MAX_FREQ_HZ: f32 = 16000.0;
+
+const TILT_REF_HZ: f32 = 250.0;
+const TILT_DB_PER_OCTAVE: f32 = 2.2;
+const DB_FLOOR: f32 = -44.0;
+const DB_CEIL: f32 = -4.0;
+const DYNAMIC_GAMMA: f32 = 1.15;
+const PEAK_ENERGY_WEIGHT: f32 = 0.65;
+const RMS_ENERGY_WEIGHT: f32 = 0.35;
+
+const BAR_ATTACK: f32 = 0.82;
+const BAR_FALLOFF: f32 = 0.74;
+const PEAK_HOLD_FRAMES: u8 = 4;
+const PEAK_GRAVITY: f32 = 0.0055;
+const PEAK_MAX_VEL: f32 = 0.12;
+
+/// Computes strictly monotonic, non-overlapping FFT bin spans `[bin0, bin1)` for all 19
+/// Winamp spectrum bars from `~32 Hz` up to `16 kHz` (clamped below Nyquist).
+pub fn bar_bin_spans(sample_rate: f32) -> [(usize, usize); NUM_BARS] {
+    let sr = sample_rate.max(8000.0);
+    let min_hz = MIN_FREQ_HZ;
+    let max_hz = (sr * 0.45).min(MAX_FREQ_HZ);
+    let nyquist_bin = FFT_SIZE / 2;
+    let log_ratio = (max_hz / min_hz).ln();
+
+    let mut spans = [(1usize, 2usize); NUM_BARS];
+    let mut prev_bin1 = 1usize;
+    for (b, slot) in spans.iter_mut().enumerate() {
+        let f0 = min_hz * (log_ratio * (b as f32 / NUM_BARS as f32)).exp();
+        let f1 = min_hz * (log_ratio * ((b + 1) as f32 / NUM_BARS as f32)).exp();
+
+        let raw_bin0 = ((f0 * FFT_SIZE as f32) / sr).round().max(1.0) as usize;
+        let max_bin0 = nyquist_bin.saturating_sub(NUM_BARS - b);
+        let bin0 = raw_bin0.max(prev_bin1).min(max_bin0);
+
+        let raw_bin1 = ((f1 * FFT_SIZE as f32) / sr).round() as usize;
+        let max_bin1 = nyquist_bin.saturating_sub(NUM_BARS - 1 - b);
+        let bin1 = raw_bin1.max(bin0 + 1).min(max_bin1);
+
+        *slot = (bin0, bin1);
+        prev_bin1 = bin1;
+    }
+    spans
+}
 
 #[derive(Debug, Clone)]
 pub struct SpectrumAnalyzer {
@@ -14,6 +59,8 @@ pub struct SpectrumAnalyzer {
     hann: [f32; FFT_SIZE],
     pub bars: [f32; NUM_BARS],
     pub peaks: [f32; NUM_BARS],
+    peak_vel: [f32; NUM_BARS],
+    peak_hold: [u8; NUM_BARS],
     pub oscilloscope: [f32; OSC_SAMPLES],
 }
 
@@ -35,8 +82,22 @@ impl SpectrumAnalyzer {
             hann,
             bars: [0.0; NUM_BARS],
             peaks: [0.0; NUM_BARS],
+            peak_vel: [0.0; NUM_BARS],
+            peak_hold: [0; NUM_BARS],
             oscilloscope: [0.0; OSC_SAMPLES],
         }
+    }
+
+    /// Resets the sample ring buffer, spectrum bars, gravity peak hold, and oscilloscope to zero
+    /// while preserving the precomputed Hann window.
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.write_pos = 0;
+        self.bars = [0.0; NUM_BARS];
+        self.peaks = [0.0; NUM_BARS];
+        self.peak_vel = [0.0; NUM_BARS];
+        self.peak_hold = [0; NUM_BARS];
+        self.oscilloscope = [0.0; OSC_SAMPLES];
     }
 
     #[inline]
@@ -45,20 +106,42 @@ impl SpectrumAnalyzer {
         self.write_pos = (self.write_pos + 1) & (FFT_SIZE - 1);
     }
 
+    #[inline]
+    fn update_peak(&mut self, b: usize) {
+        if self.bars[b] >= self.peaks[b] {
+            self.peaks[b] = self.bars[b];
+            self.peak_vel[b] = 0.0;
+            self.peak_hold[b] = PEAK_HOLD_FRAMES;
+        } else if self.peak_hold[b] > 0 {
+            self.peak_hold[b] -= 1;
+        } else {
+            self.peak_vel[b] = (self.peak_vel[b] + PEAK_GRAVITY).min(PEAK_MAX_VEL);
+            self.peaks[b] = (self.peaks[b] - self.peak_vel[b]).max(self.bars[b]);
+            if self.peaks[b] <= self.bars[b] {
+                self.peak_vel[b] = 0.0;
+            }
+            if self.peaks[b] < 0.005 && self.bars[b] == 0.0 {
+                self.peaks[b] = 0.0;
+                self.peak_vel[b] = 0.0;
+            }
+        }
+    }
+
     pub fn decay_idle(&mut self) {
         for i in 0..NUM_BARS {
-            self.bars[i] *= 0.80;
+            self.bars[i] *= BAR_FALLOFF;
             if self.bars[i] < 0.005 {
                 self.bars[i] = 0.0;
             }
-            self.peaks[i] = (self.peaks[i] - 0.03).max(self.bars[i]);
+            self.update_peak(i);
         }
         for s in &mut self.oscilloscope {
             *s *= 0.7;
         }
     }
 
-    /// Computes updated 19-bar logarithmic spectrum + peak hold and 76-sample oscilloscope.
+    /// Computes updated 19-bar logarithmic Winamp 2.91 spectrum + parabolic gravity peak hold
+    /// and 76-sample oscilloscope.
     pub fn analyze(&mut self, sample_rate: f32) {
         let mut re = [0.0_f32; FFT_SIZE];
         let mut im = [0.0_f32; FFT_SIZE];
@@ -76,35 +159,51 @@ impl SpectrumAnalyzer {
         fft_radix2(&mut re, &mut im);
 
         let sr = sample_rate.max(8000.0);
-        let min_hz = 50.0_f32;
-        let max_hz = (sr * 0.45).min(16000.0);
-        let log_ratio = (max_hz / min_hz).ln();
+        let spans = bar_bin_spans(sr);
+        let norm_scale = FFT_SIZE as f32 * 0.25;
+        let hz_per_bin = sr / FFT_SIZE as f32;
+        let db_span = DB_CEIL - DB_FLOOR;
 
-        for b in 0..NUM_BARS {
-            let f0 = min_hz * (log_ratio * (b as f32 / NUM_BARS as f32)).exp();
-            let f1 = min_hz * (log_ratio * ((b + 1) as f32 / NUM_BARS as f32)).exp();
-            let bin0 = ((f0 * FFT_SIZE as f32) / sr).floor().max(1.0) as usize;
-            let bin1 = (((f1 * FFT_SIZE as f32) / sr).ceil() as usize)
-                .max(bin0 + 1)
-                .min(FFT_SIZE / 2);
-
+        for (b, &(bin0, bin1)) in spans.iter().enumerate() {
             let mut max_mag = 0.0_f32;
+            let mut sum_sq = 0.0_f32;
             for k in bin0..bin1 {
-                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.25);
+                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / norm_scale;
                 if mag > max_mag {
                     max_mag = mag;
                 }
+                sum_sq += mag * mag;
             }
-            // Convert to perceptual dB scale (-55 dB .. 0 dB)
-            let db = 20.0 * (max_mag.max(1e-6)).log10();
-            let norm = ((db + 52.0) / 52.0).clamp(0.0, 1.0);
+            let count = (bin1 - bin0).max(1) as f32;
+            let rms_mag = (sum_sq / count).sqrt();
+            let energy = max_mag * PEAK_ENERGY_WEIGHT + rms_mag * RMS_ENERGY_WEIGHT;
+
+            // Winamp perceptual high-frequency tilt (+2.2 dB/octave above 250 Hz)
+            let center_hz = ((bin0 + bin1 - 1) as f32 * 0.5) * hz_per_bin;
+            let tilt_db = if center_hz > TILT_REF_HZ {
+                TILT_DB_PER_OCTAVE * (center_hz / TILT_REF_HZ).log2()
+            } else {
+                0.0
+            };
+
+            // Punchy Winamp 2.91 dynamic mapping (-44 dB .. -4 dB with powf(1.15) curve)
+            let db = 20.0 * energy.max(1e-6).log10() + tilt_db;
+            let linear = ((db - DB_FLOOR) / db_span).clamp(0.0, 1.0);
+            let norm = if linear > 0.0 {
+                linear.powf(DYNAMIC_GAMMA)
+            } else {
+                0.0
+            };
 
             self.bars[b] = if norm > self.bars[b] {
-                self.bars[b] * 0.35 + norm * 0.65
+                self.bars[b] * (1.0 - BAR_ATTACK) + norm * BAR_ATTACK
             } else {
-                self.bars[b] * 0.72 + norm * 0.28
+                self.bars[b] * BAR_FALLOFF + norm * (1.0 - BAR_FALLOFF)
             };
-            self.peaks[b] = self.bars[b].max((self.peaks[b] - 0.025).max(0.0));
+            if self.bars[b] < 0.005 && norm == 0.0 {
+                self.bars[b] = 0.0;
+            }
+            self.update_peak(b);
         }
     }
 }
