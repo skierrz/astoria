@@ -101,6 +101,7 @@ pub struct Equalizer {
     sample_rate: f32,
     settings: EqSettings,
     normalize: bool,
+    mono: bool,
     track_gain_db: Option<f32>,
     normalize_gain: f32,
     preamp_gain: f32,
@@ -115,6 +116,7 @@ impl Equalizer {
             sample_rate: sample_rate.max(8000.0),
             settings: EqSettings::default(),
             normalize: true,
+            mono: false,
             track_gain_db: None,
             normalize_gain: 1.0,
             preamp_gain: 1.0,
@@ -156,6 +158,15 @@ impl Equalizer {
 
     pub fn normalize_enabled(&self) -> bool {
         self.normalize
+    }
+
+    /// Enables or disables mono downmix `(l + r) * 0.5` applied before balance and master volume.
+    pub fn set_mono(&mut self, mono: bool) {
+        self.mono = mono;
+    }
+
+    pub fn mono(&self) -> bool {
+        self.mono
     }
 
     /// Sets optional per-track ReplayGain / loudness gain in dB (clamped to [-18, +12] dB).
@@ -222,6 +233,11 @@ impl Equalizer {
                 l = self.left[i].process(c, l);
                 r = self.right[i].process(c, r);
             }
+        }
+        if self.mono {
+            let m = (l + r) * 0.5;
+            l = m;
+            r = m;
         }
         let vol = volume.clamp(0.0, 1.0);
         let bal = balance.clamp(-1.0, 1.0);

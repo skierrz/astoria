@@ -6,6 +6,7 @@ pub mod decoder;
 pub mod eq;
 pub mod external_pcm;
 pub mod fft;
+pub mod loopback;
 pub mod media_controls;
 
 use std::path::PathBuf;
@@ -20,8 +21,9 @@ use ringbuf::HeapRb;
 
 pub use decoder::{DecodedStream, MediaSource, ReadOnlySource, StreamMeta};
 pub use eq::{EqSettings, Equalizer, EQ_BAND_FREQS, EQ_BAND_LABELS};
-pub use external_pcm::{ExternalPcmSink, LiveVisData, SharedAudioBus, SharedDspParams};
+pub use external_pcm::{DspParams, ExternalPcmSink, LiveVisData, SharedAudioBus, SharedDspParams};
 pub use fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
+pub use loopback::ExternalVisTap;
 pub use media_controls::{MediaCommand, MediaTrackMeta, OsMediaControls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct AudioSnapshot {
     pub bitrate_kbps: u32,
     pub sample_rate_hz: u32,
     pub channels: u16,
+    pub mono: bool,
     pub codec: String,
     pub spectrum_bars: [f32; NUM_BARS],
     pub spectrum_peaks: [f32; NUM_BARS],
@@ -56,6 +59,7 @@ impl Default for AudioSnapshot {
             bitrate_kbps: 0,
             sample_rate_hz: 44100,
             channels: 2,
+            mono: false,
             codec: "IDLE".to_string(),
             spectrum_bars: [0.0; NUM_BARS],
             spectrum_peaks: [0.0; NUM_BARS],
@@ -77,6 +81,7 @@ enum EngineCmd {
     SetBalance(f32),
     SetEq(EqSettings),
     SetNormalize(bool),
+    SetMono(bool),
     SetTrackGainDb(Option<f32>),
     Shutdown,
 }
@@ -85,6 +90,7 @@ pub struct AudioEngine {
     tx: Sender<EngineCmd>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     shared_bus: SharedAudioBus,
+    vis_tap: ExternalVisTap,
 }
 
 impl AudioEngine {
@@ -92,6 +98,7 @@ impl AudioEngine {
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let shared_bus = SharedAudioBus::new();
+        let vis_tap = ExternalVisTap::new(shared_bus.clone());
         let snap_clone = Arc::clone(&snapshot);
         thread::Builder::new()
             .name("audia-audio".to_string())
@@ -101,6 +108,7 @@ impl AudioEngine {
             tx,
             snapshot,
             shared_bus,
+            vis_tap,
         }
     }
 
@@ -157,6 +165,29 @@ impl AudioEngine {
         let _ = self.tx.send(EngineCmd::SetNormalize(enabled));
     }
 
+    pub fn set_mono(&self, mono: bool) {
+        self.shared_bus.set_mono(mono);
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.mono = mono;
+        }
+        let _ = self.tx.send(EngineCmd::SetMono(mono));
+    }
+
+    pub fn mono(&self) -> bool {
+        self.shared_bus.mono()
+    }
+
+    /// Targets an external player process ID (such as Spotify Soloist) for real-time
+    /// visualizer loopback capture into [`SharedAudioBus`]. Pass `None` to stop capture
+    /// immediately (0% CPU) and clear the live visualizer state.
+    pub fn set_external_vis_pid(&self, pid: Option<u32>) {
+        self.vis_tap.set_target_pid(pid);
+    }
+
+    pub fn external_vis_pid(&self) -> Option<u32> {
+        self.vis_tap.target_pid()
+    }
+
     pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
         self.shared_bus.set_track_gain_db(gain_db);
         let _ = self.tx.send(EngineCmd::SetTrackGainDb(gain_db));
@@ -165,6 +196,7 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.vis_tap.stop();
         let _ = self.tx.send(EngineCmd::Shutdown);
     }
 }
@@ -455,6 +487,12 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 }
                 EngineCmd::SetNormalize(enabled) => {
                     eq.set_normalize(enabled);
+                }
+                EngineCmd::SetMono(enabled) => {
+                    eq.set_mono(enabled);
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.mono = enabled;
+                    }
                 }
                 EngineCmd::SetTrackGainDb(gain_db) => {
                     eq.set_track_gain_db(gain_db);

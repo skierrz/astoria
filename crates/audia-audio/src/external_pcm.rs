@@ -10,7 +10,7 @@ use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::HeapRb;
 
 use crate::eq::{EqSettings, Equalizer};
-use crate::fft::{SpectrumAnalyzer, NUM_BARS, OSC_SAMPLES};
+use crate::fft::{SpectrumAnalyzer, FFT_SIZE, NUM_BARS, OSC_SAMPLES};
 use crate::{open_output, resample_linear_stereo, OutputSink};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,8 +19,12 @@ pub struct SharedDspParams {
     pub balance: f32,
     pub eq: EqSettings,
     pub normalize: bool,
+    pub mono: bool,
     pub track_gain_db: Option<f32>,
 }
+
+/// Alias for [`SharedDspParams`].
+pub type DspParams = SharedDspParams;
 
 impl Default for SharedDspParams {
     fn default() -> Self {
@@ -29,6 +33,7 @@ impl Default for SharedDspParams {
             balance: 0.0,
             eq: EqSettings::default(),
             normalize: true,
+            mono: false,
             track_gain_db: None,
         }
     }
@@ -53,10 +58,27 @@ impl Default for LiveVisData {
     }
 }
 
+struct VisTapState {
+    fft: SpectrumAnalyzer,
+    pending_frames: usize,
+    last_analyze: Option<Instant>,
+}
+
+impl Default for VisTapState {
+    fn default() -> Self {
+        Self {
+            fft: SpectrumAnalyzer::new(),
+            pending_frames: 0,
+            last_analyze: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedAudioBus {
     pub dsp: Arc<Mutex<SharedDspParams>>,
     pub vis: Arc<Mutex<LiveVisData>>,
+    vis_tap: Arc<Mutex<VisTapState>>,
 }
 
 impl Default for SharedAudioBus {
@@ -70,6 +92,7 @@ impl SharedAudioBus {
         Self {
             dsp: Arc::new(Mutex::new(SharedDspParams::default())),
             vis: Arc::new(Mutex::new(LiveVisData::default())),
+            vis_tap: Arc::new(Mutex::new(VisTapState::default())),
         }
     }
 
@@ -101,6 +124,16 @@ impl SharedAudioBus {
         self.dsp.lock().map(|d| d.normalize).unwrap_or(true)
     }
 
+    pub fn set_mono(&self, mono: bool) {
+        if let Ok(mut d) = self.dsp.lock() {
+            d.mono = mono;
+        }
+    }
+
+    pub fn mono(&self) -> bool {
+        self.dsp.lock().map(|d| d.mono).unwrap_or(false)
+    }
+
     pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
         if let Ok(mut d) = self.dsp.lock() {
             d.track_gain_db = gain_db.filter(|g| g.is_finite());
@@ -117,6 +150,144 @@ impl SharedAudioBus {
 
     pub fn vis_snapshot(&self) -> LiveVisData {
         self.vis.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// Feeds interleaved `f32` PCM samples from an external capture source (such as WASAPI
+    /// loopback) into the shared 512-pt Hann FFT spectrum and 76-sample oscilloscope state
+    /// without outputting audio to speakers. Assumes a 48 kHz mix rate; use
+    /// [`Self::push_vis_samples_with_rate`] when the exact sample rate is known.
+    pub fn push_vis_samples(&self, interleaved_f32: &[f32], channels: u16) {
+        self.push_vis_samples_with_rate(interleaved_f32, channels, 48000);
+    }
+
+    /// Feeds interleaved `f32` PCM samples at `sample_rate_hz` into the shared visualizer FFT
+    /// and oscilloscope analyzer without playing audio back out to speakers.
+    pub fn push_vis_samples_with_rate(
+        &self,
+        interleaved_f32: &[f32],
+        channels: u16,
+        sample_rate_hz: u32,
+    ) {
+        if interleaved_f32.is_empty() || channels == 0 {
+            return;
+        }
+        let ch = channels as usize;
+        let frame_count = interleaved_f32.len() / ch;
+        if frame_count == 0 {
+            return;
+        }
+
+        let sr = sample_rate_hz.max(8000) as f32;
+        let frame_cadence = ((sr as usize) / 30).max(FFT_SIZE);
+
+        let published = {
+            let Ok(mut tap) = self.vis_tap.lock() else {
+                return;
+            };
+            match ch {
+                1 => {
+                    for &s in interleaved_f32 {
+                        let clean = if s.is_finite() { s } else { 0.0 };
+                        tap.fft.push_mono(clean);
+                    }
+                }
+                2 => {
+                    for frame in interleaved_f32.chunks_exact(2) {
+                        let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                        let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                        tap.fft.push_mono((l + r) * 0.5);
+                    }
+                }
+                _ => {
+                    let inv_ch = 1.0 / (ch as f32);
+                    for frame in interleaved_f32.chunks_exact(ch) {
+                        let mut sum = 0.0_f32;
+                        for &s in frame {
+                            if s.is_finite() {
+                                sum += s;
+                            }
+                        }
+                        tap.fft.push_mono(sum * inv_ch);
+                    }
+                }
+            }
+
+            tap.pending_frames = tap.pending_frames.saturating_add(frame_count);
+            let due_by_time = tap
+                .last_analyze
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(33));
+            let due_by_frames = tap.pending_frames >= frame_cadence;
+
+            if due_by_time || due_by_frames {
+                tap.fft.analyze(sr);
+                tap.pending_frames = 0;
+                tap.last_analyze = Some(Instant::now());
+                Some((tap.fft.bars, tap.fft.peaks, tap.fft.oscilloscope))
+            } else {
+                None
+            }
+        };
+
+        if let Some((bars, peaks, osc)) = published {
+            if let Ok(mut v) = self.vis.lock() {
+                v.active = true;
+                v.spectrum_bars = bars;
+                v.spectrum_peaks = peaks;
+                v.oscilloscope = osc;
+            }
+        }
+    }
+
+    /// Gently decays live visualizer bars, peaks, and oscilloscope toward zero when an external
+    /// capture source is temporarily silent or paused.
+    pub fn decay_vis(&self) {
+        let decayed = {
+            let Ok(mut tap) = self.vis_tap.lock() else {
+                return;
+            };
+            tap.fft.decay_idle();
+            for s in &mut tap.fft.oscilloscope {
+                if s.abs() < 0.002 {
+                    *s = 0.0;
+                }
+            }
+            let bars = tap.fft.bars;
+            let peaks = tap.fft.peaks;
+            let osc = tap.fft.oscilloscope;
+            let fully_quiet = bars.iter().all(|&v| v == 0.0)
+                && peaks.iter().all(|&v| v == 0.0)
+                && osc.iter().all(|&v| v == 0.0);
+            if fully_quiet {
+                // Clear stale samples from the FFT ring buffer and allow immediate wakeup on resume.
+                tap.fft = SpectrumAnalyzer::new();
+                tap.last_analyze = None;
+            } else {
+                tap.last_analyze = Some(Instant::now());
+            }
+            tap.pending_frames = 0;
+            (bars, peaks, osc)
+        };
+
+        if let Ok(mut v) = self.vis.lock() {
+            v.spectrum_bars = decayed.0;
+            v.spectrum_peaks = decayed.1;
+            v.oscilloscope = decayed.2;
+        }
+    }
+
+    /// Immediately resets visualizer bars, peaks, oscilloscope, and analyzer state to zero.
+    pub fn clear_vis(&self) {
+        if let Ok(mut tap) = self.vis_tap.lock() {
+            tap.fft = SpectrumAnalyzer::new();
+            tap.pending_frames = 0;
+            tap.last_analyze = None;
+        }
+        if let Ok(mut v) = self.vis.lock() {
+            v.active = false;
+            v.spectrum_bars = [0.0; NUM_BARS];
+            v.spectrum_peaks = [0.0; NUM_BARS];
+            v.oscilloscope = [0.0; OSC_SAMPLES];
+        }
     }
 }
 
@@ -189,6 +360,7 @@ impl ExternalPcmSink {
         let params = self.bus.dsp.lock().map(|d| *d).unwrap_or_default();
         self.eq.set_settings(params.eq);
         self.eq.set_normalize(params.normalize);
+        self.eq.set_mono(params.mono);
         self.eq.set_track_gain_db(params.track_gain_db);
 
         resample_linear_stereo(samples, src_sample_rate, self.out_rate, &mut self.resampled);

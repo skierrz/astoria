@@ -6,7 +6,7 @@ use audia_audio::eq::{EqSettings, Equalizer};
 use audia_audio::external_pcm::{ExternalPcmSink, SharedAudioBus, SharedDspParams};
 use audia_audio::fft::{SpectrumAnalyzer, FFT_SIZE, NUM_BARS};
 use audia_audio::media_controls::{MediaTrackMeta, OsMediaControls};
-use audia_audio::PlayState;
+use audia_audio::{AudioEngine, AudioSnapshot, DspParams, PlayState};
 
 /// Generates an uncompressed 16-bit PCM stereo WAV in memory for zero-disk roundtrip tests.
 fn synthesize_stereo_wav(
@@ -376,4 +376,220 @@ fn os_media_controls_headless_fallback_never_panics() {
         assert!(win_no_hwnd.poll_events().is_empty());
         win_no_hwnd.set_playback(PlayState::Stopped, None);
     }
+}
+
+#[test]
+fn mono_downmix_sums_channels_before_balance_and_volume() {
+    let mut eq = Equalizer::new(48000.0);
+    assert!(!eq.mono(), "mono must default to false");
+
+    // Stereo passthrough keeps L and R distinct
+    let (sl, sr) = eq.process_stereo(0.8, -0.2, 1.0, 0.0);
+    assert!((sl - 0.8).abs() < 1e-6);
+    assert!((sr + 0.2).abs() < 1e-6);
+
+    // Mono enabled: exact (l + r) * 0.5 on both channels with center balance
+    eq.set_mono(true);
+    assert!(eq.mono());
+    let (ml, mr) = eq.process_stereo(0.8, -0.2, 1.0, 0.0);
+    assert!((ml - 0.3).abs() < 1e-6, "mono center L={ml}");
+    assert!((mr - 0.3).abs() < 1e-6, "mono center R={mr}");
+
+    // Mono + full left balance (-1.0): summed signal panned left, right silenced
+    let (ml, mr) = eq.process_stereo(0.8, 0.2, 1.0, -1.0);
+    assert!((ml - 0.5).abs() < 1e-6, "mono full left L={ml}");
+    assert!(mr.abs() < 1e-6, "mono full left R={mr}");
+
+    // Mono + full right balance (+1.0): summed signal panned right, left silenced
+    let (ml, mr) = eq.process_stereo(0.8, 0.2, 1.0, 1.0);
+    assert!(ml.abs() < 1e-6, "mono full right L={ml}");
+    assert!((mr - 0.5).abs() < 1e-6, "mono full right R={mr}");
+
+    // Mono + half right balance (+0.5) + half volume (0.5):
+    // m = (0.8 + 0.0) * 0.5 = 0.4; l_gain = 0.25 -> 0.1, r_gain = 0.5 -> 0.2
+    let (ml, mr) = eq.process_stereo(0.8, 0.0, 0.5, 0.5);
+    assert!((ml - 0.1).abs() < 1e-6, "mono half right L={ml}");
+    assert!((mr - 0.2).abs() < 1e-6, "mono half right R={mr}");
+
+    // Turning mono back off restores stereo separation
+    eq.set_mono(false);
+    let (sl2, sr2) = eq.process_stereo(0.7, -0.3, 1.0, 0.0);
+    assert!((sl2 - 0.7).abs() < 1e-6);
+    assert!((sr2 + 0.3).abs() < 1e-6);
+
+    // Verify defaults and bus/engine plumbing
+    assert!(!SharedDspParams::default().mono);
+    assert!(!DspParams::default().mono);
+    assert!(!AudioSnapshot::default().mono);
+
+    let bus = SharedAudioBus::new();
+    assert!(!bus.mono());
+    bus.set_mono(true);
+    assert!(bus.mono());
+    assert!(bus.dsp_snapshot().mono);
+    bus.set_mono(false);
+    assert!(!bus.mono());
+}
+
+#[test]
+fn shared_audio_bus_push_vis_samples_analyzes_1khz_and_clear_vis_resets() {
+    let bus = SharedAudioBus::new();
+
+    // Edge cases: empty / zero channels are safe no-ops
+    bus.push_vis_samples(&[], 2);
+    bus.push_vis_samples(&[0.5, -0.5], 0);
+    assert!(!bus.vis_snapshot().active);
+
+    // Feed 1024 stereo frames of a 1 kHz sine wave at 48 kHz
+    let sr = 48000.0_f32;
+    let frames = FFT_SIZE * 2;
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let sample = 0.8 * (2.0 * PI * 1000.0 * (i as f32) / sr).sin();
+        interleaved.push(sample);
+        interleaved.push(sample);
+    }
+
+    bus.push_vis_samples(&interleaved, 2);
+    let vis = bus.vis_snapshot();
+    assert!(vis.active, "push_vis_samples must activate live visualizer");
+
+    let (peak_bar, peak_val) = vis
+        .spectrum_bars
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    assert!(
+        *peak_val > 0.4,
+        "expected strong 1 kHz bar magnitude, got {peak_val} at bar {peak_bar}"
+    );
+    assert!(
+        vis.spectrum_peaks[peak_bar] >= *peak_val && vis.spectrum_peaks[peak_bar] > 0.4,
+        "expected non-zero peak hold matching bar {peak_bar}, got {}",
+        vis.spectrum_peaks[peak_bar]
+    );
+
+    let max_osc = vis
+        .oscilloscope
+        .iter()
+        .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+    assert!(
+        max_osc > 0.5,
+        "expected non-zero oscilloscope waveform for 1 kHz sine, got max={max_osc}"
+    );
+
+    // decay_vis smoothly decays bars, peaks, and oscilloscope to zero when idle
+    for _ in 0..50 {
+        bus.decay_vis();
+    }
+    let decayed = bus.vis_snapshot();
+    assert!(decayed.spectrum_bars.iter().all(|&v| v == 0.0));
+    assert!(decayed.spectrum_peaks.iter().all(|&v| v == 0.0));
+    assert!(decayed.oscilloscope.iter().all(|&v| v == 0.0));
+
+    // Re-push mono (1-channel) 1 kHz tone and verify clear_vis resets immediately
+    let mono_1k: Vec<f32> = (0..frames)
+        .map(|i| 0.75 * (2.0 * PI * 1000.0 * (i as f32) / sr).sin())
+        .collect();
+    bus.push_vis_samples(&mono_1k, 1);
+    assert!(bus.vis_snapshot().spectrum_bars.iter().any(|&v| v > 0.4));
+
+    // clear_vis resets bars, peaks, oscilloscope, and active flag cleanly to zero
+    bus.clear_vis();
+    let cleared = bus.vis_snapshot();
+    assert!(!cleared.active);
+    assert!(cleared.spectrum_bars.iter().all(|&v| v == 0.0));
+    assert!(cleared.spectrum_peaks.iter().all(|&v| v == 0.0));
+    assert!(cleared.oscilloscope.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn external_vis_pid_and_engine_drop_teardown_cleanly_without_hanging() {
+    use std::time::{Duration, Instant};
+
+    let engine = AudioEngine::start();
+    assert!(!engine.mono());
+    assert!(!engine.snapshot().mono);
+    engine.set_mono(true);
+    assert!(engine.mono());
+    assert!(engine.snapshot().mono);
+    assert!(engine.shared_bus().mono());
+
+    assert_eq!(engine.external_vis_pid(), None);
+
+    // Target current process PID, verify idempotent repeat call and fast teardown on None
+    let pid = std::process::id();
+    engine.set_external_vis_pid(Some(pid));
+    assert_eq!(engine.external_vis_pid(), Some(pid));
+    engine.set_external_vis_pid(Some(pid)); // idempotent
+    std::thread::sleep(Duration::from_millis(60));
+
+    let t0 = Instant::now();
+    engine.set_external_vis_pid(None);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "set_external_vis_pid(None) took too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(engine.external_vis_pid(), None);
+    assert!(!engine.shared_bus().vis_snapshot().active);
+
+    // Restart tap and verify Drop cleans up promptly without hanging
+    engine.set_external_vis_pid(Some(pid));
+    std::thread::sleep(Duration::from_millis(40));
+
+    let t1 = Instant::now();
+    drop(engine);
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "AudioEngine::drop took too long: {:?}",
+        t1.elapsed()
+    );
+}
+
+#[test]
+fn set_external_vis_pid_none_when_inactive_preserves_shared_bus_vis() {
+    let engine = AudioEngine::start();
+    assert_eq!(engine.external_vis_pid(), None);
+
+    // Populate SharedAudioBus with a 1 kHz sine wave (as YouTube or legacy librespot would).
+    let sr = 48000.0_f32;
+    let frames = FFT_SIZE * 2;
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let sample = 0.8 * (2.0 * PI * 1000.0 * (i as f32) / sr).sin();
+        interleaved.push(sample);
+        interleaved.push(sample);
+    }
+    let bus = engine.shared_bus();
+    bus.push_vis_samples(&interleaved, 2);
+
+    let before = bus.vis_snapshot();
+    assert!(before.active);
+    assert!(
+        before.spectrum_bars.iter().any(|&v| v > 0.4),
+        "expected strong 1 kHz bar before None no-op"
+    );
+
+    // Calling set_external_vis_pid(None) or Some(0) while already None must NOT wipe vis state.
+    engine.set_external_vis_pid(None);
+    engine.set_external_vis_pid(Some(0));
+    engine.set_external_vis_pid(None);
+
+    let after = bus.vis_snapshot();
+    assert!(after.active, "None -> None must not clear active vis");
+    assert_eq!(after.spectrum_bars, before.spectrum_bars);
+    assert_eq!(after.spectrum_peaks, before.spectrum_peaks);
+    assert_eq!(after.oscilloscope, before.oscilloscope);
+
+    // Transitioning from an active PID back to None must still clear vis state cleanly.
+    engine.set_external_vis_pid(Some(std::process::id()));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    engine.set_external_vis_pid(None);
+    let cleared = bus.vis_snapshot();
+    assert!(!cleared.active);
+    assert!(cleared.spectrum_bars.iter().all(|&v| v == 0.0));
+    assert!(cleared.spectrum_peaks.iter().all(|&v| v == 0.0));
+    assert!(cleared.oscilloscope.iter().all(|&v| v == 0.0));
 }
