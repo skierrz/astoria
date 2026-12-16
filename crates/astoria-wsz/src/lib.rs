@@ -13,10 +13,11 @@ use text_configs::{PleditConfig, RegionMasks, VisColors};
 
 pub use palette::{SkinUiPalette, DIALOG_BORDER_PAD, DIALOG_TITLE_HEIGHT};
 pub use render::{
-    playlist_visible_rows, playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState,
-    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode,
-    EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT,
-    PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, WINAMP_WIDTH,
+    playlist_visible_rows, playlist_visible_rows_for, rgba_to_bgra_u32, ClassicHit, ClassicPlTab,
+    ClassicPlayState, ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow,
+    ClassicVisMode, WinampWindowKind, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH,
+    MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, VIS_HEIGHT,
+    VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
 };
 pub use zip_loader::WszError;
 

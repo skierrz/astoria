@@ -1,11 +1,12 @@
 use astoria_wsz::bmp::{decode_bmp, RgbaImage};
 use astoria_wsz::text_configs::{PleditConfig, RegionMasks, VisColors};
 use astoria_wsz::{
-    playlist_visible_rows, playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState,
-    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, SkinUiPalette,
-    WszSkin, DIALOG_BORDER_PAD, DIALOG_TITLE_HEIGHT, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT,
-    MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT,
-    WINAMP_WIDTH,
+    playlist_visible_rows, playlist_visible_rows_for, rgba_to_bgra_u32, ClassicHit, ClassicPlTab,
+    ClassicPlayState, ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow,
+    ClassicVisMode, SkinUiPalette, WinampWindowKind, WszSkin, DIALOG_BORDER_PAD,
+    DIALOG_TITLE_HEIGHT, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X,
+    MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH,
+    VIS_X, VIS_Y, WINAMP_WIDTH,
 };
 
 /// Builds a valid 8-bit BI_RLE8 BMP with an intentionally oversized `biSizeImage` header,
@@ -1645,4 +1646,495 @@ fn hit_test_with_rect_returns_distinct_exact_rects_for_duplicate_controls() {
     assert_ne!(r_vis_well, r_cl_vis);
     assert_eq!(r_vis_well, (24.0, 43.0, 76.0, 16.0));
     assert_eq!(r_cl_vis, (10.0, 55.0, 8.0, 10.0));
+}
+
+#[test]
+fn modular_per_window_renderers_match_dimensions_and_composite_pixels() {
+    let skin = WszSkin::default_clean_room();
+    let mut st = ClassicRenderState::default();
+    st.play_state = ClassicPlayState::Playing;
+    st.elapsed_secs = 83;
+    st.duration_secs = 245;
+    st.track_marquee = "MODULAR WINAMP 2.91 DOCKING ENGINE TEST TRACK".to_string();
+    st.marquee_offset = 19;
+    st.volume = 0.65;
+    st.balance = -0.25;
+    st.shuffle = ClassicShuffleMode::Smart;
+    st.repeat = ClassicRepeatMode::One;
+    st.eq_enabled = true;
+    st.eq_auto = true;
+    st.eq_preamp_db = 3.5;
+    st.eq_bands_db = [6.0, 4.0, 2.0, 0.0, -2.0, -4.0, -1.0, 2.5, 5.0, 7.0];
+    for i in 0..19 {
+        st.spectrum_bars[i] = (i as f32 + 1.0) / 19.0;
+        st.spectrum_peaks[i] = ((i as f32 + 2.0) / 20.0).min(1.0);
+    }
+    for i in 0..15 {
+        st.playlist_rows.push(ClassicTrackRow {
+            label: format!("Modular Track {i}"),
+            duration_text: "03:42".to_string(),
+            is_current: i == 2,
+        });
+    }
+    st.playlist_scroll = 1;
+    st.pl_search_text = "modular".to_string();
+    st.pl_search_focused = true;
+
+    // 1. Default pl_height (145)
+    st.pl_height = PL_HEIGHT;
+    let composite = skin.render_composite(&st);
+    let main_img = skin.render_main_window(&st);
+    let eq_img = skin.render_eq_window(&st);
+    let pl_145 = skin.render_playlist_window(&st);
+
+    assert_eq!((main_img.width, main_img.height), (WINAMP_WIDTH, MAIN_HEIGHT));
+    assert_eq!((eq_img.width, eq_img.height), (WINAMP_WIDTH, EQ_HEIGHT));
+    assert_eq!((pl_145.width, pl_145.height), (WINAMP_WIDTH, 145));
+
+    for y in 0..MAIN_HEIGHT {
+        for x in 0..WINAMP_WIDTH {
+            assert_eq!(
+                main_img.get_pixel(x, y),
+                composite.get_pixel(x, y),
+                "main pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+    for y in 0..EQ_HEIGHT {
+        for x in 0..WINAMP_WIDTH {
+            assert_eq!(
+                eq_img.get_pixel(x, y),
+                composite.get_pixel(x, MAIN_HEIGHT + y),
+                "eq pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+    for y in 0..145 {
+        for x in 0..WINAMP_WIDTH {
+            assert_eq!(
+                pl_145.get_pixel(x, y),
+                composite.get_pixel(x, MAIN_HEIGHT + EQ_HEIGHT + y),
+                "playlist(145) pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 2. Stretched pl_height (232)
+    let mut st_232 = st.clone();
+    st_232.pl_height = 232;
+    let comp_232 = skin.render_composite(&st_232);
+    let pl_232 = skin.render_playlist_window(&st_232);
+    assert_eq!((pl_232.width, pl_232.height), (WINAMP_WIDTH, 232));
+    for y in 0..232 {
+        for x in 0..WINAMP_WIDTH {
+            assert_eq!(
+                pl_232.get_pixel(x, y),
+                comp_232.get_pixel(x, MAIN_HEIGHT + EQ_HEIGHT + y),
+                "playlist(232) pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 3. Shade mode (275x14)
+    let mut st_shade = st.clone();
+    st_shade.shade_mode = true;
+    let comp_shade = skin.render_composite(&st_shade);
+    let main_shade = skin.render_main_window(&st_shade);
+    assert_eq!((main_shade.width, main_shade.height), (WINAMP_WIDTH, SHADE_HEIGHT));
+    assert_eq!(main_shade.pixels, comp_shade.pixels);
+}
+
+#[test]
+fn zero_alloc_bgra_blitters_write_exact_pixels_strictly_in_bounds() {
+    assert_eq!(rgba_to_bgra_u32([0x12, 0x34, 0x56, 0xFF]), 0xFF12_3456);
+    assert_eq!(rgba_to_bgra_u32([0xAA, 0xBB, 0xCC, 0x80]), 0x80AA_BBCC);
+
+    let skin = WszSkin::default_clean_room();
+    let sentinel: u32 = 0xDEAD_BEEF;
+
+    // 1. blit_rgba_to_bgra with extra row stride padding
+    let mut st = ClassicRenderState::default();
+    st.play_state = ClassicPlayState::Playing;
+    st.vis_mode = ClassicVisMode::Spectrum;
+    for i in 0..19 {
+        st.spectrum_bars[i] = ((i % 7) as f32 + 1.0) / 7.0;
+        st.spectrum_peaks[i] = ((i % 5) as f32 + 1.0) / 5.0;
+    }
+    let main_rgba = skin.render_main_window(&st);
+    let stride = WINAMP_WIDTH as usize + 5;
+    let mut strided_buf = vec![sentinel; stride * MAIN_HEIGHT as usize];
+    WszSkin::blit_rgba_to_bgra(&main_rgba, &mut strided_buf, stride);
+    for y in 0..MAIN_HEIGHT as usize {
+        for x in 0..WINAMP_WIDTH as usize {
+            let expected = rgba_to_bgra_u32(main_rgba.get_pixel(x as u32, y as u32));
+            assert_eq!(strided_buf[y * stride + x], expected);
+        }
+        for pad in WINAMP_WIDTH as usize..stride {
+            assert_eq!(strided_buf[y * stride + pad], sentinel);
+        }
+    }
+
+    // 2. blit_vis_bgra (Spectrum) strictly inside (24..100, 43..59) and pixel-identical
+    let w = WINAMP_WIDTH as usize;
+    let h = MAIN_HEIGHT as usize;
+    let mut buf = vec![sentinel; w * h];
+    skin.blit_vis_bgra(
+        ClassicVisMode::Spectrum,
+        &st.spectrum_bars,
+        &st.spectrum_peaks,
+        &st.oscilloscope,
+        &mut buf,
+        w,
+        VIS_X as usize,
+        VIS_Y as usize,
+    );
+    let bg_u32 = rgba_to_bgra_u32(skin.vis_colors.colors[0]);
+    let mut non_bg_count = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x >= VIS_X as usize
+                && x < (VIS_X + VIS_WIDTH) as usize
+                && y >= VIS_Y as usize
+                && y < (VIS_Y + VIS_HEIGHT) as usize;
+            let got = buf[y * w + x];
+            if inside {
+                let expected = rgba_to_bgra_u32(main_rgba.get_pixel(x as u32, y as u32));
+                assert_eq!(got, expected, "spectrum BGRA mismatch at ({x}, {y})");
+                assert_ne!(got, 0);
+                if got != bg_u32 {
+                    non_bg_count += 1;
+                }
+            } else {
+                assert_eq!(got, sentinel, "blit_vis_bgra touched outside pixel ({x}, {y})");
+            }
+        }
+    }
+    assert!(non_bg_count > 100, "spectrum should draw non-background bar/peak pixels");
+
+    // 3. blit_vis_bgra (Oscilloscope) strictly inside (24..100, 43..59) and pixel-identical
+    let mut st_osc = st.clone();
+    st_osc.vis_mode = ClassicVisMode::Oscilloscope;
+    for i in 0..76 {
+        st_osc.oscilloscope[i] = ((i as f32) * 0.25).sin();
+    }
+    let main_osc_rgba = skin.render_main_window(&st_osc);
+    buf.fill(sentinel);
+    skin.blit_vis_bgra(
+        ClassicVisMode::Oscilloscope,
+        &st_osc.spectrum_bars,
+        &st_osc.spectrum_peaks,
+        &st_osc.oscilloscope,
+        &mut buf,
+        w,
+        VIS_X as usize,
+        VIS_Y as usize,
+    );
+    let mut osc_non_bg = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x >= VIS_X as usize
+                && x < (VIS_X + VIS_WIDTH) as usize
+                && y >= VIS_Y as usize
+                && y < (VIS_Y + VIS_HEIGHT) as usize;
+            let got = buf[y * w + x];
+            if inside {
+                let expected = rgba_to_bgra_u32(main_osc_rgba.get_pixel(x as u32, y as u32));
+                assert_eq!(got, expected, "oscilloscope BGRA mismatch at ({x}, {y})");
+                if got != bg_u32 {
+                    osc_non_bg += 1;
+                }
+            } else {
+                assert_eq!(got, sentinel, "oscilloscope touched outside pixel ({x}, {y})");
+            }
+        }
+    }
+    assert!(osc_non_bg >= 76, "oscilloscope should render 76 waveform pixels");
+
+    // 4. blit_marquee_bgra strictly inside (111..265, 27..33), both static and scrolling
+    for &(text, offset) in &[
+        ("ASTORIA CLASSIC", 0usize),
+        ("A VERY LONG TRACK TITLE THAT SCROLLS PIXEL SMOOTHLY ACROSS THE LCD", 17usize),
+    ] {
+        let strip = skin.render_marquee_strip(text, offset);
+        buf.fill(sentinel);
+        skin.blit_marquee_bgra(
+            text,
+            offset,
+            &mut buf,
+            w,
+            MARQUEE_X as usize,
+            MARQUEE_Y as usize,
+        );
+        let marquee_bg = rgba_to_bgra_u32(skin.main.get_pixel(MARQUEE_X, MARQUEE_Y));
+        let mut lit_pixels = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let inside = x >= MARQUEE_X as usize
+                    && x < (MARQUEE_X + MARQUEE_WIDTH) as usize
+                    && y >= MARQUEE_Y as usize
+                    && y < (MARQUEE_Y + MARQUEE_HEIGHT) as usize;
+                let got = buf[y * w + x];
+                if inside {
+                    let sx = (x - MARQUEE_X as usize) as u32;
+                    let sy = (y - MARQUEE_Y as usize) as u32;
+                    let expected = rgba_to_bgra_u32(strip.get_pixel(sx, sy));
+                    assert_eq!(got, expected, "marquee BGRA mismatch at ({x}, {y})");
+                    assert_ne!(got, 0);
+                    if got != marquee_bg {
+                        lit_pixels += 1;
+                    }
+                } else {
+                    assert_eq!(got, sentinel, "marquee touched outside pixel ({x}, {y})");
+                }
+            }
+        }
+        assert!(lit_pixels > 20, "marquee should draw visible lit glyph pixels");
+    }
+
+    // 5. blit_marquee_bgra samples MAIN.BMP (111, 27) background when clearing empty marquee
+    let mut custom_bg_skin = skin.clone();
+    let custom_bg = [17, 29, 43, 255];
+    custom_bg_skin.main.set_pixel(MARQUEE_X, MARQUEE_Y, custom_bg);
+    buf.fill(sentinel);
+    custom_bg_skin.blit_marquee_bgra("", 0, &mut buf, w, MARQUEE_X as usize, MARQUEE_Y as usize);
+    let expected_custom = rgba_to_bgra_u32(custom_bg);
+    for y in MARQUEE_Y as usize..(MARQUEE_Y + MARQUEE_HEIGHT) as usize {
+        for x in MARQUEE_X as usize..(MARQUEE_X + MARQUEE_WIDTH) as usize {
+            assert_eq!(buf[y * w + x], expected_custom);
+        }
+    }
+    assert_eq!(buf[0], sentinel);
+}
+
+#[test]
+fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
+    let skin = WszSkin::default_clean_room();
+    let mut st = ClassicRenderState::default();
+    st.pl_height = 232;
+    for i in 0..10 {
+        st.playlist_rows.push(ClassicTrackRow {
+            label: format!("Row {i}"),
+            duration_text: "02:30".to_string(),
+            is_current: i == 0,
+        });
+    }
+
+    // 1. Main window (normal)
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 100.0, 6.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 14.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 268.0, 6.0),
+        Some((ClassicHit::CloseWindow, (264.0, 2.0, 10.0, 10.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 48.0, 95.0),
+        Some((ClassicHit::Play, (39.0, 88.0, 23.0, 18.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 225.0, 62.0),
+        Some((ClassicHit::ToggleEq, (219.0, 58.0, 23.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 250.0, 62.0),
+        Some((ClassicHit::TogglePl, (242.0, 58.0, 23.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, 100.0, MAIN_HEIGHT as f32),
+        None
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st, -1.0, 6.0),
+        None
+    );
+
+    // 2. Main window (shade mode)
+    let mut st_shade = st.clone();
+    st_shade.shade_mode = true;
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st_shade, 60.0, 6.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, SHADE_HEIGHT as f32)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st_shade, 258.0, 6.0),
+        Some((ClassicHit::ToggleShade, (254.0, 2.0, 10.0, 11.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Main, &st_shade, 60.0, SHADE_HEIGHT as f32),
+        None
+    );
+
+    // 3. Equalizer window (local 0..275 x 0..116, including titlebar DragWindow + [X] + faders)
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 120.0, 6.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 14.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 268.0, 6.0),
+        Some((ClassicHit::ToggleEq, (264.0, 3.0, 10.0, 9.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 25.0, 22.0),
+        Some((ClassicHit::EqToggleOn, (14.0, 18.0, 25.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 52.0, 22.0),
+        Some((ClassicHit::EqToggleAuto, (39.0, 18.0, 33.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 235.0, 22.0),
+        Some((ClassicHit::EqPresets, (217.0, 18.0, 44.0, 12.0)))
+    );
+    match skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 27.0, 69.0) {
+        Some((ClassicHit::EqPreamp(db), rect)) => {
+            assert!(db.abs() < 1.0, "mid preamp expected near 0dB, got {db}");
+            assert_eq!(rect, (21.0, 38.0, 14.0, 63.0));
+        }
+        other => panic!("expected EqPreamp, got {other:?}"),
+    }
+    match skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 78.0 + 4.0 * 18.0 + 5.0, 38.0) {
+        Some((ClassicHit::EqBand(4, db), rect)) => {
+            assert!((db - 12.0).abs() < 0.01);
+            assert_eq!(rect, (78.0 + 4.0 * 18.0, 38.0, 14.0, 63.0));
+        }
+        other => panic!("expected EqBand(4, 12.0), got {other:?}"),
+    }
+    // EQ remains independently hit-testable even when Main is shaded
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st_shade, 120.0, 6.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 14.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Eq, &st, 120.0, EQ_HEIGHT as f32),
+        None
+    );
+
+    // 4. Playlist window (local 0..275 x 0..pl_h, including titlebar DragWindow + [X] + tabs + search + resize)
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 100.0, 6.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 20.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 100.0, 16.0),
+        Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 20.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 268.0, 6.0),
+        Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 40.0, 24.0),
+        Some((ClassicHit::PlTab(ClassicPlTab::Queue), (12.0, 20.0, 40.0, 11.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 150.0, 24.0),
+        Some((ClassicHit::PlTab(ClassicPlTab::Recent), (133.0, 20.0, 41.0, 11.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 40.0, 36.0),
+        Some((ClassicHit::PlaylistRow(0), (12.0, 32.0, 243.0, 10.0)))
+    );
+    let search_y = (232 - 50) as f32;
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 80.0, search_y + 4.0),
+        Some((ClassicHit::PlSearchBox, (12.0, search_y, 224.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 245.0, search_y + 4.0),
+        Some((ClassicHit::PlSearchSubmit, (236.0, search_y, 19.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 265.0, 232.0 - 8.0),
+        Some((ClassicHit::ResizeGrip, (256.0, 232.0 - 18.0, 19.0, 18.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 120.0, 232.0 - 2.0),
+        Some((ClassicHit::ResizePlHeight, (0.0, 232.0 - 5.0, 256.0, 5.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 120.0, 232.0),
+        None
+    );
+}
+
+#[test]
+fn region_mask_for_returns_parsed_masks_for_main_shade_and_eq() {
+    let default_skin = WszSkin::default_clean_room();
+    assert!(default_skin.region_mask_for(WinampWindowKind::Main, false).is_none());
+    assert!(default_skin.region_mask_for(WinampWindowKind::Main, true).is_none());
+    assert!(default_skin.region_mask_for(WinampWindowKind::Eq, false).is_none());
+    assert!(default_skin.region_mask_for(WinampWindowKind::Playlist, false).is_none());
+
+    // Build an in-memory .wsz archive with MAIN.BMP + REGION.TXT covering Normal, WindowShade, Equalizer
+    let region_txt = "\
+[Normal]
+NumPoints=4
+PointList=10,10, 265,10, 265,106, 10,106
+
+[WindowShade]
+NumPoints=4
+PointList=4,0, 271,0, 271,14, 4,14
+
+[Equalizer]
+NumPoints=4
+PointList=12,8, 263,8, 263,108, 12,108
+";
+    let bmp_bytes = make_quirky_rle8_bmp(12, 6, [30, 40, 50]);
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("MAIN.BMP", opts).unwrap();
+        std::io::Write::write_all(&mut writer, &bmp_bytes).unwrap();
+        writer.start_file("REGION.TXT", opts).unwrap();
+        std::io::Write::write_all(&mut writer, region_txt.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let skin = WszSkin::from_zip_bytes("region-test", zip_buf.get_ref())
+        .expect("in-memory .wsz with REGION.TXT should parse");
+
+    let (m_norm, w_norm, h_norm) = skin
+        .region_mask_for(WinampWindowKind::Main, false)
+        .expect("Main normal mask should be Some");
+    assert_eq!((w_norm, h_norm), (WINAMP_WIDTH, MAIN_HEIGHT));
+    assert_eq!(m_norm.len(), (WINAMP_WIDTH * MAIN_HEIGHT) as usize);
+    assert_eq!(m_norm[0], 0);
+    assert_eq!(m_norm[(50 * WINAMP_WIDTH + 100) as usize], 1);
+
+    let (m_shade, w_shade, h_shade) = skin
+        .region_mask_for(WinampWindowKind::Main, true)
+        .expect("Main shade mask should be Some");
+    assert_eq!((w_shade, h_shade), (WINAMP_WIDTH, SHADE_HEIGHT));
+    assert_eq!(m_shade.len(), (WINAMP_WIDTH * SHADE_HEIGHT) as usize);
+    assert_eq!(m_shade[0], 0);
+    assert_eq!(m_shade[(7 * WINAMP_WIDTH + 100) as usize], 1);
+
+    let (m_eq, w_eq, h_eq) = skin
+        .region_mask_for(WinampWindowKind::Eq, false)
+        .expect("Eq mask should be Some");
+    assert_eq!((w_eq, h_eq), (WINAMP_WIDTH, EQ_HEIGHT));
+    assert_eq!(m_eq.len(), (WINAMP_WIDTH * EQ_HEIGHT) as usize);
+    assert_eq!(m_eq[0], 0);
+    assert_eq!(m_eq[(50 * WINAMP_WIDTH + 100) as usize], 1);
+
+    assert!(skin.region_mask_for(WinampWindowKind::Playlist, false).is_none());
+
+    // Verify per-window renderers apply the corresponding REGION.TXT alpha mask
+    let st = ClassicRenderState::default();
+    let main_masked = skin.render_main_window(&st);
+    assert_eq!(main_masked.get_pixel(0, 0)[3], 0);
+    assert_eq!(main_masked.get_pixel(100, 50)[3], 255);
+
+    let mut st_shade = st.clone();
+    st_shade.shade_mode = true;
+    let shade_masked = skin.render_main_window(&st_shade);
+    assert_eq!(shade_masked.get_pixel(0, 7)[3], 0);
+    assert_eq!(shade_masked.get_pixel(100, 7)[3], 255);
+
+    let eq_masked = skin.render_eq_window(&st);
+    assert_eq!(eq_masked.get_pixel(0, 0)[3], 0);
+    assert_eq!(eq_masked.get_pixel(100, 50)[3], 255);
 }
