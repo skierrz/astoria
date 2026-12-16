@@ -15,17 +15,19 @@ use audia_spotify::soloist::{
     official_cdn_asset_for, parse_event_json, quality_tier_to_soloist_enum,
     quality_tier_to_soloist_telemetry, read_soloist_pid, read_ws_endpoint,
     repeat_commands_for_soloist, validate_binary_magic, write_audio_prefs, write_soloist_pid,
-    RunningSoloist, SoloistEvent, SoloistStatus, SoloistWsCmd, SOLOIST_PID_FILE, WS_ADDR_FILE,
-    WS_PORT_FILE,
+    RunningSoloist, SoloistDriverMsg, SoloistEvent, SoloistStatus, SoloistWsCmd, SOLOIST_PID_FILE,
+    WS_ADDR_FILE, WS_PORT_FILE,
 };
 use audia_spotify::{
-    apply_shuffle_mode_to_snapshot, build_playlist_add_changes, build_playlist_remove_changes,
-    encode_collection_write_request, encode_query_component, extract_radio_track_uris,
-    extract_spotify_uris, normalize_playlist_id, parse_connect_cluster_json, parse_devices_json,
-    parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
-    parse_track_wrapper_page_json, quality_to_bitrate_kbps, resolve_soloist_playback_state,
-    SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
+    apply_context_uri_update, apply_shuffle_mode_to_snapshot, build_playlist_add_changes,
+    build_playlist_remove_changes, encode_collection_write_request, encode_query_component,
+    extract_radio_track_uris, extract_spotify_uris, normalize_playlist_id,
+    parse_connect_cluster_json, parse_devices_json, parse_playlists_json, parse_retry_after_secs,
+    parse_search_tracks_json, parse_track_wrapper_page_json, quality_to_bitrate_kbps,
+    resolve_soloist_playback_state, SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
+    SPOTIFY_DJ_URI,
 };
+use futures_util::StreamExt;
 use librespot_protocol::playlist4_external::op as playlist_op;
 
 #[test]
@@ -299,6 +301,8 @@ fn retry_after_and_radio_uri_extraction_helpers() {
     let snap = SpotifySnapshot::default();
     assert_eq!(snap.auth, SpotifyAuthState::SignedOut);
     assert_eq!(snap.owner_username, None);
+    assert_eq!(snap.context_uri, None);
+    assert!(!snap.is_dj_active);
     assert_eq!(snap.active_playlist_id, None);
     assert!(snap.liked_uris.is_empty());
     assert!(snap.autoplay_enabled);
@@ -669,6 +673,7 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
             play_state,
             buffering,
             item,
+            context_uri,
             position,
             volume_pct,
             is_active,
@@ -679,6 +684,7 @@ fn soloist_ws_commands_and_event_parsing_cover_protocol_messages() {
         } => {
             assert_eq!(play_state, PlayState::Playing);
             assert!(!buffering);
+            assert_eq!(context_uri, None);
             let tr = item.expect("parsed item");
             assert_eq!(tr.uri, "spotify:track:abc123");
             assert_eq!(tr.title, "Lossless Track");
@@ -1212,4 +1218,247 @@ fn soloist_stop_vs_pause_state_resolution_and_atomic_shuffle_mode() {
     apply_shuffle_mode_to_snapshot(&mut snap, false, true);
     assert!(snap.shuffle);
     assert!(snap.smart_shuffle);
+}
+
+#[test]
+fn soloist_dj_context_uri_parsing_and_snapshot_defaults() {
+    assert_eq!(SPOTIFY_DJ_URI, "spotify:playlist:37i9dQZF1EYkqdzj48dyYq");
+
+    let mut snap = SpotifySnapshot::default();
+    assert_eq!(snap.context_uri, None);
+    assert!(!snap.is_dj_active);
+
+    // (a) playback_state with Spotify AI DJ context URI -> Some(Some(SPOTIFY_DJ_URI))
+    let dj_payload = format!(
+        r#"{{
+            "type": "playback_state",
+            "status": "playing",
+            "is_active": true,
+            "context": {{ "uri": "{SPOTIFY_DJ_URI}" }}
+        }}"#
+    );
+    match parse_event_json(&dj_payload).expect("parse DJ playback_state") {
+        SoloistEvent::PlaybackState {
+            play_state,
+            context_uri,
+            ..
+        } => {
+            assert_eq!(play_state, PlayState::Playing);
+            assert_eq!(context_uri, Some(Some(SPOTIFY_DJ_URI.to_string())));
+            apply_context_uri_update(&mut snap, context_uri);
+            assert_eq!(snap.context_uri.as_deref(), Some(SPOTIFY_DJ_URI));
+            assert!(snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // (b) Omitted "context" key in partial playback_changed -> None (preserves DJ state!)
+    match parse_event_json(r#"{"type":"playback_changed","status":"playing","volume":80}"#)
+        .expect("parse omitted context")
+    {
+        SoloistEvent::PlaybackState { context_uri, .. } => {
+            assert_eq!(context_uri, None);
+            apply_context_uri_update(&mut snap, context_uri);
+            assert_eq!(snap.context_uri.as_deref(), Some(SPOTIFY_DJ_URI));
+            assert!(snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // (c) Explicit "context": null -> Some(None) (clears DJ state!)
+    match parse_event_json(
+        r#"{"type":"playback_changed","status":"paused","context":null}"#,
+    )
+    .expect("parse null context")
+    {
+        SoloistEvent::PlaybackState { context_uri, .. } => {
+            assert_eq!(context_uri, Some(None));
+            apply_context_uri_update(&mut snap, context_uri);
+            assert_eq!(snap.context_uri, None);
+            assert!(!snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Top-level "context_uri" fallback when "context" key is absent
+    let flat_dj_payload = format!(
+        r#"{{"type":"playback_changed","status":"playing","context_uri":"{SPOTIFY_DJ_URI}"}}"#
+    );
+    match parse_event_json(&flat_dj_payload).expect("parse top-level context_uri") {
+        SoloistEvent::PlaybackState { context_uri, .. } => {
+            assert_eq!(context_uri, Some(Some(SPOTIFY_DJ_URI.to_string())));
+            apply_context_uri_update(&mut snap, context_uri);
+            assert!(snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Blank context.uri explicitly clears context -> Some(None)
+    match parse_event_json(
+        r#"{"type":"playback_changed","status":"paused","context":{"uri":"   "}}"#,
+    )
+    .expect("parse blank context uri")
+    {
+        SoloistEvent::PlaybackState { context_uri, .. } => {
+            assert_eq!(context_uri, Some(None));
+            apply_context_uri_update(&mut snap, context_uri);
+            assert_eq!(snap.context_uri, None);
+            assert!(!snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // playback_changed with non-DJ album context URI -> Some(Some(album)) and is_dj_active=false
+    match parse_event_json(
+        r#"{
+            "type": "playback_changed",
+            "status": "playing",
+            "context": { "uri": "spotify:album:4aawyAB9vmqN3uQ7FjRGTy" }
+        }"#,
+    )
+    .expect("parse album context playback_changed")
+    {
+        SoloistEvent::PlaybackState { context_uri, .. } => {
+            assert_eq!(
+                context_uri,
+                Some(Some("spotify:album:4aawyAB9vmqN3uQ7FjRGTy".to_string()))
+            );
+            apply_context_uri_update(&mut snap, context_uri);
+            assert_eq!(
+                snap.context_uri.as_deref(),
+                Some("spotify:album:4aawyAB9vmqN3uQ7FjRGTy")
+            );
+            assert!(!snap.is_dj_active);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Command JSON for starting DJ context on Soloist
+    let dj_cmd: serde_json::Value = serde_json::from_str(&build_command_json(
+        &SoloistWsCmd::Play {
+            uri: Some(SPOTIFY_DJ_URI.to_string()),
+        },
+    ))
+    .unwrap();
+    assert_eq!(dj_cmd["type"], "command");
+    assert_eq!(dj_cmd["command"], "play");
+    assert_eq!(dj_cmd["uri"], SPOTIFY_DJ_URI);
+}
+
+#[test]
+fn soloist_attach_rejects_raw_tcp_and_accepts_real_websocket() {
+    let unique = format!(
+        "audia_soloist_ws_attach_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_guard = TempDirGuard(std::env::temp_dir().join(unique));
+    let dir = &tmp_guard.0;
+    std::fs::create_dir_all(dir).unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Plain raw TCP listener that accepts and never performs a WebSocket handshake
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_port = raw_listener.local_addr().unwrap().port();
+        let raw_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = raw_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        std::fs::write(dir.join(WS_ADDR_FILE), "127.0.0.1\n").unwrap();
+        std::fs::write(dir.join(WS_PORT_FILE), format!("{raw_port}\n")).unwrap();
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let raw_res = RunningSoloist::try_attach_existing_in_dir(dir, ev_tx).await;
+        assert!(
+            raw_res.is_none(),
+            "plain TCP socket without WebSocket handshake must not attach"
+        );
+        raw_task.abort();
+
+        // 2. Non-WebSocket HTTP server returning 200 OK instead of 101 Switching Protocols
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
+            }
+        });
+        std::fs::write(dir.join(WS_PORT_FILE), format!("{http_port}\n")).unwrap();
+        let (ev_tx2, _ev_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let http_res = RunningSoloist::try_attach_existing_in_dir(dir, ev_tx2).await;
+        assert!(
+            http_res.is_none(),
+            "plain HTTP 200 endpoint must not falsely attach"
+        );
+        http_task.abort();
+
+        // 3. Real WebSocket server attaches over a single connection and receives initial commands
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let (srv_cmd_tx, mut srv_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ws_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let tx = srv_cmd_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+                                let _ = tx.send(txt.to_string());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        std::fs::write(dir.join(WS_PORT_FILE), format!("{ws_port}\n")).unwrap();
+        let (ev_tx3, mut ev_rx3) = tokio::sync::mpsc::unbounded_channel();
+        let attached = RunningSoloist::try_attach_existing_in_dir(dir, ev_tx3)
+            .await
+            .expect("real WebSocket server must attach cleanly");
+        assert!(attached.is_attached());
+
+        let first_msg = tokio::time::timeout(Duration::from_secs(1), ev_rx3.recv())
+            .await
+            .expect("wait for Connected event")
+            .expect("channel open");
+        assert!(matches!(first_msg, SoloistDriverMsg::Connected));
+
+        let mut received_cmds = Vec::new();
+        for _ in 0..3 {
+            let txt = tokio::time::timeout(Duration::from_secs(1), srv_cmd_rx.recv())
+                .await
+                .expect("wait for initial command")
+                .expect("server cmd channel open");
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            received_cmds.push(v["command"].as_str().unwrap_or("").to_string());
+        }
+        assert_eq!(
+            received_cmds,
+            vec!["get_auth_state", "get_state", "get_queue"]
+        );
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "attach must reuse the handshaked WS stream without double-connecting"
+        );
+
+        attached.detach_keep_running();
+        ws_task.abort();
+    });
 }

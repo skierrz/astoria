@@ -145,6 +145,7 @@ pub enum SoloistEvent {
         play_state: PlayState,
         buffering: bool,
         item: Option<SoloistTrackMeta>,
+        context_uri: Option<Option<String>>,
         position: Option<SoloistPosition>,
         volume_pct: Option<u8>,
         is_active: Option<bool>,
@@ -839,6 +840,26 @@ fn parse_repeat_mode(v: Option<&Value>) -> (Option<bool>, Option<bool>) {
     }
 }
 
+/// Parses the optional Soloist playback context URI with tri-state semantics:
+/// - `None`: neither `"context"` nor `"context_uri"` is present (partial update -> preserve state)
+/// - `Some(None)`: key is explicitly `null`, empty object, or blank string (clear context)
+/// - `Some(Some(uri))`: active context URI reported
+fn parse_context_uri_update(val: &Value) -> Option<Option<String>> {
+    if let Some(ctx) = val.get("context") {
+        if ctx.is_null() {
+            Some(None)
+        } else {
+            let uri = non_empty_str(ctx.get("uri"))
+                .or_else(|| non_empty_str(val.get("context_uri")));
+            Some(uri)
+        }
+    } else if let Some(cu) = val.get("context_uri") {
+        Some(non_empty_str(Some(cu)))
+    } else {
+        None
+    }
+}
+
 /// Defensively parses a JSON text frame emitted by the Spotify Soloist WebSocket API.
 pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
     let val: Value =
@@ -872,6 +893,7 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
                 .get("item")
                 .filter(|v| !v.is_null())
                 .and_then(parse_entity_track);
+            let context_uri = parse_context_uri_update(&val);
             let position = val
                 .get("position")
                 .filter(|v| !v.is_null())
@@ -891,6 +913,7 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
                 play_state,
                 buffering,
                 item,
+                context_uri,
                 position,
                 volume_pct,
                 is_active,
@@ -1130,20 +1153,19 @@ impl RunningSoloist {
         } else {
             format!("{addr}:{port}")
         };
+        let ws_url = format!("ws://{connect_addr}/");
         let probe = tokio::time::timeout(
-            Duration::from_millis(250),
-            tokio::net::TcpStream::connect(&connect_addr),
+            Duration::from_millis(350),
+            tokio_tungstenite::connect_async(&ws_url),
         )
         .await;
-        let Ok(Ok(stream)) = probe else {
+        let Ok(Ok((ws_stream, _resp))) = probe else {
             return None;
         };
-        drop(stream);
 
         let pid = read_soloist_pid(data_dir);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let ws_url = format!("ws://{connect_addr}/");
-        let ws_task = tokio::spawn(run_ws_loop(ws_url, cmd_rx, event_tx));
+        let ws_task = tokio::spawn(run_ws_loop_with_stream(ws_stream, cmd_rx, event_tx));
 
         Some(Self {
             cmd_tx,
@@ -1390,9 +1412,12 @@ impl RunningSoloist {
     }
 }
 
+type SoloistWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 async fn run_ws_loop(
     ws_url: String,
-    mut cmd_rx: UnboundedReceiver<SoloistWsCmd>,
+    cmd_rx: UnboundedReceiver<SoloistWsCmd>,
     event_tx: UnboundedSender<SoloistDriverMsg>,
 ) {
     let mut ws_stream_opt = None;
@@ -1419,6 +1444,14 @@ async fn run_ws_loop(
         return;
     };
 
+    run_ws_loop_with_stream(ws_stream, cmd_rx, event_tx).await;
+}
+
+async fn run_ws_loop_with_stream(
+    ws_stream: SoloistWsStream,
+    mut cmd_rx: UnboundedReceiver<SoloistWsCmd>,
+    event_tx: UnboundedSender<SoloistDriverMsg>,
+) {
     let _ = event_tx.send(SoloistDriverMsg::Connected);
     let (mut write, mut read) = ws_stream.split();
 
