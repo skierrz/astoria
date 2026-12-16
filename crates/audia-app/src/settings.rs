@@ -28,6 +28,15 @@ impl Default for UiMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ResizeDragMode {
+    #[serde(rename = "live_fast")]
+    LiveFastPreview,
+    #[default]
+    #[serde(rename = "ghost_outline")]
+    GhostOutline,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -38,6 +47,9 @@ pub struct AppSettings {
     pub scale_percent: u16,
     /// Scaling texture filter: `false` = Crisp (Nearest Neighbor), `true` = Smooth (Linear).
     pub smooth_filter: bool,
+    /// Window move & drag-resize behavior: `GhostOutline` (default) or `LiveFastPreview`.
+    #[serde(default)]
+    pub resize_drag_mode: ResizeDragMode,
     pub classic_show_eq: bool,
     pub classic_show_pl: bool,
     /// Playlist window logical height (`PL_MIN_HEIGHT..=PL_MAX_HEIGHT`, default `PL_HEIGHT`).
@@ -66,6 +78,7 @@ impl Default for AppSettings {
             prefer_builtin_skin: false,
             scale_percent: DEFAULT_SCALE_PERCENT,
             smooth_filter: true,
+            resize_drag_mode: ResizeDragMode::GhostOutline,
             classic_show_eq: true,
             classic_show_pl: true,
             pl_height: PL_HEIGHT,
@@ -264,6 +277,7 @@ mod tests {
         assert_eq!(cfg.ui_mode, UiMode::Classic);
         assert_eq!(cfg.scale_percent, 100);
         assert!(cfg.smooth_filter);
+        assert_eq!(cfg.resize_drag_mode, ResizeDragMode::GhostOutline);
         assert!(!cfg.mono);
         assert_eq!(cfg.pl_height, PL_HEIGHT);
         assert!(!cfg.repeat_track);
@@ -274,6 +288,7 @@ mod tests {
         cfg.ui_mode = UiMode::Modernized;
         cfg.scale_percent = 137;
         cfg.smooth_filter = false;
+        cfg.resize_drag_mode = ResizeDragMode::LiveFastPreview;
         cfg.mono = true;
         cfg.pl_height = 280;
         cfg.volume = 0.65;
@@ -290,6 +305,7 @@ mod tests {
         assert_eq!(loaded.ui_mode, UiMode::Modernized);
         assert_eq!(loaded.scale_percent, 137);
         assert!(!loaded.smooth_filter);
+        assert_eq!(loaded.resize_drag_mode, ResizeDragMode::LiveFastPreview);
         assert!(loaded.mono);
         assert_eq!(loaded.pl_height, 280);
         assert!((loaded.volume - 0.65).abs() < 1e-5);
@@ -308,6 +324,7 @@ mod tests {
         let migrated = AppSettings::load_from(&legacy_path);
         assert_eq!(migrated.scale_percent, 200);
         assert!(migrated.smooth_filter);
+        assert_eq!(migrated.resize_drag_mode, ResizeDragMode::GhostOutline);
         assert!(!migrated.mono);
         assert_eq!(migrated.pl_height, PL_HEIGHT);
         assert!(!migrated.repeat_track);
@@ -349,5 +366,23 @@ mod tests {
         );
         assert_eq!(sanitize_skin_filename("Cool Skin"), "Cool Skin.wsz");
         assert_eq!(sanitize_skin_filename("..."), "skin.wsz");
+    }
+
+    #[test]
+    fn resize_drag_mode_default_and_serde_roundtrip() {
+        assert_eq!(ResizeDragMode::default(), ResizeDragMode::GhostOutline);
+
+        let ghost_json =
+            serde_json::to_string(&ResizeDragMode::GhostOutline).expect("serialize ghost");
+        assert_eq!(ghost_json, "\"ghost_outline\"");
+        let ghost_back: ResizeDragMode =
+            serde_json::from_str(&ghost_json).expect("deserialize ghost");
+        assert_eq!(ghost_back, ResizeDragMode::GhostOutline);
+
+        let live_json =
+            serde_json::to_string(&ResizeDragMode::LiveFastPreview).expect("serialize live");
+        assert_eq!(live_json, "\"live_fast\"");
+        let live_back: ResizeDragMode = serde_json::from_str(&live_json).expect("deserialize live");
+        assert_eq!(live_back, ResizeDragMode::LiveFastPreview);
     }
 }
