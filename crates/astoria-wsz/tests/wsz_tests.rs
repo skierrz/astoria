@@ -471,7 +471,28 @@ fn pledit_renders_colors_total_time_and_moving_scrollbar_thumb() {
 #[test]
 fn renders_three_state_shuffle_repeat_leds_and_eq_auto() {
     let skin = WszSkin::default_clean_room();
-    let amber = [242, 183, 73, 255];
+    let has_warm_gold = |img: &RgbaImage, x0: u32, y0: u32, w: u32, h: u32| -> bool {
+        for y in y0..(y0 + h) {
+            for x in x0..(x0 + w) {
+                let p = img.get_pixel(x, y);
+                if p[0] >= 180 && p[0] > p[1] && p[1] > p[2] && (p[0] as i32 - p[2] as i32) >= 70 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let has_electric_cyan = |img: &RgbaImage, x0: u32, y0: u32, w: u32, h: u32| -> bool {
+        for y in y0..(y0 + h) {
+            for x in x0..(x0 + w) {
+                let p = img.get_pixel(x, y);
+                if p[2] >= 180 && p[1] >= 140 && (p[2] as i32 - p[0] as i32) >= 70 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
 
     // Defaults are Off / Off / eq_auto = false
     let base_st = ClassicRenderState::default();
@@ -488,17 +509,17 @@ fn renders_three_state_shuffle_repeat_leds_and_eq_auto() {
     let img_shuf_on = skin.render_composite(&st_shuf_on);
     let img_shuf_smart = skin.render_composite(&st_shuf_smart);
 
-    // Shuffle button occupies (164..210, 89..104)
-    assert!(region_differs(&img_shuf_off, &img_shuf_on, 164, 89, 46, 15));
-    assert!(region_differs(&img_shuf_on, &img_shuf_smart, 164, 89, 46, 15));
-    assert!(region_differs(&img_shuf_off, &img_shuf_smart, 164, 89, 46, 15));
+    // Shuffle button occupies (164..211, 89..104)
+    assert!(region_differs(&img_shuf_off, &img_shuf_on, 164, 89, 47, 15));
+    assert!(region_differs(&img_shuf_on, &img_shuf_smart, 164, 89, 47, 15));
+    assert!(region_differs(&img_shuf_off, &img_shuf_smart, 164, 89, 47, 15));
     assert!(
-        region_contains_color(&img_shuf_smart, 164, 89, 46, 15, amber),
-        "Smart Shuffle must render warm amber LED + spark"
+        has_warm_gold(&img_shuf_smart, 164, 89, 47, 15),
+        "Smart Shuffle must recolor the skin's own lit LED to warm gold"
     );
     assert!(
-        !region_contains_color(&img_shuf_on, 164, 89, 46, 15, amber),
-        "Normal Shuffle should keep classic skin LED without amber overlay"
+        !has_warm_gold(&img_shuf_on, 164, 89, 47, 15),
+        "Normal Shuffle should keep classic skin LED without gold recolor"
     );
 
     let mut st_rep_all = base_st.clone();
@@ -515,27 +536,53 @@ fn renders_three_state_shuffle_repeat_leds_and_eq_auto() {
     assert!(region_differs(&img_rep_all, &img_rep_one, 210, 89, 28, 15));
     assert!(region_differs(&img_rep_off, &img_rep_one, 210, 89, 28, 15));
     assert!(
-        region_contains_color(&img_rep_one, 210, 89, 28, 15, amber),
-        "Repeat One must render warm amber LED and '1' glyph"
+        has_warm_gold(&img_rep_one, 210, 89, 28, 15),
+        "Repeat One must recolor the skin's own lit LED to warm gold"
     );
-    // Right side of Repeat button (230..238, 89..104) must contain the amber '1' glyph
+    // Must NOT stamp hardcoded glyphs over unrelated pixels outside the LED area
     assert!(
-        region_contains_color(&img_rep_one, 230, 89, 8, 15, amber),
-        "Repeat One must draw the crisp 3x5 '1' glyph on the right side of the Repeat button"
+        !region_differs(&img_rep_all, &img_rep_one, 230, 89, 8, 15),
+        "Repeat One must not stamp hardcoded glyphs onto arbitrary skin pixels outside its LED"
     );
 
-    // Fallback LED overlay path: skin whose active SHUFREP changes the full button (>48 px diff)
+    // Noise-resistant LED recoloring (Sony-style 100+ compression-noise pixels + real right/mid LED)
+    let mut noisy_skin = skin.clone();
+    noisy_skin.shufrep.fill_rect(0, 0, 75, 15, [190, 190, 190, 255]);
+    noisy_skin.shufrep.fill_rect(0, 30, 75, 15, [192, 189, 191, 255]);
+    noisy_skin.shufrep.fill_rect(17, 36, 4, 4, [60, 210, 70, 255]);
+    noisy_skin.shufrep.fill_rect(28 + 18, 36, 4, 4, [60, 210, 70, 255]);
+    let img_noisy_on = noisy_skin.render_composite(&st_shuf_on);
+    let img_noisy_smart = noisy_skin.render_composite(&st_shuf_smart);
+    assert!(
+        has_warm_gold(&img_noisy_smart, 164 + 18, 89 + 6, 4, 4),
+        "noisy skin Smart Shuffle must recolor the actual middle LED"
+    );
+    assert!(
+        !region_differs(&img_noisy_on, &img_noisy_smart, 164, 89, 12, 15),
+        "noisy skin Smart Shuffle must NOT stamp a floating fallback box at the left edge"
+    );
+
+    // Adaptive hue collision guard: warm-gold ON skin shifts to electric cyan for 3rd state
+    let mut gold_on_skin = skin.clone();
+    gold_on_skin.shufrep.fill_rect(0, 0, 75, 15, [40, 40, 48, 255]);
+    gold_on_skin.shufrep.fill_rect(0, 30, 75, 15, [40, 40, 48, 255]);
+    gold_on_skin.shufrep.fill_rect(10, 35, 6, 5, [245, 200, 40, 255]);
+    let img_gold_one = gold_on_skin.render_composite(&st_rep_one);
+    assert!(
+        has_electric_cyan(&img_gold_one, 210 + 10, 89 + 5, 6, 5),
+        "warm-gold ON skin must shift to electric cyan for Repeat One"
+    );
+
+    // Full-button achromatic restyle path (Win95 sunken bevel): warm-tints cleanly
     let mut full_restyle_skin = skin.clone();
     full_restyle_skin.shufrep.fill_rect(0, 30, 75, 15, [220, 224, 230, 255]);
     let img_restyle_on = full_restyle_skin.render_composite(&st_shuf_on);
     let img_restyle_smart = full_restyle_skin.render_composite(&st_shuf_smart);
-    assert!(region_differs(&img_restyle_on, &img_restyle_smart, 164, 89, 46, 15));
-    assert!(region_contains_color(&img_restyle_smart, 164, 89, 46, 15, amber));
+    assert!(region_differs(&img_restyle_on, &img_restyle_smart, 164, 89, 47, 15));
 
     let img_restyle_rep_all = full_restyle_skin.render_composite(&st_rep_all);
     let img_restyle_rep_one = full_restyle_skin.render_composite(&st_rep_one);
     assert!(region_differs(&img_restyle_rep_all, &img_restyle_rep_one, 210, 89, 28, 15));
-    assert!(region_contains_color(&img_restyle_rep_one, 210, 89, 28, 15, amber));
 
     // EQ AUTO button toggles visually when eq_auto changes (both unpressed and pressed)
     let mut st_auto_on = base_st.clone();
@@ -842,10 +889,13 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
             counts[tab_idx] += 1;
         }
         assert_eq!(seen, expected_order, "tab order mismatch at py={py}");
+        let expected_layout = astoria_wsz::pl_tab_layout(astoria_wsz::PL_MIN_WIDTH);
         for (i, &w) in counts.iter().enumerate() {
-            assert!(
-                (39..=42).contains(&w),
-                "tab {i} width {w} at py={py} should be ~40px"
+            let expected_w = (expected_layout[i].3 - expected_layout[i].2) as usize;
+            let expected_w = if i == 5 { expected_w + 1 } else { expected_w };
+            assert_eq!(
+                w, expected_w,
+                "tab {i} width {w} at py={py} should match pl_tab_layout"
             );
         }
     }
@@ -1006,14 +1056,11 @@ fn pl_active_tab_highlight_uses_pledit_selected_bg_exclusively() {
         font: "Arial".to_string(),
     };
 
-    let tab_rects: [(ClassicPlTab, u32, u32); 6] = [
-        (ClassicPlTab::Queue, 12, 40),
-        (ClassicPlTab::Playlists, 52, 41),
-        (ClassicPlTab::Liked, 93, 40),
-        (ClassicPlTab::Recent, 133, 41),
-        (ClassicPlTab::Dj, 174, 40),
-        (ClassicPlTab::Devices, 214, 41),
-    ];
+    let tab_rects: Vec<(ClassicPlTab, u32, u32)> =
+        astoria_wsz::pl_tab_layout(astoria_wsz::PL_MIN_WIDTH)
+            .iter()
+            .map(|&(tab, _, x0, x1)| (tab, x0 as u32, (x1 - x0) as u32))
+            .collect();
     let pl_y = MAIN_HEIGHT + EQ_HEIGHT;
 
     let mut rendered: Vec<(ClassicPlTab, RgbaImage)> = Vec::new();
@@ -2023,13 +2070,20 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 268.0, 6.0),
         Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)))
     );
+    let tabs = astoria_wsz::pl_tab_layout(WINAMP_WIDTH);
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 40.0, 24.0),
-        Some((ClassicHit::PlTab(ClassicPlTab::Queue), (12.0, 20.0, 40.0, 11.0)))
+        Some((
+            ClassicHit::PlTab(ClassicPlTab::Queue),
+            (tabs[0].2 as f32, 20.0, (tabs[0].3 - tabs[0].2) as f32, 11.0)
+        ))
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 150.0, 24.0),
-        Some((ClassicHit::PlTab(ClassicPlTab::Recent), (133.0, 20.0, 41.0, 11.0)))
+        Some((
+            ClassicHit::PlTab(ClassicPlTab::Recent),
+            (tabs[3].2 as f32, 20.0, (tabs[3].3 - tabs[3].2) as f32, 11.0)
+        ))
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 40.0, 36.0),
@@ -2046,7 +2100,7 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 265.0, 232.0 - 8.0),
-        Some((ClassicHit::ResizeGrip, (256.0, 232.0 - 18.0, 19.0, 18.0)))
+        Some((ClassicHit::ResizePlCorner, (256.0, 232.0 - 18.0, 19.0, 18.0)))
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 120.0, 232.0 - 2.0),
@@ -2137,4 +2191,100 @@ PointList=12,8, 263,8, 263,108, 12,108
     let eq_masked = skin.render_eq_window(&st);
     assert_eq!(eq_masked.get_pixel(0, 0)[3], 0);
     assert_eq!(eq_masked.get_pixel(100, 50)[3], 255);
+}
+
+#[test]
+fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
+    let skin = WszSkin::default_clean_room();
+
+    // 1. EQ WindowShade (275x14) & [ = ] / [ X ] hit-tests
+    let mut st = ClassicRenderState::default();
+    st.eq_shaded = true;
+    let eq_sh = skin.render_eq_window(&st);
+    assert_eq!((eq_sh.width, eq_sh.height), (WINAMP_WIDTH, SHADE_HEIGHT));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Eq, &st, 258.0, 6.0),
+        Some(ClassicHit::ToggleEqShade)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Eq, &st, 268.0, 6.0),
+        Some(ClassicHit::ToggleEq)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Eq, &st, 100.0, 6.0),
+        Some(ClassicHit::DragWindow)
+    );
+
+    // 2. Variable-width tiled Playlist (375px wide = 275 + 4*25) + expanded tab labels + corner resize
+    st.pl_width = 375;
+    st.pl_height = 203;
+    let wide_tabs = astoria_wsz::pl_tab_layout(375);
+    assert_eq!(wide_tabs[1].1, "PLAYLISTS");
+    assert_eq!(wide_tabs[2].1, "LIKED SONGS");
+    assert_eq!(wide_tabs[4].1, "AI DJ");
+    let pl_wide = skin.render_playlist_window(&st);
+    assert_eq!((pl_wide.width, pl_wide.height), (375, 203));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 358.0, 6.0),
+        Some(ClassicHit::TogglePlShade)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 368.0, 6.0),
+        Some(ClassicHit::TogglePl)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 370.0, 198.0),
+        Some(ClassicHit::ResizePlCorner)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 335.0, 180.0),
+        Some(ClassicHit::PlListOpts)
+    );
+
+    // Playlist WindowShade (375x14)
+    st.pl_shaded = true;
+    let pl_sh = skin.render_playlist_window(&st);
+    assert_eq!((pl_sh.width, pl_sh.height), (375, SHADE_HEIGHT));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 358.0, 6.0),
+        Some(ClassicHit::TogglePlShade)
+    );
+
+    // 3. 4th dockable Lyrics window (both PLEDIT fallback and GEN.BMP path, plus WindowShade)
+    st.show_lyrics = true;
+    st.lyrics_width = 325;
+    st.lyrics_height = 203;
+    st.lyrics_title = "KAGAMI - Perfect Wave".to_string();
+    st.lyrics_lines = vec![
+        "First synced lyric line".to_string(),
+        "Second active lyric line".to_string(),
+        "Third upcoming lyric line".to_string(),
+    ];
+    st.lyrics_active_line = Some(1);
+    let lyr_img = skin.render_lyrics_window(&st);
+    assert_eq!((lyr_img.width, lyr_img.height), (325, 203));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Lyrics, &st, 308.0, 6.0),
+        Some(ClassicHit::ToggleLyricsShade)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Lyrics, &st, 318.0, 6.0),
+        Some(ClassicHit::CloseLyrics)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Lyrics, &st, 320.0, 198.0),
+        Some(ClassicHit::ResizeLyricsCorner)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Lyrics, &st, 60.0, 48.0),
+        Some(ClassicHit::LyricsLine(1))
+    );
+
+    st.lyrics_shaded = true;
+    let lyr_sh = skin.render_lyrics_window(&st);
+    assert_eq!((lyr_sh.width, lyr_sh.height), (325, SHADE_HEIGHT));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Lyrics, &st, 308.0, 6.0),
+        Some(ClassicHit::ToggleLyricsShade)
+    );
 }

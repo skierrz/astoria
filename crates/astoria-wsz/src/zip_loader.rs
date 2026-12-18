@@ -130,6 +130,24 @@ impl WszSkin {
         loaded_any_bmp |= try_bmp("text.bmp", &mut skin.text, &mut warnings);
         loaded_any_bmp |= try_bmp("eqmain.bmp", &mut skin.eqmain, &mut warnings);
         loaded_any_bmp |= try_bmp("pledit.bmp", &mut skin.pledit, &mut warnings);
+        if let Some(raw) = entries.get("eq_ex.bmp") {
+            match decode_bmp(raw) {
+                Ok(img) => {
+                    skin.eq_ex = Some(img);
+                    loaded_any_bmp = true;
+                }
+                Err(err) => warnings.push(format!("eq_ex.bmp: {err}")),
+            }
+        }
+        if let Some(raw) = entries.get("gen.bmp") {
+            match decode_bmp(raw) {
+                Ok(img) => {
+                    skin.gen = Some(img);
+                    loaded_any_bmp = true;
+                }
+                Err(err) => warnings.push(format!("gen.bmp: {err}")),
+            }
+        }
 
         if let Some(raw) = entries.get("viscolor.txt") {
             let txt = String::from_utf8_lossy(raw);

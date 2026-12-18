@@ -11,8 +11,17 @@ pub const MAIN_HEIGHT: u32 = 116;
 pub const SHADE_HEIGHT: u32 = 14;
 pub const EQ_HEIGHT: u32 = 116;
 pub const PL_HEIGHT: u32 = 145; // 20 top + 3*29 mid + 38 bottom
+pub const PL_MIN_WIDTH: u32 = 275;
+pub const PL_MAX_WIDTH: u32 = 800;
+pub const PL_TILE_W: u32 = 25;
+pub const PL_TILE_H: u32 = 29;
 pub const PL_MIN_HEIGHT: u32 = 116;
 pub const PL_MAX_HEIGHT: u32 = 464;
+pub const LYRICS_MIN_WIDTH: u32 = 275;
+pub const LYRICS_MAX_WIDTH: u32 = 800;
+pub const LYRICS_MIN_HEIGHT: u32 = 116;
+pub const LYRICS_MAX_HEIGHT: u32 = 580;
+pub const LYRICS_DEFAULT_HEIGHT: u32 = 203; // 20 top + 6*29 + 9 -> clean roomy synced lyrics
 pub const MARQUEE_X: u32 = 111;
 pub const MARQUEE_Y: u32 = 27;
 pub const MARQUEE_WIDTH: u32 = 154;
@@ -22,12 +31,29 @@ pub const VIS_Y: u32 = 43;
 pub const VIS_WIDTH: u32 = 76;
 pub const VIS_HEIGHT: u32 = 16;
 
-/// Identifies one of the three independent Winamp Classic native OS windows.
+/// Snaps a Playlist / Lyrics logical width to authentic Winamp 25px tile increments (`275..=800`).
+pub fn snap_pl_width(w: u32) -> u32 {
+    let clamped = w.clamp(PL_MIN_WIDTH, PL_MAX_WIDTH);
+    let extra = clamped - PL_MIN_WIDTH;
+    let tiles = (extra + PL_TILE_W / 2) / PL_TILE_W;
+    (PL_MIN_WIDTH + tiles * PL_TILE_W).min(PL_MAX_WIDTH)
+}
+
+/// Snaps a Playlist logical height to authentic Winamp 29px tile increments (`116..=464`).
+pub fn snap_pl_height(h: u32) -> u32 {
+    let clamped = h.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+    let extra = clamped - PL_MIN_HEIGHT;
+    let tiles = (extra + PL_TILE_H / 2) / PL_TILE_H;
+    (PL_MIN_HEIGHT + tiles * PL_TILE_H).min(PL_MAX_HEIGHT)
+}
+
+/// Identifies one of the four independent Winamp Classic native OS windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WinampWindowKind {
     Main,
     Eq,
     Playlist,
+    Lyrics,
 }
 
 /// Packs an RGBA `[r, g, b, a]` pixel into a little-endian Windows DIB `0xAARRGGBB` BGRA `u32`.
@@ -69,22 +95,59 @@ pub enum ClassicPlTab {
     Devices,
 }
 
-const PL_TABS: [(ClassicPlTab, &str, i32, i32); 6] = [
-    (ClassicPlTab::Queue, "Q", 12, 52),
-    (ClassicPlTab::Playlists, "PL", 52, 93),
-    (ClassicPlTab::Liked, "LIKE", 93, 133),
-    (ClassicPlTab::Recent, "REC", 133, 174),
-    (ClassicPlTab::Dj, "DJ", 174, 214),
-    (ClassicPlTab::Devices, "DEV", 214, 255),
-];
+/// Computes the responsive Playlist navigation tab layout `(tab, label, x0, x1)`
+/// spanning the interior `12..(pl_width - 20)` without truncated single-letter labels.
+pub fn pl_tab_layout(pl_width: u32) -> [(ClassicPlTab, &'static str, i32, i32); 6] {
+    let pl_w = snap_pl_width(pl_width) as i32;
+    let x_start = 12i32;
+    let x_end = pl_w - 20;
+    let inner_w = (x_end - x_start).max(120);
 
-fn hit_test_pl_tab(xi: i32) -> ClassicPlTab {
-    for &(tab, _, x0, x1) in &PL_TABS {
+    let (labels, weights): ([&'static str; 6], [i32; 6]) = if pl_w >= 350 {
+        (
+            ["QUEUE", "PLAYLISTS", "LIKED SONGS", "RECENT", "AI DJ", "DEVICES"],
+            [46, 66, 78, 52, 44, 56],
+        )
+    } else {
+        (
+            ["QUEUE", "LISTS", "LIKED", "RECENT", "DJ", "DEV"],
+            [44, 42, 42, 50, 29, 36],
+        )
+    };
+    let tabs = [
+        ClassicPlTab::Queue,
+        ClassicPlTab::Playlists,
+        ClassicPlTab::Liked,
+        ClassicPlTab::Recent,
+        ClassicPlTab::Dj,
+        ClassicPlTab::Devices,
+    ];
+    let weight_sum: i32 = weights.iter().sum();
+    let mut out = [(ClassicPlTab::Queue, "", 0, 0); 6];
+    let mut cur_x = x_start;
+    let mut acc_w = 0i32;
+    for i in 0..6 {
+        acc_w += weights[i];
+        let next_x = if i == 5 {
+            x_end
+        } else {
+            x_start + (inner_w * acc_w) / weight_sum
+        };
+        out[i] = (tabs[i], labels[i], cur_x, next_x);
+        cur_x = next_x;
+    }
+    out
+}
+
+fn hit_test_pl_tab(xi: i32, pl_width: u32) -> (ClassicPlTab, i32, i32) {
+    let layout = pl_tab_layout(pl_width);
+    for &(tab, _, x0, x1) in &layout {
         if xi >= x0 && xi < x1 {
-            return tab;
+            return (tab, x0, x1);
         }
     }
-    ClassicPlTab::Devices
+    let last = layout[layout.len() - 1];
+    (last.0, last.2, last.3)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,8 +205,20 @@ pub struct ClassicRenderState {
     pub repeat: ClassicRepeatMode,
     pub show_eq: bool,
     pub show_pl: bool,
+    pub pl_width: u32,
     pub pl_height: u32,
     pub shade_mode: bool,
+    pub eq_shaded: bool,
+    pub pl_shaded: bool,
+    pub show_lyrics: bool,
+    pub lyrics_shaded: bool,
+    pub lyrics_width: u32,
+    pub lyrics_height: u32,
+    pub lyrics_title: String,
+    pub lyrics_lines: Vec<String>,
+    pub lyrics_active_line: Option<usize>,
+    pub lyrics_scroll: usize,
+    pub lyrics_status: Option<String>,
     pub eq_enabled: bool,
     pub eq_auto: bool,
     pub eq_preamp_db: f32,      // -12.0..=12.0
@@ -181,8 +256,20 @@ impl Default for ClassicRenderState {
             repeat: ClassicRepeatMode::Off,
             show_eq: true,
             show_pl: true,
+            pl_width: PL_MIN_WIDTH,
             pl_height: PL_HEIGHT,
             shade_mode: false,
+            eq_shaded: false,
+            pl_shaded: false,
+            show_lyrics: false,
+            lyrics_shaded: false,
+            lyrics_width: LYRICS_MIN_WIDTH,
+            lyrics_height: LYRICS_DEFAULT_HEIGHT,
+            lyrics_title: String::new(),
+            lyrics_lines: Vec::new(),
+            lyrics_active_line: None,
+            lyrics_scroll: 0,
+            lyrics_status: None,
             eq_enabled: true,
             eq_auto: false,
             eq_preamp_db: 0.0,
@@ -213,7 +300,12 @@ pub enum ClassicHit {
     Shuffle,
     Repeat,
     ToggleEq,
+    ToggleEqShade,
     TogglePl,
+    TogglePlShade,
+    ToggleLyrics,
+    ToggleLyricsShade,
+    CloseLyrics,
     ToggleVis,
     ToggleTimeMode,
     SetMono(bool),
@@ -245,6 +337,10 @@ pub enum ClassicHit {
     PlMisc,
     PlListOpts,
     ResizePlHeight,
+    ResizePlCorner,
+    ResizeLyricsCorner,
+    LyricsScroll(i32),
+    LyricsLine(usize),
     ResizeGrip,
 }
 
@@ -628,10 +724,58 @@ fn trailing_visible_slice(text: &str, max_width: i32) -> &str {
     &text[start..]
 }
 
-/// Recolors the active LED pixels inside a SHUFREP button to warm amber/gold,
-/// or overlays a crisp 3x3 amber LED pip with dark bezel on skins that restyle the full button.
+#[inline]
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let s = if max > 1e-6 { d / max } else { 0.0 };
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        ((gf - bf) / d).rem_euclid(6.0) / 6.0
+    } else if (max - gf).abs() <= 1e-6 {
+        ((bf - rf) / d + 2.0) / 6.0
+    } else {
+        ((rf - gf) / d + 4.0) / 6.0
+    };
+    (h, s, max)
+}
+
+#[inline]
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let i = h6.floor() as i32;
+    let f = h6 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match i.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+/// Systemically renders the 3rd LED/indicator state (`Smart Shuffle` / `Repeat: One`) on any
+/// `.wsz` skin's `SHUFREP.BMP` sprite by analyzing the continuous ON-vs-OFF pixel delta:
+///
+/// 1. Filters BMP/JPEG compression noise below `delta <= 20` and smoothly ramps change weight
+///    up to `1.0` at `delta >= 76`, preserving exact anti-aliasing, glow halos, and bezels.
+/// 2. Preserves each changed pixel's exact HSV Value (shading/specular) and Saturation while
+///    shifting only the Hue to warm gold (`38 deg`) - or automatically electric cyan (`192 deg`)
+///    when the skin's normal ON state is already warm yellow/gold/orange (`12..=88 deg`).
+/// 3. Handles achromatic/grayscale ON indicators (e.g. Win95 sunken bevels, white icons) via
+///    luminance-preserving warm gold tinting, and falls back to a tiny 3x3 recessed amber pip
+///    only on degenerate skins whose ON and OFF sprites are byte-for-byte identical.
 #[allow(clippy::too_many_arguments)]
-fn paint_amber_button_led(
+fn recolor_shufrep_third_state(
     dst: &mut RgbaImage,
     shufrep: &RgbaImage,
     src_x: u32,
@@ -640,102 +784,101 @@ fn paint_amber_button_led(
     h: u32,
     dst_x: u32,
     dst_y: u32,
-    pressed: bool,
 ) {
-    let mut diff: Vec<(u32, u32)> = Vec::new();
+    let total = (w as usize) * (h as usize);
+    let mut weights = vec![0.0f32; total];
+    let mut changed_count = 0usize;
+    let mut max_delta = 0i32;
+    let mut sin_sum = 0.0f32;
+    let mut cos_sum = 0.0f32;
+    let mut chroma_w_sum = 0.0f32;
+    let mut sat_sum = 0.0f32;
+    let mut w_sum = 0.0f32;
+
     for dy in 0..h {
         for dx in 0..w {
             let off_px = shufrep.get_pixel(src_x + dx, press_off + dy);
             let on_px = shufrep.get_pixel(src_x + dx, 30 + press_off + dy);
-            if off_px != on_px {
-                diff.push((dx, dy));
+            let delta = (on_px[0] as i32 - off_px[0] as i32).abs()
+                + (on_px[1] as i32 - off_px[1] as i32).abs()
+                + (on_px[2] as i32 - off_px[2] as i32).abs();
+            if delta > max_delta {
+                max_delta = delta;
+            }
+            if delta <= 20 {
+                continue;
+            }
+            let t = ((delta - 20) as f32 / 56.0).clamp(0.0, 1.0);
+            let wt = t * t * (3.0 - 2.0 * t);
+            weights[(dy * w + dx) as usize] = wt;
+            changed_count += 1;
+            w_sum += wt;
+            let (h1, s1, v1) = rgb_to_hsv(on_px[0], on_px[1], on_px[2]);
+            sat_sum += s1 * wt;
+            if s1 >= 0.18 && v1 >= 0.15 {
+                let ang = h1 * std::f32::consts::TAU;
+                let cw = wt * s1 * v1;
+                sin_sum += ang.sin() * cw;
+                cos_sum += ang.cos() * cw;
+                chroma_w_sum += cw;
             }
         }
     }
 
-    if !diff.is_empty() && diff.len() <= 48 {
-        let mut min_x = u32::MAX;
-        let mut min_y = u32::MAX;
-        let mut max_x = 0u32;
-        let mut max_y = 0u32;
-        for &(dx, dy) in &diff {
-            min_x = min_x.min(dx);
-            min_y = min_y.min(dy);
-            max_x = max_x.max(dx);
-            max_y = max_y.max(dy);
-        }
-        for &(dx, dy) in &diff {
-            let col = if diff.len() >= 4 && dx == min_x && dy == min_y {
-                LED_AMBER_HI
-            } else if diff.len() >= 6 && dx == max_x && dy == max_y {
-                LED_AMBER_GLOW
-            } else {
-                LED_AMBER
-            };
-            dst.set_pixel(dst_x + dx, dst_y + dy, col);
-        }
+    if max_delta <= 20 || w_sum <= 0.01 {
+        // Degenerate skin with identical OFF and ON sprites: draw a small 3x3 recessed amber pip.
+        let lx = dst_x + w.saturating_sub(6);
+        let ly = dst_y + 3;
+        dst.draw_rect_outline(lx as i32 - 1, ly as i32 - 1, 5, 5, GLYPH_SHADOW);
+        dst.fill_rect(lx as i32, ly as i32, 3, 3, LED_AMBER);
+        dst.set_pixel(lx, ly, LED_AMBER_HI);
+        dst.set_pixel(lx + 2, ly + 2, LED_AMBER_GLOW);
         return;
     }
 
-    let o = if pressed { 1 } else { 0 };
-    let lx = dst_x + 5 + o;
-    let ly = dst_y + 6 + o;
-    dst.draw_rect_outline(lx as i32 - 1, ly as i32 - 1, 5, 5, GLYPH_SHADOW);
-    dst.fill_rect(lx as i32, ly as i32, 3, 3, LED_AMBER);
-    dst.set_pixel(lx, ly, LED_AMBER_HI);
-    dst.set_pixel(lx + 2, ly + 2, LED_AMBER_GLOW);
-}
+    let avg_sat = sat_sum / w_sum;
+    let chg_ratio = changed_count as f32 / (total.max(1) as f32);
+    let is_achromatic = avg_sat < 0.16;
 
-/// Draws a crisp amber 2px star/spark mark on the right side of the Shuffle button for Smart Shuffle.
-fn draw_smart_shuffle_spark(dst: &mut RgbaImage, dst_x: u32, dst_y: u32, pressed: bool) {
-    let o = if pressed { 1 } else { 0 };
-    let cx = dst_x + 42 + o;
-    let cy = dst_y + 5 + o;
-    // 1px dark drop shadow for legibility on both light and dark skins
-    for &(dx, dy) in &[(1i32, 0i32), (2, 0), (1, 1), (0, 2)] {
-        let sx = (cx as i32 + dx) as u32;
-        let sy = (cy as i32 + dy) as u32;
-        if sx < dst_x + 46 && sy < dst_y + 15 {
-            dst.set_pixel(sx, sy, GLYPH_SHADOW);
+    // Warm gold default (38 deg); automatically switch to electric cyan (192 deg) if the
+    // skin's normal chromatic ON indicator is already warm yellow/gold/orange (12..=88 deg).
+    let mut target_h = 38.0 / 360.0;
+    if !is_achromatic && chroma_w_sum > 0.05 {
+        let on_deg = (sin_sum.atan2(cos_sum).to_degrees() + 360.0) % 360.0;
+        if (12.0..=88.0).contains(&on_deg) {
+            target_h = 192.0 / 360.0;
         }
     }
-    // 4-point sparkle cross with bright gold core
-    for &(dx, dy) in &[(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-        let px = (cx as i32 + dx) as u32;
-        let py = (cy as i32 + dy) as u32;
-        if px < dst_x + 46 && py < dst_y + 15 {
-            dst.set_pixel(px, py, LED_AMBER);
-        }
-    }
-    dst.set_pixel(cx, cy, LED_AMBER_HI);
-}
 
-/// Draws a crisp 3x5 pixel "1" glyph in warm amber with a 1px dark shadow on the Repeat button.
-fn draw_repeat_one_glyph(dst: &mut RgbaImage, dst_x: u32, dst_y: u32, pressed: bool) {
-    const ONE_3X5: [u8; 5] = [0b010, 0b110, 0b010, 0b010, 0b111];
-    let o = if pressed { 1 } else { 0 };
-    let x0 = dst_x + 22 + o;
-    let y0 = dst_y + 5 + o;
-    for (row, &bits) in ONE_3X5.iter().enumerate() {
-        for col in 0..3u32 {
-            if (bits >> (2 - col)) & 1 == 1 {
-                let sx = x0 + col + 1;
-                let sy = y0 + row as u32 + 1;
-                if sx < dst_x + 28 && sy < dst_y + 15 {
-                    dst.set_pixel(sx, sy, GLYPH_SHADOW);
-                }
+    for dy in 0..h {
+        for dx in 0..w {
+            let wt = weights[(dy * w + dx) as usize];
+            if wt <= 0.0 {
+                continue;
             }
-        }
-    }
-    for (row, &bits) in ONE_3X5.iter().enumerate() {
-        for col in 0..3u32 {
-            if (bits >> (2 - col)) & 1 == 1 {
-                let px = x0 + col;
-                let py = y0 + row as u32;
-                if px < dst_x + 28 && py < dst_y + 15 {
-                    dst.set_pixel(px, py, LED_AMBER);
-                }
-            }
+            let on_px = dst.get_pixel(dst_x + dx, dst_y + dy);
+            let (_h1, s1, v1) = rgb_to_hsv(on_px[0], on_px[1], on_px[2]);
+            let (nr, ng, nb) = if is_achromatic {
+                let tgt_s = if chg_ratio > 0.35 { 0.34 } else { 0.72 };
+                hsv_to_rgb(target_h, tgt_s, v1)
+            } else {
+                let tgt_s = if s1 > 0.12 {
+                    s1.max((s1 * 1.15).min(0.85))
+                } else {
+                    s1
+                };
+                hsv_to_rgb(target_h, tgt_s, v1)
+            };
+            let rr = (on_px[0] as f32 * (1.0 - wt) + nr * 255.0 * wt)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let gg = (on_px[1] as f32 * (1.0 - wt) + ng * 255.0 * wt)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let bb = (on_px[2] as f32 * (1.0 - wt) + nb * 255.0 * wt)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst.set_pixel(dst_x + dx, dst_y + dy, [rr, gg, bb, on_px[3]]);
         }
     }
 }
@@ -769,16 +912,58 @@ fn dim_color(rgba: [u8; 4]) -> [u8; 4] {
 }
 
 impl WszSkin {
+    /// Returns the logical 1x `(width, height)` for an individual Winamp window module.
+    pub fn logical_size_for(&self, kind: WinampWindowKind, st: &ClassicRenderState) -> (u32, u32) {
+        match kind {
+            WinampWindowKind::Main => (
+                WINAMP_WIDTH,
+                if st.shade_mode {
+                    SHADE_HEIGHT
+                } else {
+                    MAIN_HEIGHT
+                },
+            ),
+            WinampWindowKind::Eq => (
+                WINAMP_WIDTH,
+                if st.eq_shaded {
+                    SHADE_HEIGHT
+                } else {
+                    EQ_HEIGHT
+                },
+            ),
+            WinampWindowKind::Playlist => (
+                snap_pl_width(st.pl_width),
+                if st.pl_shaded {
+                    SHADE_HEIGHT
+                } else {
+                    st.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT)
+                },
+            ),
+            WinampWindowKind::Lyrics => (
+                snap_pl_width(st.lyrics_width),
+                if st.lyrics_shaded {
+                    SHADE_HEIGHT
+                } else {
+                    st.lyrics_height.clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT)
+                },
+            ),
+        }
+    }
+
     pub fn logical_height(&self, st: &ClassicRenderState) -> u32 {
         if st.shade_mode {
             return SHADE_HEIGHT;
         }
         let mut h = MAIN_HEIGHT;
         if st.show_eq {
-            h += EQ_HEIGHT;
+            h += if st.eq_shaded { SHADE_HEIGHT } else { EQ_HEIGHT };
         }
         if st.show_pl {
-            h += st.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+            h += if st.pl_shaded {
+                SHADE_HEIGHT
+            } else {
+                st.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT)
+            };
         }
         h
     }
@@ -933,23 +1118,21 @@ impl WszSkin {
 
         main.blit_sub(&self.shufrep, 28, shuf_y, 47, 15, 164, 89);
         if st.shuffle == ClassicShuffleMode::Smart {
-            paint_amber_button_led(
+            recolor_shufrep_third_state(
                 &mut main,
                 &self.shufrep,
                 28,
                 shuf_press_off,
-                46,
+                47,
                 15,
                 164,
                 89,
-                shuf_pressed,
             );
-            draw_smart_shuffle_spark(&mut main, 164, 89, shuf_pressed);
         }
 
         main.blit_sub(&self.shufrep, 0, rep_y, 28, 15, 210, 89);
         if st.repeat == ClassicRepeatMode::One {
-            paint_amber_button_led(
+            recolor_shufrep_third_state(
                 &mut main,
                 &self.shufrep,
                 0,
@@ -958,9 +1141,7 @@ impl WszSkin {
                 15,
                 210,
                 89,
-                rep_pressed,
             );
-            draw_repeat_one_glyph(&mut main, 210, 89, rep_pressed);
         }
 
         let eq_btn_x = if st.pressed == Some(ClassicHit::ToggleEq) && self.shufrep.width >= 69 {
@@ -1021,19 +1202,23 @@ impl WszSkin {
             main.blit_sub(&self.balance, bal_tx, 422, 14, 11, bal_thumb_x, 58);
         }
 
-        // Position seekbar (248x10 at (16, 72))
+        // Position seekbar (248x10 at (16, 72); authentic Winamp hides thumb when stopped)
         main.blit_sub(&self.posbar, 0, 0, 248, 10, 16, 72);
-        let frac = if st.duration_secs > 0 {
-            (st.elapsed_secs as f32 / st.duration_secs as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let pos_thumb_x = 16 + (frac * 219.0).round() as i32;
         let pos_pressed = matches!(st.pressed, Some(ClassicHit::Seek(_)));
-        if pos_pressed && self.posbar.width >= 306 {
-            main.blit_sub(&self.posbar, 278, 0, 29, 10, pos_thumb_x, 72);
-        } else if self.posbar.width >= 277 {
-            main.blit_sub(&self.posbar, 248, 0, 29, 10, pos_thumb_x, 72);
+        let show_pos_thumb =
+            pos_pressed || (st.play_state != ClassicPlayState::Stopped && st.duration_secs > 0);
+        if show_pos_thumb {
+            let frac = if st.duration_secs > 0 {
+                (st.elapsed_secs as f32 / st.duration_secs as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pos_thumb_x = 16 + (frac * 219.0).round() as i32;
+            if pos_pressed && self.posbar.width >= 306 {
+                main.blit_sub(&self.posbar, 278, 0, 29, 10, pos_thumb_x, 72);
+            } else if self.posbar.width >= 277 {
+                main.blit_sub(&self.posbar, 248, 0, 29, 10, pos_thumb_x, 72);
+            }
         }
 
         // Mono / Stereo indicators (adapt cleanly to 56px or 58px MONOSTER.BMP)
@@ -1168,13 +1353,49 @@ impl WszSkin {
         main
     }
 
-    /// Renders the standalone Equalizer window (`275x116`) and applies the
-    /// `REGION.TXT` Equalizer alpha mask when present.
+    /// Renders the standalone Equalizer window (`275x116` normal or `275x14` WindowShade)
+    /// and applies the `REGION.TXT` Equalizer alpha mask when present.
     pub fn render_eq_window(&self, st: &ClassicRenderState) -> RgbaImage {
+        if st.eq_shaded {
+            let mut shade = RgbaImage::new(WINAMP_WIDTH, SHADE_HEIGHT, [0, 0, 0, 255]);
+            if let Some(ref eq_ex) = self.eq_ex {
+                let sy = if st.window_active { 0 } else { 15 };
+                if eq_ex.width >= WINAMP_WIDTH && eq_ex.height >= sy + SHADE_HEIGHT {
+                    shade.blit_sub(eq_ex, 0, sy, WINAMP_WIDTH, SHADE_HEIGHT, 0, 0);
+                    if st.pressed == Some(ClassicHit::ToggleEqShade) && eq_ex.height >= 56 {
+                        shade.blit_sub(eq_ex, 1, 47, 9, 9, 254, 3);
+                    } else if st.pressed == Some(ClassicHit::ToggleEq) && eq_ex.height >= 56 {
+                        shade.blit_sub(eq_ex, 11, 47, 9, 9, 264, 3);
+                    }
+                    return shade;
+                }
+            }
+            // Fallback for skins without EQ_EX.BMP: EQ titlebar strip + unshade/close sprites.
+            let eq_tb_y = if st.window_active { 134 } else { 149 };
+            shade.blit_sub(&self.eqmain, 0, eq_tb_y, WINAMP_WIDTH, SHADE_HEIGHT, 0, 0);
+            if self.titlebar.width >= 27 && self.titlebar.height >= 36 {
+                let shade_sx = if st.pressed == Some(ClassicHit::ToggleEqShade) { 9 } else { 0 };
+                shade.blit_sub(&self.titlebar, shade_sx, 27, 9, 9, 254, 3);
+                if st.pressed == Some(ClassicHit::ToggleEq) {
+                    shade.blit_sub(&self.titlebar, 18, 9, 9, 9, 264, 3);
+                }
+            }
+            return shade;
+        }
+
         let mut eq = RgbaImage::new(WINAMP_WIDTH, EQ_HEIGHT, [0, 0, 0, 255]);
         eq.blit_sub(&self.eqmain, 0, 0, WINAMP_WIDTH, EQ_HEIGHT, 0, 0);
         let eq_tb_y = if st.window_active { 134 } else { 149 };
         eq.blit_sub(&self.eqmain, 0, eq_tb_y, WINAMP_WIDTH, 14, 0, 0);
+        if st.pressed == Some(ClassicHit::ToggleEqShade) {
+            if let Some(ref eq_ex) = self.eq_ex {
+                if eq_ex.width >= 10 && eq_ex.height >= 47 {
+                    eq.blit_sub(eq_ex, 1, 38, 9, 9, 254, 3);
+                }
+            }
+        } else if st.pressed == Some(ClassicHit::ToggleEq) && self.eqmain.height >= 128 {
+            eq.blit_sub(&self.eqmain, 0, 116, 9, 9, 264, 3);
+        }
 
         // ON button at (14, 18)
         let on_pressed = st.pressed == Some(ClassicHit::EqToggleOn);
@@ -1271,29 +1492,86 @@ impl WszSkin {
         eq
     }
 
-    /// Renders the standalone Playlist window (`275 x pl_height.clamp(116, 464)`).
+    /// Renders the standalone Playlist window (`snap_pl_width(275..=800) x pl_height` or `x 14` WindowShade).
     pub fn render_playlist_window(&self, st: &ClassicRenderState) -> RgbaImage {
         let (mins, secs) = display_clock_mm_ss(st);
+        let pl_w = snap_pl_width(st.pl_width);
+        let pl_w_i = pl_w as i32;
+
+        if st.pl_shaded {
+            let mut shade = RgbaImage::new(pl_w, SHADE_HEIGHT, self.pledit_config.normal_bg);
+            if self.pledit.width >= 149 && self.pledit.height >= 71 {
+                shade.blit_sub(&self.pledit, 72, 42, 25, 14, 0, 0);
+                let mut tx = 25i32;
+                while tx < pl_w_i - 50 {
+                    let tile_w = (pl_w_i - 50 - tx).min(25) as u32;
+                    shade.blit_sub(&self.pledit, 72, 57, tile_w, 14, tx, 0);
+                    tx += tile_w as i32;
+                }
+                let right_sy = if st.window_active { 42 } else { 57 };
+                shade.blit_sub(&self.pledit, 99, right_sy, 50, 14, pl_w_i - 50, 0);
+                if st.pressed == Some(ClassicHit::TogglePlShade) && self.pledit.width >= 159 {
+                    shade.blit_sub(&self.pledit, 150, 42, 9, 9, pl_w_i - 21, 3);
+                } else if st.pressed == Some(ClassicHit::TogglePl) {
+                    shade.blit_sub(&self.pledit, 52, 42, 9, 9, pl_w_i - 11, 3);
+                }
+            } else {
+                let pl_top_y = if st.window_active { 0 } else { 21 };
+                shade.blit_sub(&self.pledit, 0, pl_top_y, 25, 14, 0, 0);
+                for x in (25..(pl_w_i - 25)).step_by(25) {
+                    shade.blit_sub(&self.pledit, 127, pl_top_y, 25, 14, x, 0);
+                }
+                shade.blit_sub(&self.pledit, 153, pl_top_y, 25, 14, pl_w_i - 25, 0);
+            }
+            let title = if let Some(cur) = st.playlist_rows.iter().find(|r| r.is_current) {
+                cur.label.as_str()
+            } else {
+                st.track_marquee.as_str()
+            };
+            draw_playlist_text_ellipsized(
+                &mut shade,
+                title,
+                8,
+                4,
+                pl_w_i - 54,
+                self.pledit_config.normal,
+            );
+            return shade;
+        }
+
         let pl_h = st.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
         let mid_h = pl_h - 58;
         let bot_y = (pl_h - 38) as i32;
-        let mut pl = RgbaImage::new(WINAMP_WIDTH, pl_h, self.pledit_config.normal_bg);
+        let inner_x0 = 12i32;
+        let inner_x1 = pl_w_i - 20;
+        let inner_w = (inner_x1 - inner_x0).max(120);
+        let right_dx = pl_w_i - WINAMP_WIDTH as i32;
+        let mut pl = RgbaImage::new(pl_w, pl_h, self.pledit_config.normal_bg);
         let pl_top_y = if st.window_active { 0 } else { 21 };
 
-        // Top chrome
+        // Top chrome (tiled 25px spacers around centered 100px Winamp Playlist title)
         pl.blit_sub(&self.pledit, 0, pl_top_y, 25, 20, 0, 0);
-        for x in (25..250).step_by(25) {
-            pl.blit_sub(&self.pledit, 127, pl_top_y, 25, 20, x, 0);
+        let mut tx = 25i32;
+        while tx < pl_w_i - 25 {
+            let tile_w = (pl_w_i - 25 - tx).min(25) as u32;
+            pl.blit_sub(&self.pledit, 127, pl_top_y, tile_w, 20, tx, 0);
+            tx += tile_w as i32;
         }
-        pl.blit_sub(&self.pledit, 26, pl_top_y, 100, 20, 87, 0);
-        pl.blit_sub(&self.pledit, 153, pl_top_y, 25, 20, 250, 0);
+        let title_x = (pl_w_i - 100) / 2;
+        pl.blit_sub(&self.pledit, 26, pl_top_y, 100, 20, title_x, 0);
+        pl.blit_sub(&self.pledit, 153, pl_top_y, 25, 20, pl_w_i - 25, 0);
+        if st.pressed == Some(ClassicHit::TogglePlShade) && self.pledit.width >= 71 {
+            pl.blit_sub(&self.pledit, 62, 42, 9, 9, pl_w_i - 21, 3);
+        } else if st.pressed == Some(ClassicHit::TogglePl) && self.pledit.width >= 61 {
+            pl.blit_sub(&self.pledit, 52, 42, 9, 9, pl_w_i - 11, 3);
+        }
 
         // Side tiles (29px vertical tiles smoothly clipped down to pl_h - 38)
         let mut ty = 20i32;
         while ty < bot_y {
             let tile_h = (bot_y - ty).min(29) as u32;
             pl.blit_sub(&self.pledit, 0, 42, 12, tile_h, 0, ty);
-            pl.blit_sub(&self.pledit, 31, 42, 20, tile_h, 255, ty);
+            pl.blit_sub(&self.pledit, 31, 42, 20, tile_h, inner_x1, ty);
             ty += tile_h as i32;
         }
 
@@ -1308,15 +1586,28 @@ impl WszSkin {
             52
         };
         if self.pledit.width >= 60 && self.pledit.height >= 71 {
-            pl.blit_sub(&self.pledit, thumb_sx, 53, 8, 18, 260, thumb_y);
+            pl.blit_sub(&self.pledit, thumb_sx, 53, 8, 18, pl_w_i - 15, thumb_y);
         }
 
-        // Bottom bar (38px tall at bot_y = pl_h - 38)
+        // Bottom bar (38px tall at bot_y = pl_h - 38): left 125px + tiled 25px spacers + right 150px
         pl.blit_sub(&self.pledit, 0, 72, 125, 38, 0, bot_y);
-        pl.blit_sub(&self.pledit, 126, 72, 150, 38, 125, bot_y);
+        if pl_w > WINAMP_WIDTH {
+            let mut bx = 125i32;
+            let right_start = pl_w_i - 150;
+            while bx < right_start {
+                let tile_w = (right_start - bx).min(25) as u32;
+                if self.pledit.width >= 204 {
+                    pl.blit_sub(&self.pledit, 179, 0, tile_w, 38, bx, bot_y);
+                } else {
+                    pl.blit_sub(&self.pledit, 100, 72, tile_w, 38, bx, bot_y);
+                }
+                bx += tile_w as i32;
+            }
+        }
+        pl.blit_sub(&self.pledit, 126, 72, 150, 38, pl_w_i - 150, bot_y);
 
-        // Track list area: x=12..255, y=20..bot_y (mid_h tall -> 10px per row)
-        pl.fill_rect(12, 20, 243, mid_h as i32, self.pledit_config.normal_bg);
+        // Track list area: x=12..(pl_w - 20), y=20..bot_y (mid_h tall -> 10px per row)
+        pl.fill_rect(inner_x0, 20, inner_w, mid_h as i32, self.pledit_config.normal_bg);
         let mut total_pl_secs = 0u32;
         let mut current_row_secs = st.duration_secs;
         for row in &st.playlist_rows {
@@ -1338,9 +1629,9 @@ impl WszSkin {
             let selected_bg = self.pledit_config.selected_bg;
             let sep_col = blend_rgba(normal_bg, normal_text, 30, 100);
 
-            // Top Nav Strip (x=12..255, py=20..31, 11px tall)
-            pl.fill_rect(12, 20, 243, 11, normal_bg);
-            pl.fill_rect(12, 30, 243, 1, sep_col);
+            // Top Nav Strip (x=12..inner_x1, py=20..31, 11px tall)
+            pl.fill_rect(inner_x0, 20, inner_w, 11, normal_bg);
+            pl.fill_rect(inner_x0, 30, inner_w, 1, sep_col);
             if let Some(ref crumb) = st.pl_breadcrumb {
                 // [<] back chip at x=12..30, py=20..30
                 pl.fill_rect(12, 20, 18, 10, selected_bg);
@@ -1348,24 +1639,25 @@ impl WszSkin {
                 let back_x = 12 + (18 - back_w) / 2;
                 draw_playlist_text(&mut pl, "<", back_x, 22, 30, current_text);
 
-                // Ellipsized uppercase breadcrumb across x=33..220, py=22
+                // [PLAY] chip anchored at right edge (inner_x1 - 32)..inner_x1
+                let play_x0 = inner_x1 - 32;
                 let crumb_upper = to_playlist_upper(crumb);
-                draw_playlist_text_ellipsized(&mut pl, &crumb_upper, 33, 22, 220, current_text);
+                draw_playlist_text_ellipsized(&mut pl, &crumb_upper, 33, 22, play_x0 - 3, current_text);
 
-                // [PLAY] chip at x=223..255, py=20..30
-                pl.fill_rect(223, 20, 32, 10, selected_bg);
+                pl.fill_rect(play_x0, 20, 32, 10, selected_bg);
                 let play_w = measure_playlist_text("PLAY");
-                let play_x = 223 + (32 - play_w) / 2;
-                draw_playlist_text(&mut pl, "PLAY", play_x, 22, 255, current_text);
+                let play_tx = play_x0 + (32 - play_w) / 2;
+                draw_playlist_text(&mut pl, "PLAY", play_tx, 22, inner_x1, current_text);
             } else {
-                for (idx, &(tab, label, x0, x1)) in PL_TABS.iter().enumerate() {
+                let tabs = pl_tab_layout(pl_w);
+                for (idx, &(tab, label, x0, x1)) in tabs.iter().enumerate() {
                     let w = x1 - x0;
                     let is_active = tab == st.pl_active_tab;
                     if is_active {
                         pl.fill_rect(x0, 20, w, 10, selected_bg);
                     } else {
                         pl.fill_rect(x0, 20, w, 10, normal_bg);
-                        if idx + 1 < PL_TABS.len() && PL_TABS[idx + 1].0 != st.pl_active_tab {
+                        if idx + 1 < tabs.len() && tabs[idx + 1].0 != st.pl_active_tab {
                             pl.fill_rect(x1 - 1, 21, 1, 8, sep_col);
                         }
                     }
@@ -1388,44 +1680,46 @@ impl WszSkin {
                     break;
                 }
                 if row.is_current {
-                    pl.fill_rect(12, row_y, 243, 10, selected_bg);
+                    pl.fill_rect(inner_x0, row_y, inner_w, 10, selected_bg);
                 }
                 let col = if row.is_current { current_text } else { normal_text };
                 let dur_w = measure_playlist_text(&row.duration_text);
-                let dur_x = (252 - dur_w).max(200);
+                let dur_x = (inner_x1 - 3 - dur_w).max(inner_x0 + 80);
                 let numbered = format!("{}. {}", idx + 1, row.label);
-                draw_playlist_text_ellipsized(&mut pl, &numbered, 15, row_y + 2, dur_x - 5, col);
-                draw_playlist_text(&mut pl, &row.duration_text, dur_x, row_y + 2, 254, col);
+                draw_playlist_text_ellipsized(&mut pl, &numbered, inner_x0 + 3, row_y + 2, dur_x - 5, col);
+                draw_playlist_text(&mut pl, &row.duration_text, dur_x, row_y + 2, inner_x1 - 1, col);
             }
 
-            // Bottom Inline Skin-Styled Search Bar (x=12..255, py=(pl_h - 50)..(pl_h - 38))
+            // Bottom Inline Skin-Styled Search Bar (x=12..inner_x1, py=(pl_h - 50)..(pl_h - 38))
             let search_top = (pl_h - 50) as i32;
+            let go_x0 = inner_x1 - 19;
             let border_col = if st.pl_search_focused {
                 current_text
             } else {
                 blend_rgba(normal_bg, normal_text, 35, 100)
             };
-            pl.fill_rect(12, search_top, 243, 1, border_col);
-            pl.fill_rect(12, search_top + 1, 243, 11, normal_bg);
+            pl.fill_rect(inner_x0, search_top, inner_w, 1, border_col);
+            pl.fill_rect(inner_x0, search_top + 1, inner_w, 11, normal_bg);
 
             let text_y = search_top + 3;
+            let field_max_x = go_x0 - 2;
             if st.pl_search_text.is_empty() && !st.pl_search_focused {
                 let muted = blend_rgba(normal_text, normal_bg, 55, 100);
                 draw_playlist_text(
                     &mut pl,
-                    "FIND: CLICK OR CTRL+F...",
-                    15,
+                    "SEARCH: CLICK OR CTRL+F...",
+                    inner_x0 + 3,
                     text_y,
-                    234,
+                    field_max_x,
                     muted,
                 );
             } else {
-                let prefix = "FIND: ";
-                draw_playlist_text(&mut pl, prefix, 15, text_y, 234, current_text);
-                let query_x = 15 + measure_playlist_text(prefix) + 1;
+                let prefix = "SEARCH: ";
+                draw_playlist_text(&mut pl, prefix, inner_x0 + 3, text_y, field_max_x, current_text);
+                let query_x = inner_x0 + 3 + measure_playlist_text(prefix) + 1;
                 let query_upper = to_playlist_upper(&st.pl_search_text);
                 let cursor_reserve = if st.pl_search_focused { 5 } else { 0 };
-                let max_text_x = 234 - cursor_reserve;
+                let max_text_x = field_max_x - cursor_reserve;
                 let avail_w = (max_text_x - query_x).max(0);
                 let visible_q = trailing_visible_slice(&query_upper, avail_w);
                 if !visible_q.is_empty() {
@@ -1444,23 +1738,23 @@ impl WszSkin {
                     } else {
                         query_x + measure_playlist_text(visible_q) + 1
                     };
-                    if cursor_x + 4 <= 235 {
+                    if cursor_x + 4 <= go_x0 - 1 {
                         pl.fill_rect(cursor_x, text_y, 4, 7, current_text);
                     }
                 }
             }
 
-            // Right-side [GO] action chip at x=236..255, py=(pl_h - 49)..(pl_h - 39)
+            // Right-side [GO] action chip anchored at go_x0..inner_x1
             let go_active = !st.pl_search_text.is_empty() || st.pl_search_focused;
             let go_bg = if go_active {
                 selected_bg
             } else {
                 blend_rgba(normal_bg, normal_text, 18, 100)
             };
-            pl.fill_rect(236, search_top + 1, 19, 10, go_bg);
+            pl.fill_rect(go_x0, search_top + 1, 19, 10, go_bg);
             let go_w = measure_playlist_text("GO");
-            let go_x = 236 + (19 - go_w) / 2;
-            draw_playlist_text(&mut pl, "GO", go_x, text_y, 255, current_text);
+            let go_tx = go_x0 + (19 - go_w) / 2;
+            draw_playlist_text(&mut pl, "GO", go_tx, text_y, inner_x1, current_text);
         } else {
             for vis_row in 0..visible_rows {
                 let idx = st.playlist_scroll + vis_row;
@@ -1472,7 +1766,7 @@ impl WszSkin {
                     break;
                 }
                 if row.is_current {
-                    pl.fill_rect(12, ry - 1, 243, 10, self.pledit_config.selected_bg);
+                    pl.fill_rect(inner_x0, ry - 1, inner_w, 10, self.pledit_config.selected_bg);
                 }
                 let col = if row.is_current {
                     self.pledit_config.current
@@ -1480,49 +1774,299 @@ impl WszSkin {
                     self.pledit_config.normal
                 };
                 let dur_w = measure_playlist_text(&row.duration_text);
-                let dur_x = (252 - dur_w).max(200);
+                let dur_x = (inner_x1 - 3 - dur_w).max(inner_x0 + 80);
                 let numbered = format!("{}. {}", idx + 1, row.label);
-                draw_playlist_text_ellipsized(&mut pl, &numbered, 15, ry + 1, dur_x - 5, col);
-                draw_playlist_text(&mut pl, &row.duration_text, dur_x, ry + 1, 254, col);
+                draw_playlist_text_ellipsized(&mut pl, &numbered, inner_x0 + 3, ry + 1, dur_x - 5, col);
+                draw_playlist_text(&mut pl, &row.duration_text, dur_x, ry + 1, inner_x1 - 1, col);
             }
         }
 
-        // Bottom total-time readout (`00:00/00:00`) inside top LCD box (130..221, bot_y+8..bot_y+17)
+        // Bottom total-time readout anchored inside right 150px cap
         let total_readout = format!(
             "{}/{}",
             format_short_time(current_row_secs),
             format_short_time(total_pl_secs)
         );
         let readout_w = measure_playlist_text(&total_readout);
-        let readout_x = (219 - readout_w).max(132);
+        let readout_x = (219 + right_dx - readout_w).max(132 + right_dx);
         draw_playlist_text(
             &mut pl,
             &total_readout,
             readout_x,
             bot_y + 10,
-            221,
+            221 + right_dx,
             self.pledit_config.normal,
         );
 
-        // Bottom mini-clock (`MM:SS`) inside (188..221, bot_y+22..bot_y+29) using authentic TEXT.BMP
-        // digits at (198, bot_y+23) and (211, bot_y+23), framing the baked-in colon at x=208..209.
+        // Bottom mini-clock (`MM:SS`) anchored inside right 150px cap
         let clock_y = bot_y + 23;
         if st.time_remaining {
-            draw_skin_text(&mut pl, &self.text, "-", 193, clock_y, 1);
+            draw_skin_text(&mut pl, &self.text, "-", 193 + right_dx, clock_y, 1);
         }
         let mm_str = format!("{mins:02}");
         let ss_str = format!("{secs:02}");
         let colon_check_y = (clock_y + 1) as u32;
-        let bg_sample = pl.get_pixel(207, colon_check_y);
-        let has_baked_colon = pl.get_pixel(208, colon_check_y) != bg_sample
-            || pl.get_pixel(209, colon_check_y) != bg_sample;
-        draw_skin_text(&mut pl, &self.text, &mm_str, 198, clock_y, 2);
+        let colon_x = (208 + right_dx) as u32;
+        let bg_sample = pl.get_pixel(colon_x.saturating_sub(1), colon_check_y);
+        let has_baked_colon = pl.get_pixel(colon_x, colon_check_y) != bg_sample
+            || pl.get_pixel(colon_x + 1, colon_check_y) != bg_sample;
+        draw_skin_text(&mut pl, &self.text, &mm_str, 198 + right_dx, clock_y, 2);
         if !has_baked_colon {
-            draw_playlist_text(&mut pl, ":", 208, clock_y, 210, self.pledit_config.normal);
+            draw_playlist_text(
+                &mut pl,
+                ":",
+                208 + right_dx,
+                clock_y,
+                210 + right_dx,
+                self.pledit_config.normal,
+            );
         }
-        draw_skin_text(&mut pl, &self.text, &ss_str, 211, clock_y, 2);
+        draw_skin_text(&mut pl, &self.text, &ss_str, 211 + right_dx, clock_y, 2);
 
         pl
+    }
+
+    /// Renders the 4th dockable `.wsz` Lyrics window (`GEN.BMP` when present, seamless `PLEDIT.BMP`
+    /// fallback when absent) at `snap_pl_width(275..=800) x lyrics_height` (or `x 14` WindowShade).
+    pub fn render_lyrics_window(&self, st: &ClassicRenderState) -> RgbaImage {
+        let lw = snap_pl_width(st.lyrics_width);
+        let lw_i = lw as i32;
+
+        if st.lyrics_shaded {
+            let mut shade = RgbaImage::new(lw, SHADE_HEIGHT, self.pledit_config.normal_bg);
+            if self.pledit.width >= 149 && self.pledit.height >= 71 {
+                shade.blit_sub(&self.pledit, 72, 42, 25, 14, 0, 0);
+                let mut tx = 25i32;
+                while tx < lw_i - 50 {
+                    let tile_w = (lw_i - 50 - tx).min(25) as u32;
+                    shade.blit_sub(&self.pledit, 72, 57, tile_w, 14, tx, 0);
+                    tx += tile_w as i32;
+                }
+                let right_sy = if st.window_active { 42 } else { 57 };
+                shade.blit_sub(&self.pledit, 99, right_sy, 50, 14, lw_i - 50, 0);
+            } else {
+                let top_y = if st.window_active { 0 } else { 21 };
+                shade.blit_sub(&self.pledit, 0, top_y, 25, 14, 0, 0);
+                for x in (25..(lw_i - 25)).step_by(25) {
+                    shade.blit_sub(&self.pledit, 127, top_y, 25, 14, x, 0);
+                }
+                shade.blit_sub(&self.pledit, 153, top_y, 25, 14, lw_i - 25, 0);
+            }
+            let banner = if st.lyrics_title.is_empty() {
+                "LYRICS".to_string()
+            } else {
+                format!("LYRICS - {}", st.lyrics_title)
+            };
+            draw_playlist_text_ellipsized(
+                &mut shade,
+                &banner,
+                8,
+                4,
+                lw_i - 54,
+                self.pledit_config.normal,
+            );
+            return shade;
+        }
+
+        let lh = st.lyrics_height.clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT);
+        let lh_i = lh as i32;
+        let bot_y = lh_i - 14;
+        let normal_bg = self.pledit_config.normal_bg;
+        let normal_text = self.pledit_config.normal;
+        let current_text = self.pledit_config.current;
+        let selected_bg = self.pledit_config.selected_bg;
+        let mut img = RgbaImage::new(lw, lh, normal_bg);
+        let top_y = if st.window_active { 0 } else { 21 };
+
+        let use_gen = self
+            .gen
+            .as_ref()
+            .is_some_and(|g| g.width >= 155 && g.height >= 86);
+
+        let (inner_x0, inner_x1) = if let (true, Some(gen)) = (use_gen, self.gen.as_ref()) {
+            // Top bar from GEN.BMP: left (0), spacer (104), centered 75px title band (26/52/78), right (130)
+            img.blit_sub(gen, 0, top_y, 25, 20, 0, 0);
+            let mut tx = 25i32;
+            while tx < lw_i - 25 {
+                let tile_w = (lw_i - 25 - tx).min(25) as u32;
+                img.blit_sub(gen, 104, top_y, tile_w, 20, tx, 0);
+                tx += tile_w as i32;
+            }
+            let title_x = (lw_i - 75) / 2;
+            img.blit_sub(gen, 26, top_y, 25, 20, title_x, 0);
+            img.blit_sub(gen, 52, top_y, 25, 20, title_x + 25, 0);
+            img.blit_sub(gen, 78, top_y, 25, 20, title_x + 50, 0);
+            img.blit_sub(gen, 130, top_y, 25, 20, lw_i - 25, 0);
+
+            // Overlay shade button from TITLEBAR.BMP left of [X] so Lyrics supports WindowShade too
+            if self.titlebar.width >= 18 && self.titlebar.height >= 27 {
+                let sh_sx = if st.pressed == Some(ClassicHit::ToggleLyricsShade) { 9 } else { 0 };
+                img.blit_sub(&self.titlebar, sh_sx, 18, 9, 9, lw_i - 21, 3);
+            }
+            if st.pressed == Some(ClassicHit::CloseLyrics) {
+                img.blit_sub(gen, 148, 42, 9, 9, lw_i - 11, 3);
+            }
+
+            // Left (11px) and Right (8px) tiled borders
+            let mut ty = 20i32;
+            while ty < bot_y {
+                let tile_h = (bot_y - ty).min(29) as u32;
+                img.blit_sub(gen, 127, 42, 11, tile_h, 0, ty);
+                img.blit_sub(gen, 139, 42, 8, tile_h, lw_i - 8, ty);
+                ty += tile_h as i32;
+            }
+
+            // Bottom bar (14px): left (0,42,125x14), spacer (127,72,25x14), right (0,57,125x14)
+            img.blit_sub(gen, 0, 42, 125, 14, 0, bot_y);
+            let mut bx = 125i32;
+            while bx < lw_i - 125 {
+                let tile_w = (lw_i - 125 - bx).min(25) as u32;
+                img.blit_sub(gen, 127, 72, tile_w, 14, bx, bot_y);
+                bx += tile_w as i32;
+            }
+            img.blit_sub(gen, 0, 57, 125, 14, lw_i - 125, bot_y);
+            (11i32, lw_i - 8)
+        } else {
+            // Seamless PLEDIT.BMP fallback for skins without GEN.BMP
+            img.blit_sub(&self.pledit, 0, top_y, 25, 20, 0, 0);
+            let mut tx = 25i32;
+            while tx < lw_i - 25 {
+                let tile_w = (lw_i - 25 - tx).min(25) as u32;
+                img.blit_sub(&self.pledit, 127, top_y, tile_w, 20, tx, 0);
+                tx += tile_w as i32;
+            }
+            img.blit_sub(&self.pledit, 153, top_y, 25, 20, lw_i - 25, 0);
+            if st.pressed == Some(ClassicHit::ToggleLyricsShade) && self.pledit.width >= 71 {
+                img.blit_sub(&self.pledit, 62, 42, 9, 9, lw_i - 21, 3);
+            } else if st.pressed == Some(ClassicHit::CloseLyrics) && self.pledit.width >= 61 {
+                img.blit_sub(&self.pledit, 52, 42, 9, 9, lw_i - 11, 3);
+            }
+            let mut ty = 20i32;
+            while ty < bot_y {
+                let tile_h = (bot_y - ty).min(29) as u32;
+                img.blit_sub(&self.pledit, 0, 42, 12, tile_h, 0, ty);
+                img.blit_sub(&self.pledit, 43, 42, 8, tile_h, lw_i - 8, ty);
+                ty += tile_h as i32;
+            }
+            let mut bx = 0i32;
+            while bx < lw_i {
+                let tile_w = (lw_i - bx).min(25) as u32;
+                if self.pledit.width >= 204 {
+                    img.blit_sub(&self.pledit, 179, 24, tile_w, 14, bx, bot_y);
+                } else {
+                    img.blit_sub(&self.pledit, 127, top_y, tile_w, 14, bx, bot_y);
+                }
+                bx += tile_w as i32;
+            }
+            (12i32, lw_i - 8)
+        };
+
+        // Crisp centered "LYRICS" title pill in top bar
+        let lbl = "LYRICS";
+        let lbl_w = measure_playlist_text(lbl);
+        let pill_w = lbl_w + 12;
+        let pill_x = (lw_i - pill_w) / 2;
+        img.fill_rect(pill_x, 5, pill_w, 10, normal_bg);
+        img.draw_rect_outline(pill_x, 5, pill_w, 10, blend_rgba(normal_bg, normal_text, 40, 100));
+        draw_playlist_text(
+            &mut img,
+            lbl,
+            pill_x + 6,
+            7,
+            pill_x + pill_w - 2,
+            current_text,
+        );
+
+        // Interior lyrics body
+        let inner_w = (inner_x1 - inner_x0).max(80);
+        let inner_h = (bot_y - 20).max(20);
+        img.fill_rect(inner_x0, 20, inner_w, inner_h, normal_bg);
+
+        let sep_col = blend_rgba(normal_bg, normal_text, 30, 100);
+        let track_hdr = if st.lyrics_title.is_empty() {
+            "SPOTIFY SYNCED LYRICS".to_string()
+        } else {
+            to_playlist_upper(&st.lyrics_title)
+        };
+        draw_playlist_text_ellipsized(
+            &mut img,
+            &track_hdr,
+            inner_x0 + 4,
+            22,
+            inner_x1 - 6,
+            current_text,
+        );
+        img.fill_rect(inner_x0, 31, inner_w, 1, sep_col);
+
+        let content_top = 34i32;
+        let content_bot = bot_y - 2;
+        let line_h = 11i32;
+        let visible_lines = ((content_bot - content_top) / line_h).max(1) as usize;
+        let text_max_x = inner_x1 - 9;
+
+        if st.lyrics_lines.is_empty() {
+            let msg = st
+                .lyrics_status
+                .as_deref()
+                .unwrap_or("PLAY A SPOTIFY TRACK FOR SYNCED LYRICS");
+            let upper = to_playlist_upper(msg);
+            let muted = blend_rgba(normal_text, normal_bg, 40, 100);
+            let cy = content_top + ((content_bot - content_top - 7) / 2).max(0);
+            draw_playlist_text_ellipsized(&mut img, &upper, inner_x0 + 6, cy, text_max_x, muted);
+        } else {
+            let max_scroll = st.lyrics_lines.len().saturating_sub(visible_lines);
+            let scroll = st.lyrics_scroll.min(max_scroll);
+            let past_col = blend_rgba(normal_text, normal_bg, 45, 100);
+
+            for vis in 0..visible_lines {
+                let idx = scroll + vis;
+                let Some(line) = st.lyrics_lines.get(idx) else {
+                    break;
+                };
+                let ry = content_top + (vis as i32) * line_h;
+                if ry + line_h > content_bot {
+                    break;
+                }
+                let is_active = st.lyrics_active_line == Some(idx);
+                if is_active {
+                    img.fill_rect(inner_x0 + 1, ry - 1, inner_w - 8, line_h, selected_bg);
+                }
+                let col = if is_active {
+                    current_text
+                } else if st.lyrics_active_line.is_some_and(|a| idx < a) {
+                    past_col
+                } else {
+                    normal_text
+                };
+                draw_playlist_text_ellipsized(
+                    &mut img,
+                    line,
+                    inner_x0 + 5,
+                    ry + 1,
+                    text_max_x,
+                    col,
+                );
+            }
+
+            // Slim 4px scrollbar inside right interior edge
+            if st.lyrics_lines.len() > visible_lines {
+                let track_x = inner_x1 - 6;
+                let track_h = (content_bot - content_top).max(12);
+                img.fill_rect(track_x, content_top, 4, track_h, blend_rgba(normal_bg, normal_text, 16, 100));
+                let thumb_h = ((visible_lines as f32 / st.lyrics_lines.len() as f32) * track_h as f32)
+                    .round()
+                    .clamp(10.0, track_h as f32) as i32;
+                let frac = if max_scroll == 0 {
+                    0.0
+                } else {
+                    scroll as f32 / max_scroll as f32
+                };
+                let thumb_y = content_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
+                img.fill_rect(track_x, thumb_y, 4, thumb_h, current_text);
+            }
+        }
+
+        img
     }
 
     fn render_composite_opts(
@@ -1809,11 +2353,16 @@ impl WszSkin {
                         .map(|m| (m, WINAMP_WIDTH, MAIN_HEIGHT))
                 }
             }
-            WinampWindowKind::Eq => self
-                .region_mask_eq
-                .as_deref()
-                .map(|m| (m, WINAMP_WIDTH, EQ_HEIGHT)),
-            WinampWindowKind::Playlist => None,
+            WinampWindowKind::Eq => {
+                if shade_mode {
+                    None
+                } else {
+                    self.region_mask_eq
+                        .as_deref()
+                        .map(|m| (m, WINAMP_WIDTH, EQ_HEIGHT))
+                }
+            }
+            WinampWindowKind::Playlist | WinampWindowKind::Lyrics => None,
         }
     }
 
@@ -1851,6 +2400,7 @@ impl WszSkin {
             WinampWindowKind::Main => self.hit_test_main_local(st, x, y),
             WinampWindowKind::Eq => self.hit_test_eq_local(st, x, y, true),
             WinampWindowKind::Playlist => self.hit_test_playlist_local(st, x, y, true),
+            WinampWindowKind::Lyrics => self.hit_test_lyrics_local(st, x, y, true),
         }
     }
 
@@ -2090,19 +2640,26 @@ impl WszSkin {
         y: f32,
         allow_titlebar_drag: bool,
     ) -> Option<(ClassicHit, (f32, f32, f32, f32))> {
-        if !(0.0..WINAMP_WIDTH as f32).contains(&x) || !(0.0..EQ_HEIGHT as f32).contains(&y) {
+        let eq_h = if st.eq_shaded { SHADE_HEIGHT } else { EQ_HEIGHT };
+        if !(0.0..WINAMP_WIDTH as f32).contains(&x) || !(0.0..eq_h as f32).contains(&y) {
             return None;
         }
         let xi = x as i32;
         let ey = y as i32;
 
         if ey < 14 {
+            if xi >= 254 && xi <= 263 && ey >= 3 && ey <= 11 {
+                return Some((ClassicHit::ToggleEqShade, (254.0, 3.0, 10.0, 9.0)));
+            }
             if xi >= 264 && xi <= 273 && ey >= 3 && ey <= 11 {
                 return Some((ClassicHit::ToggleEq, (264.0, 3.0, 10.0, 9.0)));
             }
             if allow_titlebar_drag {
                 return Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 14.0)));
             }
+            return None;
+        }
+        if st.eq_shaded {
             return None;
         }
         if !st.show_pl
@@ -2150,8 +2707,35 @@ impl WszSkin {
         y: f32,
         allow_titlebar_drag: bool,
     ) -> Option<(ClassicHit, (f32, f32, f32, f32))> {
+        let pl_w = snap_pl_width(st.pl_width);
+        let pl_w_i = pl_w as i32;
+        let pl_w_f = pl_w as f32;
+        if st.pl_shaded {
+            if !(0.0..pl_w_f).contains(&x) || !(0.0..SHADE_HEIGHT as f32).contains(&y) {
+                return None;
+            }
+            let xi = x as i32;
+            let py = y as i32;
+            if xi >= pl_w_i - 21 && xi <= pl_w_i - 12 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::TogglePlShade,
+                    ((pl_w_i - 21) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if xi >= pl_w_i - 11 && xi <= pl_w_i - 2 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::TogglePl,
+                    ((pl_w_i - 11) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if allow_titlebar_drag {
+                return Some((ClassicHit::DragWindow, (0.0, 0.0, pl_w_f, SHADE_HEIGHT as f32)));
+            }
+            return None;
+        }
+
         let pl_h = st.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
-        if !(0.0..WINAMP_WIDTH as f32).contains(&x) || !(0.0..pl_h as f32).contains(&y) {
+        if !(0.0..pl_w_f).contains(&x) || !(0.0..pl_h as f32).contains(&y) {
             return None;
         }
         let xi = x as i32;
@@ -2160,32 +2744,48 @@ impl WszSkin {
         let bot_y = pl_h_i - 38;
         let by = py - bot_y;
         let pl_bot_y = bot_y as f32;
+        let inner_x0 = 12i32;
+        let inner_x1 = pl_w_i - 20;
+        let inner_w_f = (inner_x1 - inner_x0) as f32;
+        let right_dx = pl_w_i - WINAMP_WIDTH as i32;
+        let rdx_f = right_dx as f32;
 
         if py < 20 {
-            if xi >= 264 && xi <= 273 && py >= 3 && py <= 11 {
-                return Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)));
+            if xi >= pl_w_i - 21 && xi <= pl_w_i - 12 && py >= 3 && py <= 11 {
+                return Some((
+                    ClassicHit::TogglePlShade,
+                    ((pl_w_i - 21) as f32, 3.0, 10.0, 9.0),
+                ));
+            }
+            if xi >= pl_w_i - 11 && xi <= pl_w_i - 2 && py >= 3 && py <= 11 {
+                return Some((
+                    ClassicHit::TogglePl,
+                    ((pl_w_i - 11) as f32, 3.0, 10.0, 9.0),
+                ));
             }
             if allow_titlebar_drag {
-                return Some((ClassicHit::DragWindow, (0.0, 0.0, WINAMP_WIDTH as f32, 20.0)));
+                return Some((ClassicHit::DragWindow, (0.0, 0.0, pl_w_f, 20.0)));
             }
             return None;
         }
-        // Bottom-right uniform resize grip (x=256..275, y=pl_h-18..pl_h)
-        if xi >= 256 && xi < WINAMP_WIDTH as i32 && py >= pl_h_i - 18 && py < pl_h_i {
-            return Some((
-                ClassicHit::ResizeGrip,
-                (256.0, (pl_h_i - 18) as f32, 19.0, 18.0),
-            ));
+        // Bottom-right Winamp tiled corner resize handle (resizes width + height in 25x29 tiles)
+        if xi >= pl_w_i - 19 && xi < pl_w_i && py >= pl_h_i - 18 && py < pl_h_i {
+            let hit = if allow_titlebar_drag {
+                ClassicHit::ResizePlCorner
+            } else {
+                ClassicHit::ResizeGrip
+            };
+            return Some((hit, ((pl_w_i - 19) as f32, (pl_h_i - 18) as f32, 19.0, 18.0)));
         }
-        // Bottom edge vertical Playlist stretch handle (py >= pl_h - 5 && xi < 256)
-        if xi >= 0 && xi < 256 && py >= pl_h_i - 5 && py < pl_h_i {
+        // Bottom edge vertical Playlist stretch handle
+        if xi >= 0 && xi < pl_w_i - 19 && py >= pl_h_i - 5 && py < pl_h_i {
             return Some((
                 ClassicHit::ResizePlHeight,
-                (0.0, (pl_h_i - 5) as f32, 256.0, 5.0),
+                (0.0, (pl_h_i - 5) as f32, (pl_w_i - 19) as f32, 5.0),
             ));
         }
-        // Playlist scrollbar track + thumb (x=258..270, y=20..bot_y)
-        if xi >= 258 && xi <= 270 && py >= 20 && py < bot_y {
+        // Playlist scrollbar track + thumb
+        if xi >= pl_w_i - 17 && xi <= pl_w_i - 5 && py >= 20 && py < bot_y {
             let thumb_y = playlist_thumb_y(
                 st.playlist_rows.len(),
                 st.playlist_scroll,
@@ -2203,18 +2803,24 @@ impl WszSkin {
             };
             return Some((
                 ClassicHit::PlaylistScroll(delta),
-                (258.0, 20.0, 12.0, (bot_y - 20) as f32),
+                ((pl_w_i - 17) as f32, 20.0, 12.0, (bot_y - 20) as f32),
             ));
         }
-        // Playlist bottom-right scroll arrows (x=258..270, by=1..=19)
-        if xi >= 258 && xi <= 270 && by >= 1 && by <= 19 {
+        // Playlist bottom-right scroll arrows
+        if xi >= pl_w_i - 17 && xi <= pl_w_i - 5 && by >= 1 && by <= 19 {
             return if by <= 9 {
-                Some((ClassicHit::PlaylistScroll(-1), (258.0, pl_bot_y + 1.0, 12.0, 9.0)))
+                Some((
+                    ClassicHit::PlaylistScroll(-1),
+                    ((pl_w_i - 17) as f32, pl_bot_y + 1.0, 12.0, 9.0),
+                ))
             } else {
-                Some((ClassicHit::PlaylistScroll(1), (258.0, pl_bot_y + 10.0, 12.0, 10.0)))
+                Some((
+                    ClassicHit::PlaylistScroll(1),
+                    ((pl_w_i - 17) as f32, pl_bot_y + 10.0, 12.0, 10.0),
+                ))
             };
         }
-        // Playlist bottom action buttons: ADD, REM, SEL, MISC, LIST OPTS (by=8..=29)
+        // Playlist bottom action buttons: ADD, REM, SEL, MISC (left cap), LIST OPTS (right cap)
         if by >= 8 && by <= 29 {
             if xi >= 11 && xi <= 36 {
                 return Some((ClassicHit::PlAdd, (11.0, pl_bot_y + 8.0, 26.0, 22.0)));
@@ -2228,41 +2834,42 @@ impl WszSkin {
             if xi >= 98 && xi <= 123 {
                 return Some((ClassicHit::PlMisc, (98.0, pl_bot_y + 8.0, 26.0, 22.0)));
             }
-            if xi >= 225 && xi < 256 {
+            if xi >= 225 + right_dx && xi < 256 + right_dx {
                 return Some((
                     ClassicHit::PlListOpts,
-                    (225.0, pl_bot_y + 8.0, 31.0, 22.0),
+                    (225.0 + rdx_f, pl_bot_y + 8.0, 31.0, 22.0),
                 ));
             }
         }
-        // Playlist bottom mini transport controls and mini-clock (by=20..=32)
+        // Playlist bottom mini transport controls and mini-clock (right cap)
         if by >= 20 && by <= 32 {
-            if xi >= 133 && xi < 142 {
-                return Some((ClassicHit::Prev, (133.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            let rx = xi - right_dx;
+            if rx >= 133 && rx < 142 {
+                return Some((ClassicHit::Prev, (133.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 142 && xi < 151 {
-                return Some((ClassicHit::Play, (142.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            if rx >= 142 && rx < 151 {
+                return Some((ClassicHit::Play, (142.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 151 && xi < 160 {
-                return Some((ClassicHit::Pause, (151.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            if rx >= 151 && rx < 160 {
+                return Some((ClassicHit::Pause, (151.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 160 && xi < 169 {
-                return Some((ClassicHit::Stop, (160.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            if rx >= 160 && rx < 169 {
+                return Some((ClassicHit::Stop, (160.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 169 && xi < 178 {
-                return Some((ClassicHit::Next, (169.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            if rx >= 169 && rx < 178 {
+                return Some((ClassicHit::Next, (169.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 178 && xi < 187 {
-                return Some((ClassicHit::Eject, (178.0, pl_bot_y + 20.0, 9.0, 13.0)));
+            if rx >= 178 && rx < 187 {
+                return Some((ClassicHit::Eject, (178.0 + rdx_f, pl_bot_y + 20.0, 9.0, 13.0)));
             }
-            if xi >= 188 && xi <= 222 {
+            if rx >= 188 && rx <= 222 {
                 return Some((
                     ClassicHit::ToggleTimeMode,
-                    (188.0, pl_bot_y + 20.0, 35.0, 13.0),
+                    (188.0 + rdx_f, pl_bot_y + 20.0, 35.0, 13.0),
                 ));
             }
         }
-        if xi >= 12 && xi <= 255 {
+        if xi >= inner_x0 && xi <= inner_x1 {
             if st.pl_nav_enabled {
                 // Top Nav Strip (py=20..31)
                 if py >= 20 && py < 31 {
@@ -2273,20 +2880,15 @@ impl WszSkin {
                                 (12.0, 20.0, 18.0, 11.0),
                             ));
                         }
-                        if xi >= 222 {
+                        if xi >= inner_x1 - 33 {
                             return Some((
                                 ClassicHit::PlBreadcrumbPlayAll,
-                                (223.0, 20.0, 32.0, 11.0),
+                                ((inner_x1 - 32) as f32, 20.0, 32.0, 11.0),
                             ));
                         }
                         return None;
                     }
-                    let tab = hit_test_pl_tab(xi);
-                    let (x0, x1) = PL_TABS
-                        .iter()
-                        .find(|&&(t, _, _, _)| t == tab)
-                        .map(|&(_, _, a, b)| (a, b))
-                        .unwrap_or((214, 255));
+                    let (tab, x0, x1) = hit_test_pl_tab(xi, pl_w);
                     return Some((
                         ClassicHit::PlTab(tab),
                         (x0 as f32, 20.0, (x1 - x0) as f32, 11.0),
@@ -2296,10 +2898,14 @@ impl WszSkin {
                 let search_top = pl_h_i - 50;
                 if py >= search_top && py < bot_y {
                     let sy = search_top as f32;
-                    if xi >= 236 {
-                        return Some((ClassicHit::PlSearchSubmit, (236.0, sy, 19.0, 12.0)));
+                    let go_x0 = inner_x1 - 19;
+                    if xi >= go_x0 {
+                        return Some((ClassicHit::PlSearchSubmit, (go_x0 as f32, sy, 19.0, 12.0)));
                     }
-                    return Some((ClassicHit::PlSearchBox, (12.0, sy, 224.0, 12.0)));
+                    return Some((
+                        ClassicHit::PlSearchBox,
+                        (inner_x0 as f32, sy, (go_x0 - inner_x0) as f32, 12.0),
+                    ));
                 }
                 // Middle Track / List Rows (py=32..(pl_h - 51))
                 let rows_bot = pl_h_i - 51;
@@ -2310,7 +2916,7 @@ impl WszSkin {
                         if idx < st.playlist_rows.len() {
                             return Some((
                                 ClassicHit::PlaylistRow(idx),
-                                (12.0, 32.0 + (vis_row as f32) * 10.0, 243.0, 10.0),
+                                (inner_x0 as f32, 32.0 + (vis_row as f32) * 10.0, inner_w_f, 10.0),
                             ));
                         }
                     }
@@ -2322,10 +2928,98 @@ impl WszSkin {
                     if idx < st.playlist_rows.len() {
                         return Some((
                             ClassicHit::PlaylistRow(idx),
-                            (12.0, 21.0 + (vis_row as f32) * 10.0, 243.0, 10.0),
+                            (inner_x0 as f32, 21.0 + (vis_row as f32) * 10.0, inner_w_f, 10.0),
                         ));
                     }
                 }
+            }
+        }
+        None
+    }
+
+    fn hit_test_lyrics_local(
+        &self,
+        st: &ClassicRenderState,
+        x: f32,
+        y: f32,
+        allow_titlebar_drag: bool,
+    ) -> Option<(ClassicHit, (f32, f32, f32, f32))> {
+        let lw = snap_pl_width(st.lyrics_width);
+        let lw_i = lw as i32;
+        let lw_f = lw as f32;
+        if st.lyrics_shaded {
+            if !(0.0..lw_f).contains(&x) || !(0.0..SHADE_HEIGHT as f32).contains(&y) {
+                return None;
+            }
+            let xi = x as i32;
+            let py = y as i32;
+            if xi >= lw_i - 21 && xi <= lw_i - 12 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::ToggleLyricsShade,
+                    ((lw_i - 21) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if xi >= lw_i - 11 && xi <= lw_i - 2 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::CloseLyrics,
+                    ((lw_i - 11) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if allow_titlebar_drag {
+                return Some((ClassicHit::DragWindow, (0.0, 0.0, lw_f, SHADE_HEIGHT as f32)));
+            }
+            return None;
+        }
+
+        let lh = st.lyrics_height.clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT);
+        let lh_i = lh as i32;
+        if !(0.0..lw_f).contains(&x) || !(0.0..lh as f32).contains(&y) {
+            return None;
+        }
+        let xi = x as i32;
+        let py = y as i32;
+
+        if py < 20 {
+            if xi >= lw_i - 21 && xi <= lw_i - 12 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::ToggleLyricsShade,
+                    ((lw_i - 21) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if xi >= lw_i - 11 && xi <= lw_i - 2 && py >= 2 && py <= 12 {
+                return Some((
+                    ClassicHit::CloseLyrics,
+                    ((lw_i - 11) as f32, 2.0, 10.0, 10.0),
+                ));
+            }
+            if allow_titlebar_drag {
+                return Some((ClassicHit::DragWindow, (0.0, 0.0, lw_f, 20.0)));
+            }
+            return None;
+        }
+
+        // Bottom-right Winamp tiled corner resize handle
+        if xi >= lw_i - 16 && xi < lw_i && py >= lh_i - 14 && py < lh_i {
+            return Some((
+                ClassicHit::ResizeLyricsCorner,
+                ((lw_i - 16) as f32, (lh_i - 14) as f32, 16.0, 14.0),
+            ));
+        }
+
+        // Clickable lyric line (seeks to synced line timestamp)
+        let content_top = 34i32;
+        let content_bot = lh_i - 16;
+        if py >= content_top && py < content_bot && xi >= 11 && xi < lw_i - 14 {
+            let visible_lines = ((content_bot - content_top) / 11).max(1) as usize;
+            let max_scroll = st.lyrics_lines.len().saturating_sub(visible_lines);
+            let scroll = st.lyrics_scroll.min(max_scroll);
+            let vis = ((py - content_top) / 11) as usize;
+            let idx = scroll + vis;
+            if idx < st.lyrics_lines.len() {
+                return Some((
+                    ClassicHit::LyricsLine(idx),
+                    (11.0, (content_top + (vis as i32) * 11) as f32, (lw_i - 25) as f32, 11.0),
+                ));
             }
         }
         None
@@ -2400,9 +3094,10 @@ impl WszSkin {
             ClassicHit::PlTab(target)
                 if st.show_pl && st.pl_nav_enabled && st.pl_breadcrumb.is_none() =>
             {
-                PL_TABS.iter().find(|&&(t, _, _, _)| t == target).map(
-                    |&(_, _, x0, x1)| (x0 as f32, pl_y + 20.0, (x1 - x0) as f32, 11.0),
-                )
+                pl_tab_layout(st.pl_width)
+                    .iter()
+                    .find(|&&(t, _, _, _)| t == target)
+                    .map(|&(_, _, x0, x1)| (x0 as f32, pl_y + 20.0, (x1 - x0) as f32, 11.0))
             }
             ClassicHit::PlBreadcrumbBack
                 if st.show_pl && st.pl_nav_enabled && st.pl_breadcrumb.is_some() =>

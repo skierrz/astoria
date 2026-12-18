@@ -13,11 +13,13 @@ use text_configs::{PleditConfig, RegionMasks, VisColors};
 
 pub use palette::{SkinUiPalette, DIALOG_BORDER_PAD, DIALOG_TITLE_HEIGHT};
 pub use render::{
-    playlist_visible_rows, playlist_visible_rows_for, rgba_to_bgra_u32, ClassicHit, ClassicPlTab,
-    ClassicPlayState, ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow,
-    ClassicVisMode, WinampWindowKind, EQ_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH,
-    MARQUEE_X, MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, VIS_HEIGHT,
-    VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
+    playlist_visible_rows, playlist_visible_rows_for, pl_tab_layout, rgba_to_bgra_u32,
+    snap_pl_height, snap_pl_width, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState,
+    ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, WinampWindowKind,
+    EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MAX_WIDTH, LYRICS_MIN_HEIGHT,
+    LYRICS_MIN_WIDTH, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, PL_HEIGHT,
+    PL_MAX_HEIGHT, PL_MAX_WIDTH, PL_MIN_HEIGHT, PL_MIN_WIDTH, PL_TILE_H, PL_TILE_W, SHADE_HEIGHT,
+    VIS_HEIGHT, VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
 };
 pub use zip_loader::WszError;
 
@@ -36,7 +38,9 @@ pub struct WszSkin {
     pub numbers: RgbaImage,
     pub text: RgbaImage,
     pub eqmain: RgbaImage,
+    pub eq_ex: Option<RgbaImage>,
     pub pledit: RgbaImage,
+    pub gen: Option<RgbaImage>,
     pub vis_colors: VisColors,
     pub pledit_config: PleditConfig,
     pub regions: RegionMasks,

@@ -1183,6 +1183,39 @@ fn make_pledit() -> RgbaImage {
         }
     }
 
+    // 5. Variable-width bottom bar spacer tile (179, 0, 25x38)
+    fill_chassis_surface(&mut img, 179, 0, 25, 38);
+    img.fill_rect(179, 0, 25, 1, BEVEL_HI);
+    img.fill_rect(179, 36, 25, 1, BEVEL_LO);
+    img.fill_rect(179, 37, 25, 1, BEVEL_DEEP);
+
+    // 6. Playlist WindowShade tiles: left (72, 42, 25x14), mid spacer (72, 57, 25x14),
+    // right active (99, 42, 50x14), right inactive (99, 57, 50x14)
+    let (sh_top, sh_bot) = ([60, 68, 82], [34, 39, 49]);
+    let (in_top, in_bot) = ([40, 45, 54], [26, 30, 38]);
+    // Left cap (72, 42, 25x14)
+    fill_brushed_metal(&mut img, 72, 42, 25, 14, sh_top, sh_bot);
+    img.fill_rect(72, 42, 25, 1, BEVEL_DEEP);
+    img.fill_rect(72, 55, 25, 1, BEVEL_DEEP);
+    img.fill_rect(72, 42, 1, 14, BEVEL_DEEP);
+    img.fill_rect(73, 43, 24, 1, BEVEL_HI);
+    // Middle spacer tile (72, 57, 25x14)
+    fill_brushed_metal(&mut img, 72, 57, 25, 14, sh_top, sh_bot);
+    img.fill_rect(72, 57, 25, 1, BEVEL_DEEP);
+    img.fill_rect(72, 70, 25, 1, BEVEL_DEEP);
+    img.fill_rect(72, 58, 25, 1, BEVEL_HI);
+    // Right caps active (99, 42) and inactive (99, 57), 50x14 with unshade + close buttons
+    for (ry, active) in [(42, true), (57, false)] {
+        let (t, b) = if active { (sh_top, sh_bot) } else { (in_top, in_bot) };
+        fill_brushed_metal(&mut img, 99, ry, 50, 14, t, b);
+        img.fill_rect(99, ry, 50, 1, BEVEL_DEEP);
+        img.fill_rect(99, ry + 13, 50, 1, BEVEL_DEEP);
+        img.fill_rect(148, ry, 1, 14, BEVEL_DEEP);
+        img.fill_rect(99, ry + 1, 49, 1, if active { BEVEL_HI } else { BEVEL_MID });
+        draw_tb_mini_button(&mut img, 99 + 29, ry + 3, 3, false, active);
+        draw_tb_mini_button(&mut img, 99 + 39, ry + 3, 4, false, active);
+    }
+
     img
 }
 
@@ -1201,7 +1234,9 @@ pub fn build_clean_room_default() -> WszSkin {
         numbers: make_numbers(),
         text: make_text_bmp(),
         eqmain: make_eqmain(),
+        eq_ex: None,
         pledit: make_pledit(),
+        gen: None,
         vis_colors: VisColors::default(),
         pledit_config: PleditConfig::default(),
         regions: RegionMasks::default(),
