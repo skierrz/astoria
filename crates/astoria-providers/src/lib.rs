@@ -94,6 +94,25 @@ pub enum TrackSource {
     },
 }
 
+impl TrackSource {
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            TrackSource::LocalPath(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    pub fn spotify_uri(&self) -> Option<&str> {
+        match self {
+            TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri,
+            } => Some(uri.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Track {
     pub id: String,

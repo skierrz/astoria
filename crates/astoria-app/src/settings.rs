@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use astoria_engine::DockLayout;
 use astoria_providers::{is_wsz_path, QualityTier};
 use astoria_wsz::{PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT};
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,10 @@ pub struct AppSettings {
     pub repeat: bool,
     pub repeat_track: bool,
     pub autoplay: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub dock_layout: Option<DockLayout>,
 }
 
 impl Default for AppSettings {
@@ -99,6 +104,8 @@ impl Default for AppSettings {
             repeat: false,
             repeat_track: false,
             autoplay: true,
+            always_on_top: false,
+            dock_layout: None,
         }
     }
 }
