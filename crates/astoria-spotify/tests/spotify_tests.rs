@@ -1462,3 +1462,42 @@ fn soloist_attach_rejects_raw_tcp_and_accepts_real_websocket() {
         ws_task.abort();
     });
 }
+
+#[test]
+fn track_id_extraction_and_synced_lyrics_parsing() {
+    use astoria_spotify::{
+        active_lyric_line_index, extract_spotify_track_id, parse_spotify_lyrics_json,
+    };
+
+    assert_eq!(
+        extract_spotify_track_id("spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
+        Some("4cOdK2wGLETKBW3PvgPWqT")
+    );
+    assert_eq!(
+        extract_spotify_track_id("4cOdK2wGLETKBW3PvgPWqT"),
+        Some("4cOdK2wGLETKBW3PvgPWqT")
+    );
+    assert_eq!(extract_spotify_track_id("spotify:playlist:37i9dQZF1EYkqdzj48dyYq"), None);
+    assert_eq!(extract_spotify_track_id("spotify:track:short"), None);
+
+    let json = br#"{
+        "lyrics": {
+            "syncType": "LINE_SYNCED",
+            "lines": [
+                { "startTimeMs": "1200", "words": "First line" },
+                { "startTimeMs": "5400", "words": "Second line" },
+                { "startTimeMs": 9800, "words": "Third line" }
+            ]
+        }
+    }"#;
+    let (synced, lines) = parse_spotify_lyrics_json(json).expect("valid synced lyrics");
+    assert!(synced);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].start_time_ms, 1200);
+    assert_eq!(lines[1].words, "Second line");
+    assert_eq!(active_lyric_line_index(&lines, true, 500), None);
+    assert_eq!(active_lyric_line_index(&lines, true, 1200), Some(0));
+    assert_eq!(active_lyric_line_index(&lines, true, 7000), Some(1));
+    assert_eq!(active_lyric_line_index(&lines, true, 15000), Some(2));
+    assert_eq!(active_lyric_line_index(&lines, false, 7000), None);
+}
