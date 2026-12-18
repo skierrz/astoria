@@ -8,7 +8,11 @@
 
 #![forbid(unsafe_code)]
 
-use astoria_wsz::{EQ_HEIGHT, MAIN_HEIGHT, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, WINAMP_WIDTH};
+use astoria_wsz::{
+    snap_pl_width, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT,
+    LYRICS_MIN_WIDTH, MAIN_HEIGHT, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, PL_MIN_WIDTH,
+    SHADE_HEIGHT, WINAMP_WIDTH,
+};
 use serde::{Deserialize, Serialize};
 
 /// Default magnetic snap radius in physical screen pixels (matches classic Winamp 2.91).
@@ -26,20 +30,22 @@ pub const DEFAULT_SCALE_PERCENT: u16 = 100;
 /// Default logical Playlist window height in 1x Winamp pixels.
 pub const DEFAULT_PL_HEIGHT: u32 = PL_HEIGHT;
 
-/// Identifier for each of the three independent Winamp-style player windows.
+/// Identifier for each of the four independent Winamp-style player windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DockWindowId {
     Main,
     Eq,
     Playlist,
+    Lyrics,
 }
 
 impl DockWindowId {
-    /// All three dock windows in canonical order.
-    pub const ALL: [DockWindowId; 3] = [
+    /// All four dock windows in canonical order.
+    pub const ALL: [DockWindowId; 4] = [
         DockWindowId::Main,
         DockWindowId::Eq,
         DockWindowId::Playlist,
+        DockWindowId::Lyrics,
     ];
 
     #[inline]
@@ -48,6 +54,7 @@ impl DockWindowId {
             DockWindowId::Main => 0,
             DockWindowId::Eq => 1,
             DockWindowId::Playlist => 2,
+            DockWindowId::Lyrics => 3,
         }
     }
 }
@@ -128,14 +135,47 @@ impl DockWindowState {
     }
 }
 
-/// Complete serializable 3-window magnetic docking layout state.
+fn default_lyrics_window() -> DockWindowState {
+    DockWindowState::new(
+        ScreenRect::new(
+            100 + WINAMP_WIDTH as i32,
+            100,
+            LYRICS_MIN_WIDTH as i32,
+            LYRICS_DEFAULT_HEIGHT as i32,
+        ),
+        false,
+        false,
+    )
+}
+
+fn default_pl_width() -> u32 {
+    PL_MIN_WIDTH
+}
+
+fn default_lyrics_width() -> u32 {
+    LYRICS_MIN_WIDTH
+}
+
+fn default_lyrics_height() -> u32 {
+    LYRICS_DEFAULT_HEIGHT
+}
+
+/// Complete serializable 4-window magnetic docking layout state (`Main`, `Eq`, `Playlist`, `Lyrics`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockLayout {
     pub main: DockWindowState,
     pub eq: DockWindowState,
     pub playlist: DockWindowState,
+    #[serde(default = "default_lyrics_window")]
+    pub lyrics: DockWindowState,
     pub scale_percent: u16,
+    #[serde(default = "default_pl_width")]
+    pub pl_width: u32,
     pub pl_height: u32,
+    #[serde(default = "default_lyrics_width")]
+    pub lyrics_width: u32,
+    #[serde(default = "default_lyrics_height")]
+    pub lyrics_height: u32,
 }
 
 impl Default for DockLayout {
@@ -402,17 +442,23 @@ impl DockLayout {
         let main_h = scaled_dim(MAIN_HEIGHT, pct, dpi_scale);
         let eq_h = scaled_dim(EQ_HEIGHT, pct, dpi_scale);
         let pl_h = scaled_dim(clamped_pl, pct, dpi_scale);
+        let lyrics_h = scaled_dim(LYRICS_DEFAULT_HEIGHT, pct, dpi_scale);
 
         let main_rect = ScreenRect::new(origin_x, origin_y, w, main_h);
         let eq_rect = ScreenRect::new(origin_x, main_rect.bottom(), w, eq_h);
         let pl_rect = ScreenRect::new(origin_x, eq_rect.bottom(), w, pl_h);
+        let lyrics_rect = ScreenRect::new(main_rect.right(), origin_y, w, lyrics_h);
 
         Self {
             main: DockWindowState::new(main_rect, true, false),
             eq: DockWindowState::new(eq_rect, true, false),
             playlist: DockWindowState::new(pl_rect, true, false),
+            lyrics: DockWindowState::new(lyrics_rect, false, false),
             scale_percent: pct,
+            pl_width: PL_MIN_WIDTH,
             pl_height: clamped_pl,
+            lyrics_width: LYRICS_MIN_WIDTH,
+            lyrics_height: LYRICS_DEFAULT_HEIGHT,
         }
     }
 
@@ -422,6 +468,7 @@ impl DockLayout {
             DockWindowId::Main => &self.main,
             DockWindowId::Eq => &self.eq,
             DockWindowId::Playlist => &self.playlist,
+            DockWindowId::Lyrics => &self.lyrics,
         }
     }
 
@@ -431,13 +478,19 @@ impl DockLayout {
             DockWindowId::Main => &mut self.main,
             DockWindowId::Eq => &mut self.eq,
             DockWindowId::Playlist => &mut self.playlist,
+            DockWindowId::Lyrics => &mut self.lyrics,
         }
     }
 
     /// Computes the physical `(width, height)` for a dock window at the current
-    /// `scale_percent`, `pl_height`, and `shaded` state.
+    /// `scale_percent`, `pl_width`, `pl_height`, `lyrics_width`, `lyrics_height`, and `shaded` state.
     pub fn physical_size_for(&self, id: DockWindowId, dpi_scale: f32) -> (i32, i32) {
         let st = self.window(id);
+        let logical_w = match id {
+            DockWindowId::Main | DockWindowId::Eq => WINAMP_WIDTH,
+            DockWindowId::Playlist => snap_pl_width(self.pl_width),
+            DockWindowId::Lyrics => snap_pl_width(self.lyrics_width),
+        };
         let logical_h = if st.shaded {
             SHADE_HEIGHT
         } else {
@@ -445,10 +498,13 @@ impl DockLayout {
                 DockWindowId::Main => MAIN_HEIGHT,
                 DockWindowId::Eq => EQ_HEIGHT,
                 DockWindowId::Playlist => self.pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT),
+                DockWindowId::Lyrics => self
+                    .lyrics_height
+                    .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT),
             }
         };
         (
-            scaled_dim(WINAMP_WIDTH, self.scale_percent, dpi_scale),
+            scaled_dim(logical_w, self.scale_percent, dpi_scale),
             scaled_dim(logical_h, self.scale_percent, dpi_scale),
         )
     }
@@ -468,8 +524,8 @@ impl DockLayout {
         if !self.main.visible {
             return Vec::new();
         }
-        let mut visited = [false; 3];
-        let mut cluster = Vec::with_capacity(3);
+        let mut visited = [false; 4];
+        let mut cluster = Vec::with_capacity(4);
         let mut head = 0usize;
 
         visited[DockWindowId::Main.index()] = true;
@@ -522,7 +578,7 @@ impl DockLayout {
                 cluster.push(DockWindowId::Main);
             }
 
-            let mut in_cluster = [false; 3];
+            let mut in_cluster = [false; 4];
             for &id in &cluster {
                 in_cluster[id.index()] = true;
             }
@@ -589,10 +645,10 @@ impl DockLayout {
         let clamped = new_scale.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
 
         // Capture the spanning tree of docking contacts from Main before resizing.
-        let mut tree: Vec<(DockWindowId, DockWindowId, DockContact)> = Vec::with_capacity(2);
-        let mut in_cluster = [false; 3];
+        let mut tree: Vec<(DockWindowId, DockWindowId, DockContact)> = Vec::with_capacity(3);
+        let mut in_cluster = [false; 4];
         if self.main.visible {
-            let mut queue = Vec::with_capacity(3);
+            let mut queue = Vec::with_capacity(4);
             in_cluster[DockWindowId::Main.index()] = true;
             queue.push(DockWindowId::Main);
             let mut head = 0usize;
@@ -631,7 +687,7 @@ impl DockLayout {
         }
 
         // Detached or hidden windows keep their top-left anchor and update their dimensions.
-        for id in [DockWindowId::Eq, DockWindowId::Playlist] {
+        for id in [DockWindowId::Eq, DockWindowId::Playlist, DockWindowId::Lyrics] {
             if !in_cluster[id.index()] {
                 let (w, h) = self.physical_size_for(id, dpi_scale);
                 let win = self.window_mut(id);
@@ -644,47 +700,87 @@ impl DockLayout {
     /// Updates `Playlist` height (clamped to `116..=464`) and shifts any window(s) docked
     /// flush below `Playlist` vertically by `delta_h` so modules never overlap or separate.
     pub fn apply_pl_height(&mut self, new_pl_h: u32, dpi_scale: f32) {
-        let clamped = new_pl_h.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
-        self.pl_height = clamped;
+        let cur_w = self.pl_width;
+        self.apply_pl_size(cur_w, new_pl_h, dpi_scale);
+    }
 
-        if self.playlist.shaded {
-            return;
-        }
+    /// Updates `Playlist` width (snapped in 25px Winamp tiles `275..=800`) and height
+    /// (`116..=464`), shifting windows docked flush below or right of `Playlist` to keep seams exact.
+    pub fn apply_pl_size(&mut self, new_pl_w: u32, new_pl_h: u32, dpi_scale: f32) {
+        let snapped_w = snap_pl_width(new_pl_w);
+        let clamped_h = new_pl_h.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
+        self.pl_width = snapped_w;
+        self.pl_height = clamped_h;
 
-        let old_pl_rect = self.playlist.rect;
-        let new_h = scaled_dim(clamped, self.scale_percent, dpi_scale);
-        let delta_h = new_h - old_pl_rect.h;
+        let old_rect = self.playlist.rect;
+        let (new_w, new_h) = self.physical_size_for(DockWindowId::Playlist, dpi_scale);
+        let delta_w = new_w - old_rect.w;
+        let delta_h = new_h - old_rect.h;
+        self.playlist.rect.w = new_w;
         self.playlist.rect.h = new_h;
 
-        if delta_h == 0 || !self.playlist.visible {
+        if !self.playlist.visible || (delta_w == 0 && delta_h == 0) {
             return;
         }
+        if delta_h != 0 {
+            self.shift_windows_below(DockWindowId::Playlist, old_rect, delta_h);
+        }
+        if delta_w != 0 {
+            self.shift_windows_right_of(DockWindowId::Playlist, old_rect, delta_w);
+        }
+    }
 
-        // Find windows docked directly flush below Playlist, then transitively any
-        // remaining visible windows attached to them (excluding Playlist itself).
-        let mut to_shift = [false; 3];
-        let mut queue = Vec::with_capacity(2);
+    /// Updates `Lyrics` width (snapped in 25px Winamp tiles `275..=800`) and height
+    /// (`116..=580`), shifting docked neighbors cleanly.
+    pub fn apply_lyrics_size(&mut self, new_w: u32, new_h: u32, dpi_scale: f32) {
+        let snapped_w = snap_pl_width(new_w);
+        let clamped_h = new_h.clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT);
+        self.lyrics_width = snapped_w;
+        self.lyrics_height = clamped_h;
 
-        for id in [DockWindowId::Main, DockWindowId::Eq] {
-            let st = self.window(id);
-            if !st.visible {
+        let old_rect = self.lyrics.rect;
+        let (phys_w, phys_h) = self.physical_size_for(DockWindowId::Lyrics, dpi_scale);
+        let delta_w = phys_w - old_rect.w;
+        let delta_h = phys_h - old_rect.h;
+        self.lyrics.rect.w = phys_w;
+        self.lyrics.rect.h = phys_h;
+
+        if !self.lyrics.visible || (delta_w == 0 && delta_h == 0) {
+            return;
+        }
+        if delta_h != 0 {
+            self.shift_windows_below(DockWindowId::Lyrics, old_rect, delta_h);
+        }
+        if delta_w != 0 {
+            self.shift_windows_right_of(DockWindowId::Lyrics, old_rect, delta_w);
+        }
+    }
+
+    fn shift_windows_below(&mut self, source: DockWindowId, old_rect: ScreenRect, delta_h: i32) {
+        let mut to_shift = [false; 4];
+        let mut queue = Vec::with_capacity(3);
+        for other_id in DockWindowId::ALL {
+            if other_id == source {
                 continue;
             }
-            let flush_below = (old_pl_rect.bottom() - st.rect.y).abs() <= 1
-                && x_ranges_overlap(old_pl_rect, st.rect);
+            let other = self.window(other_id);
+            if !other.visible {
+                continue;
+            }
+            let flush_below = (old_rect.bottom() - other.rect.y).abs() <= 1
+                && x_ranges_overlap(old_rect, other.rect);
             if flush_below {
-                to_shift[id.index()] = true;
-                queue.push(id);
+                to_shift[other_id.index()] = true;
+                queue.push(other_id);
             }
         }
-
         let mut head = 0usize;
         while head < queue.len() {
             let cur_id = queue[head];
             head += 1;
             let cur_rect = self.window(cur_id).rect;
-            for other_id in [DockWindowId::Main, DockWindowId::Eq] {
-                if to_shift[other_id.index()] {
+            for other_id in DockWindowId::ALL {
+                if other_id == source || to_shift[other_id.index()] {
                     continue;
                 }
                 let other = self.window(other_id);
@@ -697,10 +793,53 @@ impl DockLayout {
                 }
             }
         }
+        for other_id in DockWindowId::ALL {
+            if to_shift[other_id.index()] {
+                self.window_mut(other_id).rect = self.window(other_id).rect.translated(0, delta_h);
+            }
+        }
+    }
 
-        for id in [DockWindowId::Main, DockWindowId::Eq] {
-            if to_shift[id.index()] {
-                self.window_mut(id).rect = self.window(id).rect.translated(0, delta_h);
+    fn shift_windows_right_of(&mut self, source: DockWindowId, old_rect: ScreenRect, delta_w: i32) {
+        let mut to_shift = [false; 4];
+        let mut queue = Vec::with_capacity(3);
+        for other_id in DockWindowId::ALL {
+            if other_id == source {
+                continue;
+            }
+            let other = self.window(other_id);
+            if !other.visible {
+                continue;
+            }
+            let flush_right = (old_rect.right() - other.rect.x).abs() <= 1
+                && y_ranges_overlap(old_rect, other.rect);
+            if flush_right {
+                to_shift[other_id.index()] = true;
+                queue.push(other_id);
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur_id = queue[head];
+            head += 1;
+            let cur_rect = self.window(cur_id).rect;
+            for other_id in DockWindowId::ALL {
+                if other_id == source || to_shift[other_id.index()] {
+                    continue;
+                }
+                let other = self.window(other_id);
+                if !other.visible {
+                    continue;
+                }
+                if are_flush_touching(cur_rect, other.rect) {
+                    to_shift[other_id.index()] = true;
+                    queue.push(other_id);
+                }
+            }
+        }
+        for other_id in DockWindowId::ALL {
+            if to_shift[other_id.index()] {
+                self.window_mut(other_id).rect = self.window(other_id).rect.translated(delta_w, 0);
             }
         }
     }
@@ -718,50 +857,7 @@ impl DockLayout {
         if delta_h == 0 || !was_visible {
             return;
         }
-
-        let mut to_shift = [false; 3];
-        let mut queue = Vec::with_capacity(2);
-        for other_id in DockWindowId::ALL {
-            if other_id == id {
-                continue;
-            }
-            let other = self.window(other_id);
-            if !other.visible {
-                continue;
-            }
-            let flush_below = (old_rect.bottom() - other.rect.y).abs() <= 1
-                && x_ranges_overlap(old_rect, other.rect);
-            if flush_below {
-                to_shift[other_id.index()] = true;
-                queue.push(other_id);
-            }
-        }
-
-        let mut head = 0usize;
-        while head < queue.len() {
-            let cur_id = queue[head];
-            head += 1;
-            let cur_rect = self.window(cur_id).rect;
-            for other_id in DockWindowId::ALL {
-                if other_id == id || to_shift[other_id.index()] {
-                    continue;
-                }
-                let other = self.window(other_id);
-                if !other.visible {
-                    continue;
-                }
-                if are_flush_touching(cur_rect, other.rect) {
-                    to_shift[other_id.index()] = true;
-                    queue.push(other_id);
-                }
-            }
-        }
-
-        for other_id in DockWindowId::ALL {
-            if to_shift[other_id.index()] {
-                self.window_mut(other_id).rect = self.window(other_id).rect.translated(0, delta_h);
-            }
-        }
+        self.shift_windows_below(id, old_rect, delta_h);
     }
 
     /// Clamps `Main` (and its docked cluster rigidly) inside visible monitor bounds if a
@@ -777,7 +873,7 @@ impl DockLayout {
             cluster.push(DockWindowId::Main);
         }
 
-        let mut in_cluster = [false; 3];
+        let mut in_cluster = [false; 4];
         for &id in &cluster {
             in_cluster[id.index()] = true;
         }

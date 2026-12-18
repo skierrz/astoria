@@ -9,12 +9,69 @@
 //!   releasing its `DIBSection` immediately on `hide_ghost_outline()` for 0 MB idle RAM.
 //! - Zero-busy-wait event loop via `MsgWaitForMultipleObjectsEx`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use crate::bitmap_ui::{glyph_5x7, measure_text_5x7, GLYPH_5X7_ADVANCE, GLYPH_5X7_H, GLYPH_5X7_W};
 use crate::dock::ScreenRect;
 use crate::platform::GhostOutlineSpec;
 
 /// Custom Win32 message (`WM_APP + 1`) used to wake `MsgWaitForMultipleObjectsEx` immediately.
 pub const WM_APP_WAKE: u32 = 0x8001;
+
+/// Thread-safe (`Send + Sync + Clone`) wakeup handle for unblocking the native OS event loop
+/// from background audio, Spotify, YouTube, or download worker threads with 0% idle polling.
+///
+/// Holds the raw `Main` window handle plus an `Arc<AtomicBool>` liveness flag that
+/// `Win32Host::drop` clears to `false` BEFORE calling `DestroyWindow`, preventing posts to
+/// destroyed or recycled handles.
+#[derive(Clone, Debug)]
+pub struct HostWakeHandle {
+    hwnd: isize,
+    alive: Arc<AtomicBool>,
+}
+
+impl HostWakeHandle {
+    /// Creates an inert wakeup handle (used by headless mocks and non-Windows stubs).
+    pub fn noop() -> Self {
+        Self {
+            hwnd: 0,
+            alive: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn from_raw(hwnd: isize, alive: Arc<AtomicBool>) -> Self {
+        Self { hwnd, alive }
+    }
+
+    /// Returns `true` while the target native host window is still live.
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.hwnd != 0 && self.alive.load(Ordering::Acquire)
+    }
+
+    /// Returns the underlying native window handle as `u64` (`0` when inert).
+    #[inline]
+    pub fn target_hwnd(&self) -> u64 {
+        self.hwnd as usize as u64
+    }
+
+    /// Posts `WM_APP_WAKE` to the native host window if it is still live, immediately
+    /// unblocking `MsgWaitForMultipleObjectsEx`.
+    pub fn wake(&self) {
+        if self.hwnd == 0 || !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        imp::post_wake_message(self.hwnd);
+    }
+}
+
+/// Decodes a NUL-terminated UTF-16 slice (bounded by `units.len()`) into a Rust `String`.
+pub fn decode_utf16_nul_terminated(units: &[u16]) -> String {
+    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
 
 /// Hard upper bound on ghost overlay bounding-box width/height in physical pixels.
 pub const MAX_GHOST_DIM: i32 = 8192;
@@ -363,18 +420,21 @@ mod imp {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Instant;
 
     use crate::dock::{DockWindowId, ScreenRect};
     use crate::platform::{
         ControlFlow, GhostOutlineSpec, HostError, HostEvent, KeyCode, Modifiers, MouseButton,
-        PlatformHost, WindowCreateConfig,
+        PlatformHost, SurfaceTarget, WindowCreateConfig,
     };
     use crate::scaler::{scale_dirty_rect, ScaleQuality};
     use crate::surface::{BgraSurface, DirtyRect};
 
     use super::{
-        ghost_bounding_box, pack_region_data_words, rasterize_ghost_outline_into, WM_APP_WAKE,
+        decode_utf16_nul_terminated, ghost_bounding_box, pack_region_data_words,
+        rasterize_ghost_outline_into, HostWakeHandle, WM_APP_WAKE,
     };
 
     type BOOL = i32;
@@ -409,8 +469,12 @@ mod imp {
     type MonitorEnumProc = unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL;
 
     const HGDI_ERROR: HGDIOBJ = (-1isize) as HGDIOBJ;
+    const HWND_TOP: HWND = null_mut();
     const HWND_TOPMOST: HWND = (-1isize) as HWND;
     const GWLP_USERDATA: i32 = -21;
+
+    const CF_UNICODETEXT: UINT = 13;
+    const GMEM_MOVEABLE: UINT = 0x0002;
 
     const CS_DBLCLKS: UINT = 0x0008;
 
@@ -431,6 +495,8 @@ mod imp {
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_MINIMIZE: i32 = 6;
 
+    const SWP_NOSIZE: UINT = 0x0001;
+    const SWP_NOMOVE: UINT = 0x0002;
     const SWP_NOZORDER: UINT = 0x0004;
     const SWP_NOACTIVATE: UINT = 0x0010;
     const SWP_SHOWWINDOW: UINT = 0x0040;
@@ -473,6 +539,7 @@ mod imp {
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
+    const WM_COMMAND: UINT = 0x0111;
     const WM_MOUSEMOVE: UINT = 0x0200;
     const WM_LBUTTONDOWN: UINT = 0x0201;
     const WM_LBUTTONUP: UINT = 0x0202;
@@ -654,6 +721,11 @@ mod imp {
         fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
         fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
         fn GetLastError() -> DWORD;
+        fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HANDLE;
+        fn GlobalLock(h_mem: HANDLE) -> *mut c_void;
+        fn GlobalUnlock(h_mem: HANDLE) -> BOOL;
+        fn GlobalFree(h_mem: HANDLE) -> HANDLE;
+        fn GlobalSize(h_mem: HANDLE) -> usize;
     }
 
     #[link(name = "user32")]
@@ -749,6 +821,13 @@ mod imp {
         fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
         fn SetCursor(h_cursor: HCURSOR) -> HCURSOR;
         fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> BOOL;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> UINT;
+        fn SetFocus(h_wnd: HWND) -> HWND;
+        fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
+        fn EmptyClipboard() -> BOOL;
+        fn GetClipboardData(u_format: UINT) -> HANDLE;
+        fn SetClipboardData(u_format: UINT, h_mem: HANDLE) -> HANDLE;
+        fn CloseClipboard() -> BOOL;
 
         #[cfg(target_pointer_width = "64")]
         fn GetWindowLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
@@ -1027,14 +1106,49 @@ mod imp {
         }
     }
 
+    pub(super) fn post_wake_message(hwnd_raw: isize) {
+        let hwnd = hwnd_raw as HWND;
+        if !hwnd.is_null() {
+            // SAFETY: Caller verified `alive` flag prior to posting; Win32 `PostMessageW` is
+            // thread-safe and returns FALSE harmlessly if the window was just destroyed.
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_WAKE, 0, 0);
+            }
+        }
+    }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired with a successful `OpenClipboard` call on this thread.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
     struct SharedWndState {
-        slots: [RefCell<WindowSlot>; 3],
+        slots: [RefCell<WindowSlot>; 4],
+        popup_slot: RefCell<WindowSlot>,
         events: RefCell<VecDeque<HostEvent>>,
+        taskbar_created_msg: UINT,
+        pending_high_surrogate: RefCell<Option<u16>>,
+    }
+
+    impl SharedWndState {
+        #[inline]
+        fn slot_cell(&self, target: SurfaceTarget) -> &RefCell<WindowSlot> {
+            match target {
+                SurfaceTarget::Dock(id) => &self.slots[id.index()],
+                SurfaceTarget::Popup => &self.popup_slot,
+            }
+        }
     }
 
     struct WndTag {
         state: *const SharedWndState,
-        id: DockWindowId,
+        target: SurfaceTarget,
     }
 
     unsafe extern "system" fn ghost_wnd_proc(
@@ -1078,14 +1192,23 @@ mod imp {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let shared = &*tag.state;
-        let id = tag.id;
+        let target = tag.target;
+
+        if shared.taskbar_created_msg != 0 && msg == shared.taskbar_created_msg {
+            if target == SurfaceTarget::Dock(DockWindowId::Main) {
+                if let Ok(mut q) = shared.events.try_borrow_mut() {
+                    q.push_back(HostEvent::TaskbarCreated);
+                }
+            }
+            return 0;
+        }
 
         match msg {
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !hdc.is_null() {
-                    if let Ok(slot) = shared.slots[id.index()].try_borrow() {
+                    if let Ok(slot) = shared.slot_cell(target).try_borrow() {
                         if let Some(ref dib) = slot.dib {
                             let rx = ps.rc_paint.left.max(0);
                             let ry = ps.rc_paint.top.max(0);
@@ -1113,13 +1236,22 @@ mod imp {
                     _ => MouseButton::Left,
                 };
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::MouseDown {
-                        window: id,
-                        x,
-                        y,
-                        button,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseDown {
+                            window,
+                            x,
+                            y,
+                            button,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseDown {
+                            x,
+                            y,
+                            button,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
@@ -1132,20 +1264,29 @@ mod imp {
                     _ => MouseButton::Left,
                 };
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::MouseUp {
-                        window: id,
-                        x,
-                        y,
-                        button,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseUp {
+                            window,
+                            x,
+                            y,
+                            button,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseUp {
+                            x,
+                            y,
+                            button,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
             WM_MOUSEMOVE => {
                 let x = (lparam as i16) as i32;
                 let y = ((lparam >> 16) as i16) as i32;
-                if let Ok(mut slot) = shared.slots[id.index()].try_borrow_mut() {
+                if let Ok(mut slot) = shared.slot_cell(target).try_borrow_mut() {
                     if !slot.tracking_mouse {
                         let mut tme = TRACKMOUSEEVENT {
                             cb_size: size_of::<TRACKMOUSEEVENT>() as DWORD,
@@ -1159,21 +1300,33 @@ mod imp {
                     }
                 }
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::MouseMove {
-                        window: id,
-                        x,
-                        y,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseMove {
+                            window,
+                            x,
+                            y,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseMove {
+                            x,
+                            y,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
             WM_MOUSELEAVE => {
-                if let Ok(mut slot) = shared.slots[id.index()].try_borrow_mut() {
+                if let Ok(mut slot) = shared.slot_cell(target).try_borrow_mut() {
                     slot.tracking_mouse = false;
                 }
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::MouseLeave { window: id });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseLeave { window },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseLeave,
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
@@ -1190,20 +1343,34 @@ mod imp {
                     (0.0, delta)
                 };
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::MouseWheel {
-                        window: id,
-                        x: pt.x,
-                        y: pt.y,
-                        delta_x,
-                        delta_y,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseWheel {
+                            window,
+                            x: pt.x,
+                            y: pt.y,
+                            delta_x,
+                            delta_y,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseWheel {
+                            x: pt.x,
+                            y: pt.y,
+                            delta_x,
+                            delta_y,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
             WM_CAPTURECHANGED => {
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::CaptureLost { window: id });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::CaptureLost { window },
+                        SurfaceTarget::Popup => HostEvent::PopupCaptureLost,
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
@@ -1224,8 +1391,12 @@ mod imp {
                 }
                 DragFinish(hdrop);
                 if !paths.is_empty() {
+                    let window = match target {
+                        SurfaceTarget::Dock(id) => id,
+                        SurfaceTarget::Popup => DockWindowId::Main,
+                    };
                     if let Ok(mut q) = shared.events.try_borrow_mut() {
-                        q.push_back(HostEvent::FilesDropped { window: id, paths });
+                        q.push_back(HostEvent::FilesDropped { window, paths });
                     }
                 }
                 0
@@ -1233,11 +1404,18 @@ mod imp {
             WM_KEYDOWN => {
                 let key = map_vk_to_keycode(wparam as u32);
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::KeyDown {
-                        window: id,
-                        key,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::KeyDown {
+                            window,
+                            key,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupKeyDown {
+                            key,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
@@ -1248,41 +1426,92 @@ mod imp {
                 }
                 let key = map_vk_to_keycode(vk);
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::KeyDown {
-                        window: id,
-                        key,
-                        modifiers: query_modifiers(),
-                    });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::KeyDown {
+                            window,
+                            key,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupKeyDown {
+                            key,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
             WM_CHAR => {
-                let code = wparam as u32;
-                if code >= 0x20 {
-                    if let Some(ch) = char::from_u32(code) {
-                        if let Ok(mut q) = shared.events.try_borrow_mut() {
-                            q.push_back(HostEvent::Char { window: id, ch });
-                        }
+                let unit = (wparam & 0xFFFF) as u16;
+                let mut decoded: Option<char> = None;
+                if (0xD800..=0xDBFF).contains(&unit) {
+                    if let Ok(mut hi) = shared.pending_high_surrogate.try_borrow_mut() {
+                        *hi = Some(unit);
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    let hi_opt = shared
+                        .pending_high_surrogate
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut hi| hi.take());
+                    if let Some(hi) = hi_opt {
+                        let cp = 0x10000
+                            + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                        decoded = char::from_u32(cp);
+                    }
+                } else {
+                    if let Ok(mut hi) = shared.pending_high_surrogate.try_borrow_mut() {
+                        *hi = None;
+                    }
+                    let code = unit as u32;
+                    if code >= 0x20 && code != 0x7F {
+                        decoded = char::from_u32(code);
+                    }
+                }
+                if let Some(ch) = decoded {
+                    if let Ok(mut q) = shared.events.try_borrow_mut() {
+                        q.push_back(HostEvent::CharInput(ch));
                     }
                 }
                 0
             }
+            WM_COMMAND => {
+                if target == SurfaceTarget::Dock(DockWindowId::Main) {
+                    let cmd_id = (wparam & 0xFFFF) as u16;
+                    if let Ok(mut q) = shared.events.try_borrow_mut() {
+                        q.push_back(HostEvent::WindowCommand(cmd_id));
+                    }
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_CLOSE => {
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::WindowClose { window: id });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::WindowClose { window },
+                        SurfaceTarget::Popup => HostEvent::PopupClose,
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
             WM_ACTIVATE => {
                 let active = (wparam & 0xFFFF) != 0;
-                if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::WindowActivated { window: id, active });
+                if let SurfaceTarget::Dock(window) = target {
+                    if let Ok(mut q) = shared.events.try_borrow_mut() {
+                        q.push_back(HostEvent::WindowActivated { window, active });
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KILLFOCUS => {
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
-                    q.push_back(HostEvent::FocusLost { window: id });
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::FocusLost { window },
+                        SurfaceTarget::Popup => HostEvent::PopupFocusLost,
+                    };
+                    q.push_back(ev);
                 }
                 0
             }
@@ -1330,10 +1559,13 @@ mod imp {
     pub struct Win32Host {
         h_instance: HINSTANCE,
         shared: *mut SharedWndState,
-        tags: [*mut WndTag; 3],
+        tags: [*mut WndTag; 4],
+        popup_tag: *mut WndTag,
         ghost_hwnd: HWND,
         ghost_dib: Option<DibBackbuffer>,
         ghost_visible: bool,
+        main_always_on_top: bool,
+        wake_alive: Arc<AtomicBool>,
         classes_registered: bool,
         tick_interval_ms: u32,
         tick_reset_needed: bool,
@@ -1347,21 +1579,31 @@ mod imp {
             enable_per_monitor_dpi_v2();
             // SAFETY: Passing NULL returns the module handle of the current executable.
             let h_instance = unsafe { GetModuleHandleW(null()) };
+            let tb_name = encode_wide("TaskbarButtonCreated");
+            // SAFETY: `tb_name` is NUL-terminated UTF-16.
+            let taskbar_created_msg = unsafe { RegisterWindowMessageW(tb_name.as_ptr()) };
             let shared = Box::into_raw(Box::new(SharedWndState {
                 slots: [
                     RefCell::new(WindowSlot::default()),
                     RefCell::new(WindowSlot::default()),
                     RefCell::new(WindowSlot::default()),
+                    RefCell::new(WindowSlot::default()),
                 ],
+                popup_slot: RefCell::new(WindowSlot::default()),
                 events: RefCell::new(VecDeque::with_capacity(64)),
+                taskbar_created_msg,
+                pending_high_surrogate: RefCell::new(None),
             }));
             Self {
                 h_instance,
                 shared,
-                tags: [null_mut(), null_mut(), null_mut()],
+                tags: [null_mut(), null_mut(), null_mut(), null_mut()],
+                popup_tag: null_mut(),
                 ghost_hwnd: null_mut(),
                 ghost_dib: None,
                 ghost_visible: false,
+                main_always_on_top: false,
+                wake_alive: Arc::new(AtomicBool::new(false)),
                 classes_registered: false,
                 tick_interval_ms: 16,
                 tick_reset_needed: false,
@@ -1387,6 +1629,332 @@ mod imp {
         /// Returns `true` while the ghost overlay has a live `DIBSection` allocated.
         pub fn ghost_dib_allocated(&self) -> bool {
             self.ghost_dib.is_some()
+        }
+
+        /// Returns `true` while the owned Popup dialog/menu window has a live `DIBSection` allocated.
+        pub fn popup_dib_allocated(&self) -> bool {
+            self.shared().popup_slot.borrow().dib.is_some()
+        }
+
+        /// Returns a thread-safe `Send + Sync + Clone` wakeup handle bound to `Main`.
+        pub fn wake_handle(&self) -> HostWakeHandle {
+            let hwnd = self.shared().slots[DockWindowId::Main.index()].borrow().hwnd;
+            HostWakeHandle::from_raw(hwnd as isize, Arc::clone(&self.wake_alive))
+        }
+
+        /// Reads plain Unicode text (`CF_UNICODETEXT`) from the Win32 clipboard.
+        pub fn get_clipboard_text(&self) -> Option<String> {
+            let owner = self.shared().slots[DockWindowId::Main.index()].borrow().hwnd;
+            // SAFETY: Paired OpenClipboard / CloseClipboard via ClipboardGuard; GlobalLock /
+            // GlobalUnlock paired and bounded by GlobalSize.
+            unsafe {
+                if OpenClipboard(owner) == 0 {
+                    return None;
+                }
+                let _guard = ClipboardGuard;
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return None;
+                }
+                let byte_len = GlobalSize(handle);
+                let max_units = byte_len / 2;
+                if max_units == 0 {
+                    return None;
+                }
+                let ptr = GlobalLock(handle) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let slice = std::slice::from_raw_parts(ptr, max_units);
+                let text = decode_utf16_nul_terminated(slice);
+                let _ = GlobalUnlock(handle);
+                Some(text)
+            }
+        }
+
+        /// Writes plain Unicode text (`CF_UNICODETEXT`) to the Win32 clipboard, freeing the
+        /// global buffer cleanly on any error path.
+        pub fn set_clipboard_text(&mut self, text: &str) -> bool {
+            let wide = encode_wide(text);
+            let Some(byte_len) = wide.len().checked_mul(size_of::<u16>()) else {
+                return false;
+            };
+            let owner = self.shared().slots[DockWindowId::Main.index()].borrow().hwnd;
+            // SAFETY: Allocates GMEM_MOVEABLE memory, copies NUL-terminated UTF-16, unlocks,
+            // transfers ownership to Windows on successful SetClipboardData, or frees on failure.
+            unsafe {
+                let h_mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+                if h_mem.is_null() {
+                    return false;
+                }
+                let ptr = GlobalLock(h_mem) as *mut u16;
+                if ptr.is_null() {
+                    let _ = GlobalFree(h_mem);
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(h_mem);
+
+                if OpenClipboard(owner) == 0 {
+                    let _ = GlobalFree(h_mem);
+                    return false;
+                }
+                let _guard = ClipboardGuard;
+                if EmptyClipboard() == 0 {
+                    let _ = GlobalFree(h_mem);
+                    return false;
+                }
+                if SetClipboardData(CF_UNICODETEXT, h_mem).is_null() {
+                    let _ = GlobalFree(h_mem);
+                    return false;
+                }
+                true
+            }
+        }
+
+        /// Captures mouse input on the owned Popup window (e.g. while dragging a popup titlebar).
+        pub fn set_popup_capture(&mut self) {
+            let hwnd = self.shared().popup_slot.borrow().hwnd;
+            if !hwnd.is_null() {
+                // SAFETY: `hwnd` is owned by this thread.
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            }
+        }
+
+        /// Moves keyboard focus to the owned Popup window if visible.
+        pub fn focus_popup(&mut self) {
+            let hwnd = self.shared().popup_slot.borrow().hwnd;
+            if !hwnd.is_null() {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                }
+            }
+        }
+
+        fn ensure_popup_window(&mut self) -> Result<HWND, HostError> {
+            {
+                let existing = self.shared().popup_slot.borrow().hwnd;
+                if !existing.is_null() {
+                    return Ok(existing);
+                }
+            }
+            self.register_classes()?;
+            let main_owner = self.shared().slots[DockWindowId::Main.index()].borrow().hwnd;
+            let cls = encode_wide(CLASS_TOOL);
+            let title = encode_wide("Astoria Dialog");
+            let mut ex_style = WS_EX_TOOLWINDOW;
+            if self.main_always_on_top {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            let style = WS_POPUP | WS_CLIPCHILDREN;
+
+            let tag_ptr = Box::into_raw(Box::new(WndTag {
+                state: self.shared as *const SharedWndState,
+                target: SurfaceTarget::Popup,
+            }));
+            self.popup_tag = tag_ptr;
+
+            // SAFETY: `tag_ptr` was allocated via `Box::into_raw` and lives until `Drop`
+            // destroys the HWND and reclaims `popup_tag`, or on immediate error cleanup below.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    cls.as_ptr(),
+                    title.as_ptr(),
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    main_owner,
+                    null_mut(),
+                    self.h_instance,
+                    tag_ptr as *mut c_void,
+                )
+            };
+            if hwnd.is_null() {
+                self.popup_tag = null_mut();
+                // SAFETY: `CreateWindowExW` failed so no live HWND holds `tag_ptr`.
+                unsafe {
+                    drop(Box::from_raw(tag_ptr));
+                }
+                return Err(HostError::new(format!(
+                    "CreateWindowExW failed for popup window (err={})",
+                    unsafe { GetLastError() }
+                )));
+            }
+
+            {
+                let mut slot = self.shared().popup_slot.borrow_mut();
+                slot.hwnd = hwnd;
+                slot.dib = None;
+                slot.width = 0;
+                slot.height = 0;
+                slot.visible = false;
+                slot.tracking_mouse = false;
+            }
+            Ok(hwnd)
+        }
+
+        /// Shows or repositions the 4th owned Popup dialog/menu window and renders `surface`
+        /// into its `DIBSection`.
+        pub fn show_popup(
+            &mut self,
+            rect: ScreenRect,
+            surface: &BgraSurface,
+            quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            let hwnd = self.ensure_popup_window()?;
+            let target_w = rect.w.max(1) as u32;
+            let target_h = rect.h.max(1) as u32;
+
+            // Phase 1: allocate/resize DIB and rasterize while releasing RefCell BEFORE Win32
+            // window positioning calls (which may synchronously send WM_PAINT / WM_ACTIVATE).
+            let (was_visible, mem_dc) = {
+                let mut slot = self.shared().popup_slot.borrow_mut();
+                if slot.width != target_w || slot.height != target_h || slot.dib.is_none() {
+                    slot.dib = Some(DibBackbuffer::new(target_w, target_h)?);
+                    slot.width = target_w;
+                    slot.height = target_h;
+                }
+                let dc = {
+                    let dib = slot
+                        .dib
+                        .as_mut()
+                        .ok_or_else(|| HostError::new("popup DIBSection is not initialized"))?;
+                    if surface.width > 0 && surface.height > 0 {
+                        let _ = scale_dirty_rect(
+                            surface,
+                            surface.bounds(),
+                            dib.as_mut_slice(),
+                            target_w,
+                            target_h,
+                            quality,
+                        );
+                    } else {
+                        dib.as_mut_slice().fill(0);
+                    }
+                    dib.dc
+                };
+                let prev_vis = slot.visible;
+                slot.visible = true;
+                (prev_vis, dc)
+            };
+
+            // Phase 2: position/show above Main/EQ/Playlist with zero RefCell borrows held.
+            let insert_after = if self.main_always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
+            let flags = if was_visible {
+                SWP_SHOWWINDOW | SWP_NOACTIVATE
+            } else {
+                SWP_SHOWWINDOW
+            };
+            // SAFETY: `hwnd` is a valid owned popup window; `mem_dc` owns its live DIBSection.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    insert_after,
+                    rect.x,
+                    rect.y,
+                    target_w as i32,
+                    target_h as i32,
+                    flags,
+                );
+                let win_dc = GetDC(hwnd);
+                if !win_dc.is_null() {
+                    let _ = BitBlt(
+                        win_dc,
+                        0,
+                        0,
+                        target_w as i32,
+                        target_h as i32,
+                        mem_dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                    let _ = ReleaseDC(hwnd, win_dc);
+                }
+            }
+            Ok(())
+        }
+
+        /// Presents ONLY `dirty` from `surface` into the active Popup window's `DIBSection`.
+        pub fn present_popup_dirty(
+            &mut self,
+            surface: &BgraSurface,
+            dirty: DirtyRect,
+            quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            if dirty.is_empty() {
+                return Ok(());
+            }
+            let mut slot = self.shared().popup_slot.borrow_mut();
+            let hwnd = slot.hwnd;
+            if hwnd.is_null() || !slot.visible {
+                return Ok(());
+            }
+            let dib = slot
+                .dib
+                .as_mut()
+                .ok_or_else(|| HostError::new("popup DIBSection is not initialized"))?;
+            let dib_w = dib.width;
+            let dib_h = dib.height;
+            let mem_dc = dib.dc;
+
+            let dst_dirty =
+                scale_dirty_rect(surface, dirty, dib.as_mut_slice(), dib_w, dib_h, quality);
+            if dst_dirty.is_empty() {
+                return Ok(());
+            }
+
+            // SAFETY: Paired GetDC / ReleaseDC over live popup HWND and DIB DC.
+            unsafe {
+                let win_dc = GetDC(hwnd);
+                if !win_dc.is_null() {
+                    let _ = BitBlt(
+                        win_dc,
+                        dst_dirty.x as i32,
+                        dst_dirty.y as i32,
+                        dst_dirty.w as i32,
+                        dst_dirty.h as i32,
+                        mem_dc,
+                        dst_dirty.x as i32,
+                        dst_dirty.y as i32,
+                        SRCCOPY,
+                    );
+                    let _ = ReleaseDC(hwnd, win_dc);
+                }
+            }
+            Ok(())
+        }
+
+        /// Hides the owned Popup window and IMMEDIATELY frees its `DIBSection` (0 MB idle RAM).
+        pub fn hide_popup(&mut self) {
+            let (hwnd, was_visible) = {
+                let mut slot = self.shared().popup_slot.borrow_mut();
+                let h = slot.hwnd;
+                let vis = slot.visible;
+                slot.visible = false;
+                slot.tracking_mouse = false;
+                slot.width = 0;
+                slot.height = 0;
+                // Immediately release the backing DIBSection for 0 MB idle memory.
+                slot.dib = None;
+                (h, vis)
+            };
+            if !hwnd.is_null() && was_visible {
+                // SAFETY: `hwnd` is a live window owned by this host; no RefCell borrows held.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
         }
 
         /// Sets the `PlatformHost::present_dirty_rect` resampling quality.
@@ -1543,13 +2111,44 @@ mod imp {
             &mut self,
             updates: &[(DockWindowId, ScreenRect, bool)],
         ) -> Result<(), HostError> {
-            let mut mapped = [(DockWindowId::Main, ScreenRect::default(), None); 3];
-            let count = updates.len().min(3);
+            let mut mapped = [(DockWindowId::Main, ScreenRect::default(), None); 4];
+            let count = updates.len().min(4);
             for i in 0..count {
                 let (id, rect, visible) = updates[i];
                 mapped[i] = (id, rect, Some(visible));
             }
             self.apply_defer_move_resize(&mapped[..count])
+        }
+
+        /// Toggles OS always-on-top z-order across all four dock windows.
+        pub fn set_always_on_top(&mut self, on_top: bool) {
+            self.main_always_on_top = on_top;
+            let insert_after = if on_top {
+                (-1isize) as HWND // HWND_TOPMOST
+            } else {
+                (-2isize) as HWND // HWND_NOTOPMOST
+            };
+            let hwnds: Vec<HWND> = DockWindowId::ALL
+                .iter()
+                .filter_map(|&id| {
+                    let h = self.shared().slots[id.index()].borrow().hwnd;
+                    if h.is_null() { None } else { Some(h) }
+                })
+                .collect();
+            for hwnd in hwnds {
+                // SAFETY: Live top-level HWND owned by this host.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        insert_after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
         }
 
         fn register_classes(&mut self) -> Result<(), HostError> {
@@ -1787,6 +2386,12 @@ mod imp {
                         WS_POPUP | WS_CLIPCHILDREN,
                         WS_EX_TOOLWINDOW,
                     ),
+                    DockWindowId::Lyrics => (
+                        CLASS_TOOL,
+                        "Astoria Lyrics",
+                        WS_POPUP | WS_CLIPCHILDREN,
+                        WS_EX_TOOLWINDOW,
+                    ),
                 };
                 if cfg.always_on_top {
                     ex_style |= WS_EX_TOPMOST;
@@ -1796,7 +2401,7 @@ mod imp {
                 // retagged while Win32 holds the raw pointer in `GWLP_USERDATA`.
                 let tag_ptr = Box::into_raw(Box::new(WndTag {
                     state: self.shared as *const SharedWndState,
-                    id: cfg.id,
+                    target: SurfaceTarget::Dock(cfg.id),
                 }));
                 self.tags[idx] = tag_ptr;
 
@@ -1842,6 +2447,10 @@ mod imp {
                     slot.height = h;
                     slot.visible = cfg.visible;
                     slot.tracking_mouse = false;
+                }
+                if cfg.id == DockWindowId::Main {
+                    self.main_always_on_top = cfg.always_on_top;
+                    self.wake_alive.store(true, Ordering::Release);
                 }
 
                 // Enable drag-and-drop (.wsz skins + audio files) on all 3 windows.
@@ -2151,6 +2760,44 @@ mod imp {
             Ok(())
         }
 
+        fn main_hwnd(&self) -> u64 {
+            Win32Host::main_hwnd(self)
+        }
+
+        fn wake_handle(&self) -> HostWakeHandle {
+            Win32Host::wake_handle(self)
+        }
+
+        fn show_popup(
+            &mut self,
+            rect: ScreenRect,
+            surface: &BgraSurface,
+            quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            Win32Host::show_popup(self, rect, surface, quality)
+        }
+
+        fn present_popup_dirty(
+            &mut self,
+            surface: &BgraSurface,
+            dirty: DirtyRect,
+            quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            Win32Host::present_popup_dirty(self, surface, dirty, quality)
+        }
+
+        fn hide_popup(&mut self) {
+            Win32Host::hide_popup(self);
+        }
+
+        fn get_clipboard_text(&self) -> Option<String> {
+            Win32Host::get_clipboard_text(self)
+        }
+
+        fn set_clipboard_text(&mut self, text: &str) -> bool {
+            Win32Host::set_clipboard_text(self, text)
+        }
+
         fn run_event_loop<F>(&mut self, mut handler: F) -> Result<(), HostError>
         where
             F: FnMut(&mut Self, HostEvent) -> ControlFlow,
@@ -2172,21 +2819,30 @@ mod imp {
                     }
                 }
 
-                // 2. Drain queued HostEvents with consecutive MouseMove coalescing for high-Hz mice.
+                // 2. Drain queued HostEvents with consecutive MouseMove / PopupMouseMove coalescing.
                 drained.clear();
                 {
                     let mut q = self.shared().events.borrow_mut();
                     while let Some(ev) = q.pop_front() {
-                        if let HostEvent::MouseMove { window, .. } = ev {
-                            if let Some(HostEvent::MouseMove {
-                                window: prev_win, ..
-                            }) = drained.last()
-                            {
-                                if *prev_win == window {
+                        match ev {
+                            HostEvent::MouseMove { window, .. } => {
+                                if let Some(HostEvent::MouseMove {
+                                    window: prev_win, ..
+                                }) = drained.last()
+                                {
+                                    if *prev_win == window {
+                                        *drained.last_mut().expect("non-empty") = ev;
+                                        continue;
+                                    }
+                                }
+                            }
+                            HostEvent::PopupMouseMove { .. } => {
+                                if matches!(drained.last(), Some(HostEvent::PopupMouseMove { .. })) {
                                     *drained.last_mut().expect("non-empty") = ev;
                                     continue;
                                 }
                             }
+                            _ => {}
                         }
                         drained.push(ev);
                     }
@@ -2252,6 +2908,9 @@ mod imp {
 
     impl Drop for Win32Host {
         fn drop(&mut self) {
+            // 0. Mark external wake handles dead BEFORE destroying any HWND.
+            self.wake_alive.store(false, Ordering::Release);
+
             // 1. Release ghost DIB and destroy ghost HWND first.
             self.ghost_dib = None;
             if !self.ghost_hwnd.is_null() {
@@ -2263,9 +2922,31 @@ mod imp {
                 self.ghost_visible = false;
             }
 
-            // 2. Detach GWLP_USERDATA and destroy owned tool windows before Main so
+            // 2. Detach GWLP_USERDATA and destroy owned Popup HWND before Main.
+            let popup_hwnd = {
+                let mut slot = self.shared().popup_slot.borrow_mut();
+                let h = slot.hwnd;
+                slot.hwnd = null_mut();
+                slot.dib = None;
+                slot.visible = false;
+                h
+            };
+            if !popup_hwnd.is_null() {
+                // SAFETY: Detach userdata pointer prior to DestroyWindow.
+                unsafe {
+                    set_window_userdata(popup_hwnd, 0);
+                    let _ = DestroyWindow(popup_hwnd);
+                }
+            }
+
+            // 3. Detach GWLP_USERDATA and destroy owned tool windows before Main so
             //    teardown callbacks can never dereference tags or shared state.
-            for id in [DockWindowId::Playlist, DockWindowId::Eq, DockWindowId::Main] {
+            for id in [
+                DockWindowId::Lyrics,
+                DockWindowId::Playlist,
+                DockWindowId::Eq,
+                DockWindowId::Main,
+            ] {
                 let hwnd = {
                     let mut slot = self.shared().slots[id.index()].borrow_mut();
                     let h = slot.hwnd;
@@ -2283,7 +2964,15 @@ mod imp {
                 }
             }
 
-            // 3. All 3 HWNDs are destroyed; reclaim all allocated WndTag pointers.
+            // 4. All 4 HWNDs are destroyed; reclaim all allocated WndTag pointers.
+            let popup_tag_ptr = self.popup_tag;
+            self.popup_tag = null_mut();
+            if !popup_tag_ptr.is_null() {
+                // SAFETY: Created via `Box::into_raw`, no live HWND references `popup_tag_ptr`.
+                unsafe {
+                    drop(Box::from_raw(popup_tag_ptr));
+                }
+            }
             for slot in &mut self.tags {
                 let ptr = *slot;
                 *slot = null_mut();
@@ -2295,7 +2984,7 @@ mod imp {
                 }
             }
 
-            // 4. Unregister classes cleanly if no other host owns active windows.
+            // 5. Unregister classes cleanly if no other host owns active windows.
             if self.classes_registered {
                 for name in [CLASS_GHOST, CLASS_TOOL, CLASS_MAIN] {
                     let wide = encode_wide(name);
@@ -2307,7 +2996,7 @@ mod imp {
                 self.classes_registered = false;
             }
 
-            // 5. Reclaim SharedWndState LAST after all HWNDs and WndTags are gone.
+            // 6. Reclaim SharedWndState LAST after all HWNDs and WndTags are gone.
             let shared_ptr = self.shared;
             self.shared = null_mut();
             if !shared_ptr.is_null() {
@@ -2333,6 +3022,8 @@ mod imp {
     use crate::scaler::ScaleQuality;
     use crate::surface::{BgraSurface, DirtyRect};
 
+    use super::HostWakeHandle;
+
     /// Cross-platform stub for `Win32Host` on non-Windows targets.
     pub struct Win32Host {
         tick_interval_ms: u32,
@@ -2353,13 +3044,55 @@ mod imp {
             0
         }
 
+        pub fn wake_handle(&self) -> HostWakeHandle {
+            HostWakeHandle::noop()
+        }
+
         pub fn ghost_dib_allocated(&self) -> bool {
+            false
+        }
+
+        pub fn popup_dib_allocated(&self) -> bool {
+            false
+        }
+
+        pub fn show_popup(
+            &mut self,
+            _rect: ScreenRect,
+            _surface: &BgraSurface,
+            _quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            Err(HostError::new("Win32Host is only supported on Windows"))
+        }
+
+        pub fn present_popup_dirty(
+            &mut self,
+            _surface: &BgraSurface,
+            _dirty: DirtyRect,
+            _quality: ScaleQuality,
+        ) -> Result<(), HostError> {
+            Err(HostError::new("Win32Host is only supported on Windows"))
+        }
+
+        pub fn hide_popup(&mut self) {}
+
+        pub fn set_popup_capture(&mut self) {}
+
+        pub fn focus_popup(&mut self) {}
+
+        pub fn get_clipboard_text(&self) -> Option<String> {
+            None
+        }
+
+        pub fn set_clipboard_text(&mut self, _text: &str) -> bool {
             false
         }
 
         pub fn set_default_scale_quality(&mut self, quality: ScaleQuality) {
             self.trait_scale_quality = quality;
         }
+
+        pub fn set_always_on_top(&mut self, _on_top: bool) {}
 
         pub fn set_tick_interval_ms(&mut self, ms: u32) {
             let clamped = if ms == u32::MAX { u32::MAX } else { ms.max(1) };
@@ -2701,6 +3434,70 @@ mod tests {
         assert!(host.ghost_dib_allocated());
         host.hide_ghost_outline().expect("hide ghost");
         assert!(!host.ghost_dib_allocated());
+
+        // 4th owned Popup dialog window allocates DIB on show and IMMEDIATELY releases on hide.
+        assert!(!host.popup_dib_allocated());
+        let mut pop_surf = BgraSurface::new(220, 110);
+        pop_surf.clear(crate::surface::rgb(0x1E, 0x21, 0x26));
+        host.show_popup(
+            ScreenRect::new(120, 120, 220, 110),
+            &pop_surf,
+            ScaleQuality::Smooth,
+        )
+        .expect("show owned popup");
+        assert!(host.popup_dib_allocated());
+
+        pop_surf.fill_rect(10, 10, 40, 12, crate::surface::rgb(0xF2, 0xB7, 0x49));
+        host.present_popup_dirty(&pop_surf, DirtyRect::new(10, 10, 40, 12), ScaleQuality::Smooth)
+            .expect("present popup dirty");
+        assert!(host.popup_dib_allocated());
+
+        host.hide_popup();
+        assert!(!host.popup_dib_allocated());
+
+        // External HostWakeHandle is Send + Sync + Clone, wakes from a worker thread, and
+        // automatically becomes inert when Win32Host drops.
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<HostWakeHandle>();
+
+        let wake = host.wake_handle();
+        assert!(wake.is_alive());
+        assert_eq!(wake.target_hwnd(), host.main_hwnd());
+        let wake_clone = wake.clone();
+        std::thread::spawn(move || {
+            wake_clone.wake();
+        })
+        .join()
+        .expect("worker thread wake");
+
+        // Clipboard round-trip test (saves & restores any existing clipboard text cleanly).
+        let previous_clip = host.get_clipboard_text();
+        let probe = "astoria-clipboard-roundtrip-ok";
+        if host.set_clipboard_text(probe) {
+            assert_eq!(host.get_clipboard_text().as_deref(), Some(probe));
+            if let Some(prev) = previous_clip {
+                let _ = host.set_clipboard_text(&prev);
+            }
+        }
+
+        drop(host);
+        assert!(!wake.is_alive());
+        // Safe no-op after host drop.
+        wake.wake();
+    }
+
+    #[test]
+    fn utf16_clipboard_decoder_handles_nul_truncation_and_bounded_buffers() {
+        let mut units: Vec<u16> = "https://astoria.fm/?q=1".encode_utf16().collect();
+        units.push(0);
+        units.extend("TRAILING_GARBAGE".encode_utf16());
+        assert_eq!(decode_utf16_nul_terminated(&units), "https://astoria.fm/?q=1");
+
+        // Missing NUL terminator still stays strictly bounded by slice length.
+        let unbounded: Vec<u16> = "NO_NUL".encode_utf16().collect();
+        assert_eq!(decode_utf16_nul_terminated(&unbounded), "NO_NUL");
+        assert_eq!(decode_utf16_nul_terminated(&[]), "");
+        assert!(!HostWakeHandle::noop().is_alive());
     }
 }
 

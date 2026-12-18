@@ -12,7 +12,16 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::dock::{DockWindowId, ScreenRect};
-use crate::surface::DirtyRect;
+use crate::scaler::ScaleQuality;
+use crate::surface::{BgraSurface, DirtyRect};
+use crate::win32_host::HostWakeHandle;
+
+/// Target window surface for unified dock and popup event routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfaceTarget {
+    Dock(DockWindowId),
+    Popup,
+}
 
 /// Drag/resize interaction mode for moving or resizing the 3-window Winamp deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -137,6 +146,53 @@ pub enum HostEvent {
         window: DockWindowId,
         active: bool,
     },
+    /// Pointer button pressed inside the owned Popup dialog/menu window.
+    PopupMouseDown {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
+    /// Pointer button released inside the owned Popup dialog/menu window.
+    PopupMouseUp {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
+    /// Pointer moved inside the owned Popup dialog/menu window.
+    PopupMouseMove {
+        x: i32,
+        y: i32,
+        modifiers: Modifiers,
+    },
+    /// Mouse wheel scrolled inside the owned Popup dialog/menu window.
+    PopupMouseWheel {
+        x: i32,
+        y: i32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    },
+    /// Pointer left the owned Popup dialog/menu window.
+    PopupMouseLeave,
+    /// Key pressed while the owned Popup dialog/menu window has keyboard focus.
+    PopupKeyDown {
+        key: KeyCode,
+        modifiers: Modifiers,
+    },
+    /// Owned Popup dialog/menu window lost keyboard focus.
+    PopupFocusLost,
+    /// OS released pointer capture on the owned Popup dialog/menu window.
+    PopupCaptureLost,
+    /// OS requested closing the owned Popup dialog/menu window.
+    PopupClose,
+    /// Real printable Unicode/ASCII character input from OS `WM_CHAR` (honoring Shift & layout).
+    CharInput(char),
+    /// Native `WM_COMMAND` low-word command ID received by `Main` (e.g. `ITaskbarList3` buttons).
+    WindowCommand(u16),
+    /// Native `TaskbarButtonCreated` broadcast received by `Main` (e.g. Explorer startup/restart).
+    TaskbarCreated,
 }
 
 /// Specification for rendering the translucent Winamp-style drag/resize ghost outline.
@@ -240,6 +296,49 @@ pub trait PlatformHost {
 
     /// Updates the OS window / taskbar title for `window`.
     fn set_window_title(&mut self, window: DockWindowId, title: &str) -> Result<(), HostError>;
+
+    /// Returns the raw native handle for `Main` as `u64` (returns `0` on non-Windows or unmounted).
+    fn main_hwnd(&self) -> u64 {
+        0
+    }
+
+    /// Returns a thread-safe `Send + Sync + Clone` wakeup handle to unblock the native event loop.
+    fn wake_handle(&self) -> HostWakeHandle {
+        HostWakeHandle::noop()
+    }
+
+    /// Shows or repositions the 4th owned Popup dialog/menu window and presents `surface`.
+    fn show_popup(
+        &mut self,
+        _rect: ScreenRect,
+        _surface: &BgraSurface,
+        _quality: ScaleQuality,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Presents only `dirty` from `surface` into the active Popup window's backing store.
+    fn present_popup_dirty(
+        &mut self,
+        _surface: &BgraSurface,
+        _dirty: DirtyRect,
+        _quality: ScaleQuality,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Hides the Popup window and immediately frees its backing buffer (0 MB idle RAM).
+    fn hide_popup(&mut self) {}
+
+    /// Reads plain Unicode text from the OS clipboard, if available.
+    fn get_clipboard_text(&self) -> Option<String> {
+        None
+    }
+
+    /// Writes plain Unicode text to the OS clipboard, returning `true` on success.
+    fn set_clipboard_text(&mut self, _text: &str) -> bool {
+        false
+    }
 
     /// Runs the native message loop, dispatching each `HostEvent` to `handler` until
     /// `ControlFlow::Exit` is returned or the OS terminates the loop.
