@@ -1,17 +1,23 @@
-//! Authentic Winamp 2.91 3-window magnetic docking engine (`Main`, `Eq`, `Playlist`).
+//! Authentic Winamp 2.91 5-window magnetic docking engine (`Main`, `Eq`, `Playlist`, `Lyrics`, `Options`).
 //!
-//! Pure, OS-independent integer geometry supporting arbitrary docking graphs
-//! (stacked, side-by-side, Playlist above Main, L-shapes, chains), rigid cluster
-//! moves when dragging `Main`, independent magnetic detach/snap when dragging
-//! `Eq` or `Playlist`, scale-preserving re-seating, dynamic Playlist height
-//! reflow, and multi-monitor clamping.
+//! Pure, OS-independent integer geometry matching real Winamp Classic docking rules:
+//! - `Main` is the master anchor: dragging `Main` moves the entire transitively flush-docked
+//!   cluster rigidly (stacked, side-by-side, Playlist above Main, L-shapes, chains).
+//! - Holding `Shift` while dragging `Main` detaches `Main` alone (bypassing cluster move and
+//!   magnetic snapping); holding `Shift` on any secondary window bypasses magnetic snapping.
+//! - Dragging any non-`Main` window detaches and moves only that window, snapping flush
+//!   (`0px` gap) and perpendicular-edge-aligned against every other visible window and all
+//!   monitor work areas.
+//! - Supports scale-preserving re-seating, dynamic Playlist/Lyrics/Options resize reflow,
+//!   per-window WindowShade reflow, and multi-monitor clamping.
 
 #![forbid(unsafe_code)]
 
 use astoria_wsz::{
-    snap_pl_width, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT,
-    LYRICS_MIN_WIDTH, MAIN_HEIGHT, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, PL_MIN_WIDTH,
-    SHADE_HEIGHT, WINAMP_WIDTH,
+    snap_options_height, snap_options_width, snap_pl_width, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT,
+    LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH, MAIN_HEIGHT, OPTIONS_DEFAULT_HEIGHT,
+    OPTIONS_EXPANDED_WIDTH, OPTIONS_MAX_HEIGHT, OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH, PL_HEIGHT,
+    PL_MAX_HEIGHT, PL_MIN_HEIGHT, PL_MIN_WIDTH, SHADE_HEIGHT, WINAMP_WIDTH,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,22 +36,27 @@ pub const DEFAULT_SCALE_PERCENT: u16 = 100;
 /// Default logical Playlist window height in 1x Winamp pixels.
 pub const DEFAULT_PL_HEIGHT: u32 = PL_HEIGHT;
 
-/// Identifier for each of the four independent Winamp-style player windows.
+/// Identifier for each of the five independent Winamp-style player windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DockWindowId {
     Main,
     Eq,
     Playlist,
     Lyrics,
+    Options,
 }
 
 impl DockWindowId {
-    /// All four dock windows in canonical order.
-    pub const ALL: [DockWindowId; 4] = [
+    /// Total number of dockable windows.
+    pub const COUNT: usize = 5;
+
+    /// All five dock windows in canonical order.
+    pub const ALL: [DockWindowId; Self::COUNT] = [
         DockWindowId::Main,
         DockWindowId::Eq,
         DockWindowId::Playlist,
         DockWindowId::Lyrics,
+        DockWindowId::Options,
     ];
 
     #[inline]
@@ -55,6 +66,7 @@ impl DockWindowId {
             DockWindowId::Eq => 1,
             DockWindowId::Playlist => 2,
             DockWindowId::Lyrics => 3,
+            DockWindowId::Options => 4,
         }
     }
 }
@@ -160,7 +172,29 @@ fn default_lyrics_height() -> u32 {
     LYRICS_DEFAULT_HEIGHT
 }
 
-/// Complete serializable 4-window magnetic docking layout state (`Main`, `Eq`, `Playlist`, `Lyrics`).
+fn default_options_window() -> DockWindowState {
+    DockWindowState::new(
+        ScreenRect::new(
+            100 + WINAMP_WIDTH as i32,
+            100,
+            OPTIONS_MIN_WIDTH as i32,
+            OPTIONS_DEFAULT_HEIGHT as i32,
+        ),
+        false,
+        false,
+    )
+}
+
+fn default_options_width() -> u32 {
+    OPTIONS_MIN_WIDTH
+}
+
+fn default_options_height() -> u32 {
+    OPTIONS_DEFAULT_HEIGHT
+}
+
+/// Complete serializable 5-window magnetic docking layout state
+/// (`Main`, `Eq`, `Playlist`, `Lyrics`, `Options`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockLayout {
     pub main: DockWindowState,
@@ -168,6 +202,8 @@ pub struct DockLayout {
     pub playlist: DockWindowState,
     #[serde(default = "default_lyrics_window")]
     pub lyrics: DockWindowState,
+    #[serde(default = "default_options_window")]
+    pub options: DockWindowState,
     pub scale_percent: u16,
     #[serde(default = "default_pl_width")]
     pub pl_width: u32,
@@ -176,6 +212,10 @@ pub struct DockLayout {
     pub lyrics_width: u32,
     #[serde(default = "default_lyrics_height")]
     pub lyrics_height: u32,
+    #[serde(default = "default_options_width")]
+    pub options_width: u32,
+    #[serde(default = "default_options_height")]
+    pub options_height: u32,
 }
 
 impl Default for DockLayout {
@@ -206,14 +246,13 @@ fn y_ranges_overlap(a: ScreenRect, b: ScreenRect) -> bool {
     a.y < b.bottom() && b.y < a.bottom()
 }
 
-/// Returns `true` when two rectangles share a flush horizontal or vertical edge
-/// (within 1px tolerance) with a non-empty overlap along the perpendicular axis.
+/// Returns `true` when two rectangles share an exact flush `0px` horizontal or vertical edge
+/// with a strictly positive overlap along the perpendicular axis (Winamp 2.91 docking rule;
+/// corner-only touches and intentional `Shift`-placed gaps do not glue together).
 #[inline]
 pub fn are_flush_touching(a: ScreenRect, b: ScreenRect) -> bool {
-    let horiz_touch =
-        ((a.right() - b.x).abs() <= 1 || (b.right() - a.x).abs() <= 1) && y_ranges_overlap(a, b);
-    let vert_touch =
-        ((a.bottom() - b.y).abs() <= 1 || (b.bottom() - a.y).abs() <= 1) && x_ranges_overlap(a, b);
+    let horiz_touch = (a.right() == b.x || b.right() == a.x) && y_ranges_overlap(a, b);
+    let vert_touch = (a.bottom() == b.y || b.bottom() == a.y) && x_ranges_overlap(a, b);
     horiz_touch || vert_touch
 }
 
@@ -229,8 +268,15 @@ fn consider_snap(best: &mut Option<(i32, i32)>, delta: i32, snap_px: i32) {
     }
 }
 
-/// Evaluates Winamp 2.91 magnetic flush-docking + edge-alignment snaps between
-/// a moving rectangle and a stationary visible window rectangle.
+/// Evaluates authentic Winamp 2.91 magnetic flush-docking + perpendicular edge-alignment snaps
+/// between a moving rectangle and a stationary visible window rectangle.
+///
+/// - Snaps flush (`0px`) on X when vertically overlapping (or within `snap_px` for crisp corner
+///   docking), and aligns top-to-top / bottom-to-bottom when X docks flush.
+/// - Snaps flush (`0px`) on Y when horizontally overlapping (or within `snap_px`), and aligns
+///   left-to-left / right-to-right when Y docks flush.
+/// - Guards against diagonal corner-only anti-flush snaps when a window overlaps both edges of a
+///   target corner simultaneously, resolving cleanly onto the dominant flush edge.
 fn snap_rect_to_target_window(
     moving: ScreenRect,
     target: ScreenRect,
@@ -238,28 +284,72 @@ fn snap_rect_to_target_window(
     best_x: &mut Option<(i32, i32)>,
     best_y: &mut Option<(i32, i32)>,
 ) {
-    if y_ranges_overlap(moving, target) {
-        let d_left_to_right = target.right() - moving.x;
-        let d_right_to_left = target.x - moving.right();
-        consider_snap(best_x, d_left_to_right, snap_px);
-        consider_snap(best_x, d_right_to_left, snap_px);
-
-        if d_left_to_right.abs() <= snap_px || d_right_to_left.abs() <= snap_px {
-            consider_snap(best_y, target.y - moving.y, snap_px);
-            consider_snap(best_y, target.bottom() - moving.bottom(), snap_px);
-        }
+    if snap_px <= 0 {
+        return;
     }
 
-    if x_ranges_overlap(moving, target) {
-        let d_top_to_bottom = target.bottom() - moving.y;
-        let d_bottom_to_top = target.y - moving.bottom();
+    let y_overlap = y_ranges_overlap(moving, target);
+    let x_overlap = x_ranges_overlap(moving, target);
+
+    let d_left_to_right = target.right() - moving.x;
+    let d_right_to_left = target.x - moving.right();
+    let dx_flush = if d_left_to_right.abs() <= d_right_to_left.abs() {
+        d_left_to_right
+    } else {
+        d_right_to_left
+    };
+
+    let d_top_to_bottom = target.bottom() - moving.y;
+    let d_bottom_to_top = target.y - moving.bottom();
+    let dy_flush = if d_top_to_bottom.abs() <= d_bottom_to_top.abs() {
+        d_top_to_bottom
+    } else {
+        d_bottom_to_top
+    };
+
+    let dy_align_top = target.y - moving.y;
+    let dy_align_bot = target.bottom() - moving.bottom();
+    let has_y_align = dy_align_top.abs() <= snap_px || dy_align_bot.abs() <= snap_px;
+
+    let dx_align_left = target.x - moving.x;
+    let dx_align_right = target.right() - moving.right();
+    let has_x_align = dx_align_left.abs() <= snap_px || dx_align_right.abs() <= snap_px;
+
+    let can_horiz_dock = dx_flush.abs() <= snap_px && (y_overlap || has_y_align);
+    let can_vert_dock = dy_flush.abs() <= snap_px && (x_overlap || has_x_align);
+
+    if can_horiz_dock && can_vert_dock {
+        let ox = (moving.right().min(target.right()) - moving.x.max(target.x)).max(0);
+        let oy = (moving.bottom().min(target.bottom()) - moving.y.max(target.y)).max(0);
+        let prefer_horiz = if oy != ox {
+            oy > ox
+        } else {
+            dx_flush.abs() <= dy_flush.abs()
+        };
+        if prefer_horiz {
+            consider_snap(best_x, dx_flush, snap_px);
+            consider_snap(best_y, dy_align_top, snap_px);
+            consider_snap(best_y, dy_align_bot, snap_px);
+        } else {
+            consider_snap(best_y, dy_flush, snap_px);
+            consider_snap(best_x, dx_align_left, snap_px);
+            consider_snap(best_x, dx_align_right, snap_px);
+        }
+        return;
+    }
+
+    if can_horiz_dock {
+        consider_snap(best_x, d_left_to_right, snap_px);
+        consider_snap(best_x, d_right_to_left, snap_px);
+        consider_snap(best_y, dy_align_top, snap_px);
+        consider_snap(best_y, dy_align_bot, snap_px);
+    }
+
+    if can_vert_dock {
         consider_snap(best_y, d_top_to_bottom, snap_px);
         consider_snap(best_y, d_bottom_to_top, snap_px);
-
-        if d_top_to_bottom.abs() <= snap_px || d_bottom_to_top.abs() <= snap_px {
-            consider_snap(best_x, target.x - moving.x, snap_px);
-            consider_snap(best_x, target.right() - moving.right(), snap_px);
-        }
+        consider_snap(best_x, dx_align_left, snap_px);
+        consider_snap(best_x, dx_align_right, snap_px);
     }
 }
 
@@ -305,40 +395,40 @@ enum DockContact {
 }
 
 fn classify_contact(parent: ScreenRect, child: ScreenRect) -> Option<DockContact> {
-    if (parent.bottom() - child.y).abs() <= 1 && x_ranges_overlap(parent, child) {
-        let align = if (child.x - parent.x).abs() <= 1 {
+    if parent.bottom() == child.y && x_ranges_overlap(parent, child) {
+        let align = if child.x == parent.x {
             AlignAxis::Start
-        } else if (child.right() - parent.right()).abs() <= 1 {
+        } else if child.right() == parent.right() {
             AlignAxis::End
         } else {
             AlignAxis::Proportional((child.x - parent.x) as f64 / parent.w.max(1) as f64)
         };
         return Some(DockContact::Below(align));
     }
-    if (child.bottom() - parent.y).abs() <= 1 && x_ranges_overlap(parent, child) {
-        let align = if (child.x - parent.x).abs() <= 1 {
+    if child.bottom() == parent.y && x_ranges_overlap(parent, child) {
+        let align = if child.x == parent.x {
             AlignAxis::Start
-        } else if (child.right() - parent.right()).abs() <= 1 {
+        } else if child.right() == parent.right() {
             AlignAxis::End
         } else {
             AlignAxis::Proportional((child.x - parent.x) as f64 / parent.w.max(1) as f64)
         };
         return Some(DockContact::Above(align));
     }
-    if (parent.right() - child.x).abs() <= 1 && y_ranges_overlap(parent, child) {
-        let align = if (child.y - parent.y).abs() <= 1 {
+    if parent.right() == child.x && y_ranges_overlap(parent, child) {
+        let align = if child.y == parent.y {
             AlignAxis::Start
-        } else if (child.bottom() - parent.bottom()).abs() <= 1 {
+        } else if child.bottom() == parent.bottom() {
             AlignAxis::End
         } else {
             AlignAxis::Proportional((child.y - parent.y) as f64 / parent.h.max(1) as f64)
         };
         return Some(DockContact::RightOf(align));
     }
-    if (child.right() - parent.x).abs() <= 1 && y_ranges_overlap(parent, child) {
-        let align = if (child.y - parent.y).abs() <= 1 {
+    if child.right() == parent.x && y_ranges_overlap(parent, child) {
+        let align = if child.y == parent.y {
             AlignAxis::Start
-        } else if (child.bottom() - parent.bottom()).abs() <= 1 {
+        } else if child.bottom() == parent.bottom() {
             AlignAxis::End
         } else {
             AlignAxis::Proportional((child.y - parent.y) as f64 / parent.h.max(1) as f64)
@@ -443,22 +533,27 @@ impl DockLayout {
         let eq_h = scaled_dim(EQ_HEIGHT, pct, dpi_scale);
         let pl_h = scaled_dim(clamped_pl, pct, dpi_scale);
         let lyrics_h = scaled_dim(LYRICS_DEFAULT_HEIGHT, pct, dpi_scale);
+        let options_h = scaled_dim(OPTIONS_DEFAULT_HEIGHT, pct, dpi_scale);
 
         let main_rect = ScreenRect::new(origin_x, origin_y, w, main_h);
         let eq_rect = ScreenRect::new(origin_x, main_rect.bottom(), w, eq_h);
         let pl_rect = ScreenRect::new(origin_x, eq_rect.bottom(), w, pl_h);
         let lyrics_rect = ScreenRect::new(main_rect.right(), origin_y, w, lyrics_h);
+        let options_rect = ScreenRect::new(main_rect.right(), origin_y, w, options_h);
 
         Self {
             main: DockWindowState::new(main_rect, true, false),
             eq: DockWindowState::new(eq_rect, true, false),
             playlist: DockWindowState::new(pl_rect, true, false),
             lyrics: DockWindowState::new(lyrics_rect, false, false),
+            options: DockWindowState::new(options_rect, false, false),
             scale_percent: pct,
             pl_width: PL_MIN_WIDTH,
             pl_height: clamped_pl,
             lyrics_width: LYRICS_MIN_WIDTH,
             lyrics_height: LYRICS_DEFAULT_HEIGHT,
+            options_width: OPTIONS_MIN_WIDTH,
+            options_height: OPTIONS_DEFAULT_HEIGHT,
         }
     }
 
@@ -469,6 +564,7 @@ impl DockLayout {
             DockWindowId::Eq => &self.eq,
             DockWindowId::Playlist => &self.playlist,
             DockWindowId::Lyrics => &self.lyrics,
+            DockWindowId::Options => &self.options,
         }
     }
 
@@ -479,17 +575,19 @@ impl DockLayout {
             DockWindowId::Eq => &mut self.eq,
             DockWindowId::Playlist => &mut self.playlist,
             DockWindowId::Lyrics => &mut self.lyrics,
+            DockWindowId::Options => &mut self.options,
         }
     }
 
     /// Computes the physical `(width, height)` for a dock window at the current
-    /// `scale_percent`, `pl_width`, `pl_height`, `lyrics_width`, `lyrics_height`, and `shaded` state.
+    /// scale, size, and `shaded` state.
     pub fn physical_size_for(&self, id: DockWindowId, dpi_scale: f32) -> (i32, i32) {
         let st = self.window(id);
         let logical_w = match id {
             DockWindowId::Main | DockWindowId::Eq => WINAMP_WIDTH,
             DockWindowId::Playlist => snap_pl_width(self.pl_width),
             DockWindowId::Lyrics => snap_pl_width(self.lyrics_width),
+            DockWindowId::Options => snap_options_width(self.options_width),
         };
         let logical_h = if st.shaded {
             SHADE_HEIGHT
@@ -501,6 +599,9 @@ impl DockLayout {
                 DockWindowId::Lyrics => self
                     .lyrics_height
                     .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT),
+                DockWindowId::Options => self
+                    .options_height
+                    .clamp(OPTIONS_MIN_HEIGHT, OPTIONS_MAX_HEIGHT),
             }
         };
         (
@@ -517,19 +618,18 @@ impl DockLayout {
         }
     }
 
-    /// Returns the connected component of visible windows reachable from `Main` via
-    /// flush-touching edges (`|a.right - b.left| <= 1` with overlapping Y range, or
-    /// `|a.bottom - b.top| <= 1` with overlapping X range).
-    pub fn docked_cluster_from_main(&self) -> Vec<DockWindowId> {
-        if !self.main.visible {
+    /// Returns the connected component of visible windows reachable from `seed` via
+    /// exact flush-touching edges (`0px` seam with overlapping perpendicular span).
+    pub fn docked_cluster_from(&self, seed: DockWindowId) -> Vec<DockWindowId> {
+        if !self.window(seed).visible {
             return Vec::new();
         }
-        let mut visited = [false; 4];
-        let mut cluster = Vec::with_capacity(4);
+        let mut visited = [false; DockWindowId::COUNT];
+        let mut cluster = Vec::with_capacity(DockWindowId::COUNT);
         let mut head = 0usize;
 
-        visited[DockWindowId::Main.index()] = true;
-        cluster.push(DockWindowId::Main);
+        visited[seed.index()] = true;
+        cluster.push(seed);
 
         while head < cluster.len() {
             let cur_id = cluster[head];
@@ -554,13 +654,19 @@ impl DockLayout {
         cluster
     }
 
+    /// Returns the connected component of visible windows reachable from `Main` via
+    /// flush-touching edges.
+    pub fn docked_cluster_from_main(&self) -> Vec<DockWindowId> {
+        self.docked_cluster_from(DockWindowId::Main)
+    }
+
     /// Computes authentic Winamp 2.91 magnetic drag positions for a raw pointer delta
     /// `(raw_dx, raw_dy)` relative to the current layout.
     ///
-    /// - Dragging `Main` moves the entire `docked_cluster_from_main()` rigidly and snaps
-    ///   all cluster window edges against monitor work areas and non-cluster visible windows.
-    /// - Dragging `Eq` or `Playlist` detaches only that window and snaps its 4 edges against
-    ///   every other visible window (flush docking + perpendicular edge alignment) and all
+    /// - Dragging `Main` (without `Shift`) moves the entire `docked_cluster_from_main()` rigidly
+    ///   and snaps all cluster window edges against monitor work areas and non-cluster windows.
+    /// - Dragging any secondary window (`Eq`, `Playlist`, `Lyrics`, `Options`) detaches only that
+    ///   window and snaps all 4 edges flush + aligned against all other visible windows and
     ///   monitor work areas.
     pub fn compute_drag_positions(
         &self,
@@ -570,15 +676,30 @@ impl DockLayout {
         monitors: &[ScreenRect],
         snap_px: i32,
     ) -> Vec<(DockWindowId, ScreenRect)> {
-        let snap = snap_px.max(0);
+        self.compute_drag_positions_with_opts(dragged, raw_dx, raw_dy, monitors, snap_px, false)
+    }
 
-        if dragged == DockWindowId::Main {
+    /// Authentic Winamp 2.91 drag computation with explicit `detach_cluster` (`Shift`-drag on
+    /// `Main` moves only `Main` without pulling docked windows; `snap_px = 0` disables snapping).
+    pub fn compute_drag_positions_with_opts(
+        &self,
+        dragged: DockWindowId,
+        raw_dx: i32,
+        raw_dy: i32,
+        monitors: &[ScreenRect],
+        snap_px: i32,
+        detach_cluster: bool,
+    ) -> Vec<(DockWindowId, ScreenRect)> {
+        let snap = snap_px.max(0);
+        let moves_cluster = dragged == DockWindowId::Main && !detach_cluster;
+
+        if moves_cluster {
             let mut cluster = self.docked_cluster_from_main();
             if cluster.is_empty() {
                 cluster.push(DockWindowId::Main);
             }
 
-            let mut in_cluster = [false; 4];
+            let mut in_cluster = [false; DockWindowId::COUNT];
             for &id in &cluster {
                 in_cluster[id.index()] = true;
             }
@@ -588,33 +709,38 @@ impl DockLayout {
                 candidates.push((id, self.window(id).rect.translated(raw_dx, raw_dy)));
             }
 
-            let mut best_x: Option<(i32, i32)> = None;
-            let mut best_y: Option<(i32, i32)> = None;
+            if snap > 0 {
+                let mut best_x: Option<(i32, i32)> = None;
+                let mut best_y: Option<(i32, i32)> = None;
 
-            for &(_, cand) in &candidates {
-                for &mon in monitors {
-                    snap_rect_to_monitor(cand, mon, snap, &mut best_x, &mut best_y);
-                }
-                for other_id in DockWindowId::ALL {
-                    if in_cluster[other_id.index()] {
-                        continue;
+                for &(_, cand) in &candidates {
+                    for &mon in monitors {
+                        snap_rect_to_monitor(cand, mon, snap, &mut best_x, &mut best_y);
                     }
-                    let other = self.window(other_id);
-                    if !other.visible {
-                        continue;
+                    for other_id in DockWindowId::ALL {
+                        if in_cluster[other_id.index()] {
+                            continue;
+                        }
+                        let other = self.window(other_id);
+                        if !other.visible {
+                            continue;
+                        }
+                        snap_rect_to_target_window(cand, other.rect, snap, &mut best_x, &mut best_y);
                     }
-                    snap_rect_to_target_window(cand, other.rect, snap, &mut best_x, &mut best_y);
                 }
-            }
 
-            let adj_x = best_x.map_or(0, |(_, d)| d);
-            let adj_y = best_y.map_or(0, |(_, d)| d);
-            for (_, rect) in &mut candidates {
-                *rect = rect.translated(adj_x, adj_y);
+                let adj_x = best_x.map_or(0, |(_, d)| d);
+                let adj_y = best_y.map_or(0, |(_, d)| d);
+                for (_, rect) in &mut candidates {
+                    *rect = rect.translated(adj_x, adj_y);
+                }
             }
             candidates
         } else {
             let cand = self.window(dragged).rect.translated(raw_dx, raw_dy);
+            if snap == 0 {
+                return vec![(dragged, cand)];
+            }
             let mut best_x: Option<(i32, i32)> = None;
             let mut best_y: Option<(i32, i32)> = None;
 
@@ -638,17 +764,18 @@ impl DockLayout {
         }
     }
 
-    /// Resizes `Main`, `Eq`, and `Playlist` to `new_scale` (`50..=300`) while keeping
+    /// Resizes all dock windows to `new_scale` (`50..=300`) while keeping
     /// `Main`'s top-left anchor fixed and re-seating every window in
     /// `docked_cluster_from_main()` with exact 0px flush contact.
     pub fn apply_scale_percent(&mut self, new_scale: u16, dpi_scale: f32) {
         let clamped = new_scale.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT);
 
         // Capture the spanning tree of docking contacts from Main before resizing.
-        let mut tree: Vec<(DockWindowId, DockWindowId, DockContact)> = Vec::with_capacity(3);
-        let mut in_cluster = [false; 4];
+        let mut tree: Vec<(DockWindowId, DockWindowId, DockContact)> =
+            Vec::with_capacity(DockWindowId::COUNT - 1);
+        let mut in_cluster = [false; DockWindowId::COUNT];
         if self.main.visible {
-            let mut queue = Vec::with_capacity(4);
+            let mut queue = Vec::with_capacity(DockWindowId::COUNT);
             in_cluster[DockWindowId::Main.index()] = true;
             queue.push(DockWindowId::Main);
             let mut head = 0usize;
@@ -687,7 +814,12 @@ impl DockLayout {
         }
 
         // Detached or hidden windows keep their top-left anchor and update their dimensions.
-        for id in [DockWindowId::Eq, DockWindowId::Playlist, DockWindowId::Lyrics] {
+        for id in [
+            DockWindowId::Eq,
+            DockWindowId::Playlist,
+            DockWindowId::Lyrics,
+            DockWindowId::Options,
+        ] {
             if !in_cluster[id.index()] {
                 let (w, h) = self.physical_size_for(id, dpi_scale);
                 let win = self.window_mut(id);
@@ -756,9 +888,46 @@ impl DockLayout {
         }
     }
 
+    /// Updates `Options` width (snapped in 25px Winamp tiles `275..=600`) and height
+    /// (snapped in 29px Winamp tiles `174..=580`), shifting docked neighbors cleanly.
+    pub fn apply_options_size(&mut self, new_w: u32, new_h: u32, dpi_scale: f32) {
+        let snapped_w = snap_options_width(new_w);
+        let snapped_h = snap_options_height(new_h);
+        self.options_width = snapped_w;
+        self.options_height = snapped_h;
+
+        let old_rect = self.options.rect;
+        let (phys_w, phys_h) = self.physical_size_for(DockWindowId::Options, dpi_scale);
+        let delta_w = phys_w - old_rect.w;
+        let delta_h = phys_h - old_rect.h;
+        self.options.rect.w = phys_w;
+        self.options.rect.h = phys_h;
+
+        if !self.options.visible || (delta_w == 0 && delta_h == 0) {
+            return;
+        }
+        if delta_h != 0 {
+            self.shift_windows_below(DockWindowId::Options, old_rect, delta_h);
+        }
+        if delta_w != 0 {
+            self.shift_windows_right_of(DockWindowId::Options, old_rect, delta_w);
+        }
+    }
+
+    /// Toggles `Options` between compact (`275px`) and expanded (`400px`) drawer widths.
+    pub fn toggle_options_expanded(&mut self, dpi_scale: f32) {
+        let target_w = if self.options_width >= OPTIONS_EXPANDED_WIDTH {
+            OPTIONS_MIN_WIDTH
+        } else {
+            OPTIONS_EXPANDED_WIDTH
+        };
+        let cur_h = self.options_height;
+        self.apply_options_size(target_w, cur_h, dpi_scale);
+    }
+
     fn shift_windows_below(&mut self, source: DockWindowId, old_rect: ScreenRect, delta_h: i32) {
-        let mut to_shift = [false; 4];
-        let mut queue = Vec::with_capacity(3);
+        let mut to_shift = [false; DockWindowId::COUNT];
+        let mut queue = Vec::with_capacity(DockWindowId::COUNT - 1);
         for other_id in DockWindowId::ALL {
             if other_id == source {
                 continue;
@@ -767,8 +936,8 @@ impl DockLayout {
             if !other.visible {
                 continue;
             }
-            let flush_below = (old_rect.bottom() - other.rect.y).abs() <= 1
-                && x_ranges_overlap(old_rect, other.rect);
+            let flush_below =
+                old_rect.bottom() == other.rect.y && x_ranges_overlap(old_rect, other.rect);
             if flush_below {
                 to_shift[other_id.index()] = true;
                 queue.push(other_id);
@@ -801,8 +970,8 @@ impl DockLayout {
     }
 
     fn shift_windows_right_of(&mut self, source: DockWindowId, old_rect: ScreenRect, delta_w: i32) {
-        let mut to_shift = [false; 4];
-        let mut queue = Vec::with_capacity(3);
+        let mut to_shift = [false; DockWindowId::COUNT];
+        let mut queue = Vec::with_capacity(DockWindowId::COUNT - 1);
         for other_id in DockWindowId::ALL {
             if other_id == source {
                 continue;
@@ -811,8 +980,8 @@ impl DockLayout {
             if !other.visible {
                 continue;
             }
-            let flush_right = (old_rect.right() - other.rect.x).abs() <= 1
-                && y_ranges_overlap(old_rect, other.rect);
+            let flush_right =
+                old_rect.right() == other.rect.x && y_ranges_overlap(old_rect, other.rect);
             if flush_right {
                 to_shift[other_id.index()] = true;
                 queue.push(other_id);
@@ -873,7 +1042,7 @@ impl DockLayout {
             cluster.push(DockWindowId::Main);
         }
 
-        let mut in_cluster = [false; 4];
+        let mut in_cluster = [false; DockWindowId::COUNT];
         for &id in &cluster {
             in_cluster[id.index()] = true;
         }

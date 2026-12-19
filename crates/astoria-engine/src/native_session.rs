@@ -16,12 +16,13 @@
 use std::path::Path;
 
 use astoria_wsz::{
-    playlist_visible_rows_for, snap_pl_width, ClassicHit, ClassicPlayState, ClassicRenderState,
-    ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, SkinUiPalette,
-    WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT,
+    playlist_visible_rows_for, snap_options_width, snap_pl_width, ClassicHit, ClassicPlayState,
+    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode,
+    SkinUiPalette, WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT,
     LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X,
-    MARQUEE_Y, PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH,
-    VIS_X, VIS_Y, WINAMP_WIDTH,
+    MARQUEE_Y, OPTIONS_DEFAULT_HEIGHT, OPTIONS_MAX_HEIGHT, OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH,
+    PL_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT, SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH, VIS_X, VIS_Y,
+    WINAMP_WIDTH,
 };
 
 use crate::bitmap_ui::{
@@ -124,6 +125,8 @@ pub trait SessionHost {
     }
 
     fn hide_popup(&mut self) {}
+
+    fn set_popup_transient(&mut self, _transient: bool) {}
 
     fn set_popup_capture(&mut self) {}
 
@@ -246,6 +249,10 @@ impl SessionHost for Win32Host {
         Win32Host::hide_popup(self);
     }
 
+    fn set_popup_transient(&mut self, transient: bool) {
+        Win32Host::set_popup_transient(self, transient);
+    }
+
     fn set_popup_capture(&mut self) {
         Win32Host::set_popup_capture(self);
     }
@@ -337,9 +344,10 @@ pub struct NativeWinampSession {
     pub eq_surf: BgraSurface,
     pub pl_surf: BgraSurface,
     pub lyrics_surf: BgraSurface,
+    pub options_surf: BgraSurface,
     active_drag: Option<ActiveDrag>,
     pressed_window: Option<DockWindowId>,
-    window_focus: [bool; 4],
+    window_focus: [bool; DockWindowId::COUNT],
     hover_win: Option<DockWindowId>,
     hover_hit: Option<ClassicHit>,
     hover_rect: Option<ScreenRect>,
@@ -394,9 +402,10 @@ impl NativeWinampSession {
             eq_surf: BgraSurface::new(WINAMP_WIDTH, EQ_HEIGHT),
             pl_surf: BgraSurface::new(WINAMP_WIDTH, clamped_pl_h),
             lyrics_surf: BgraSurface::new(LYRICS_MIN_WIDTH, LYRICS_DEFAULT_HEIGHT),
+            options_surf: BgraSurface::new(OPTIONS_MIN_WIDTH, OPTIONS_DEFAULT_HEIGHT),
             active_drag: None,
             pressed_window: None,
-            window_focus: [true, false, false, false],
+            window_focus: [true, false, false, false, false],
             hover_win: None,
             hover_hit: None,
             hover_rect: None,
@@ -454,6 +463,12 @@ impl NativeWinampSession {
                 id: DockWindowId::Lyrics,
                 rect: self.dock.lyrics.rect,
                 visible: self.dock.lyrics.visible,
+                always_on_top: self.always_on_top,
+            },
+            WindowCreateConfig {
+                id: DockWindowId::Options,
+                rect: self.dock.options.rect,
+                visible: self.dock.options.visible,
                 always_on_top: self.always_on_top,
             },
         ];
@@ -519,6 +534,13 @@ impl NativeWinampSession {
     pub fn handle_event<H: SessionHost>(&mut self, host: &mut H, event: HostEvent) -> ControlFlow {
         match event {
             HostEvent::MouseDown {
+                window,
+                x,
+                y,
+                button,
+                ..
+            }
+            | HostEvent::MouseDoubleClick {
                 window,
                 x,
                 y,
@@ -610,6 +632,11 @@ impl NativeWinampSession {
                 }
                 DockWindowId::Lyrics => {
                     self.dock.lyrics.visible = false;
+                    let _ = self.sync_all_window_bounds(host);
+                    ControlFlow::Continue
+                }
+                DockWindowId::Options => {
+                    self.dock.options.visible = false;
                     let _ = self.sync_all_window_bounds(host);
                     ControlFlow::Continue
                 }
@@ -868,6 +895,15 @@ impl NativeWinampSession {
                     self.dock
                         .lyrics_height
                         .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT)
+                }
+            }
+            DockWindowId::Options => {
+                if self.render_state.options_shaded {
+                    SHADE_HEIGHT
+                } else {
+                    self.dock
+                        .options_height
+                        .clamp(OPTIONS_MIN_HEIGHT, OPTIONS_MAX_HEIGHT)
                 }
             }
         }
@@ -1504,7 +1540,8 @@ impl NativeWinampSession {
             ClassicHit::ToggleVis => {
                 self.render_state.vis_mode = match self.render_state.vis_mode {
                     ClassicVisMode::Spectrum => ClassicVisMode::Oscilloscope,
-                    ClassicVisMode::Oscilloscope => ClassicVisMode::Spectrum,
+                    ClassicVisMode::Oscilloscope => ClassicVisMode::Off,
+                    ClassicVisMode::Off => ClassicVisMode::Spectrum,
                 };
                 self.present_vis_only(host);
             }
@@ -1589,7 +1626,7 @@ impl NativeWinampSession {
                     (self.render_state.eq_preamp_db + step).clamp(-12.0, 12.0);
                 let _ = self.repaint_window(host, DockWindowId::Eq);
             }
-            DockWindowId::Lyrics => {}
+            DockWindowId::Lyrics | DockWindowId::Options => {}
         }
     }
 
@@ -1866,6 +1903,11 @@ impl NativeWinampSession {
                 self.dock.lyrics.rect,
                 self.dock.lyrics.visible,
             ),
+            (
+                DockWindowId::Options,
+                self.dock.options.rect,
+                self.dock.options.visible,
+            ),
         ];
         host.defer_move_resize(&updates)
     }
@@ -2026,6 +2068,25 @@ impl NativeWinampSession {
                     self.scale_quality,
                 )
             }
+            DockWindowId::Options => {
+                let ow = snap_options_width(self.dock.options_width);
+                if self.options_surf.width != ow || self.options_surf.height != target_h {
+                    self.options_surf.resize_clear(ow, target_h);
+                }
+                let (img, _) = self.skin.render_options_frame(&self.render_state);
+                WszSkin::blit_rgba_to_bgra(&img, &mut self.options_surf.pixels, ow as usize);
+                self.options_surf.mark_all_dirty();
+                let dirty = self
+                    .options_surf
+                    .take_dirty()
+                    .unwrap_or_else(|| self.options_surf.bounds());
+                host.present_surface(
+                    DockWindowId::Options,
+                    &self.options_surf,
+                    dirty,
+                    self.scale_quality,
+                )
+            }
         }
     }
 
@@ -2125,6 +2186,7 @@ impl NativeWinampSession {
             DockWindowId::Eq => &self.eq_surf,
             DockWindowId::Playlist => &self.pl_surf,
             DockWindowId::Lyrics => &self.lyrics_surf,
+            DockWindowId::Options => &self.options_surf,
         }
     }
 
@@ -2134,6 +2196,7 @@ impl NativeWinampSession {
             DockWindowId::Eq => &mut self.eq_surf,
             DockWindowId::Playlist => &mut self.pl_surf,
             DockWindowId::Lyrics => &mut self.lyrics_surf,
+            DockWindowId::Options => &mut self.options_surf,
         }
     }
 }
@@ -2164,11 +2227,12 @@ fn dock_to_wsz_kind(id: DockWindowId) -> WinampWindowKind {
         DockWindowId::Eq => WinampWindowKind::Eq,
         DockWindowId::Playlist => WinampWindowKind::Playlist,
         DockWindowId::Lyrics => WinampWindowKind::Lyrics,
+        DockWindowId::Options => WinampWindowKind::Options,
     }
 }
 
 fn visible_window_rects(dock: &DockLayout) -> Vec<ScreenRect> {
-    let mut rects = Vec::with_capacity(4);
+    let mut rects = Vec::with_capacity(DockWindowId::COUNT);
     for id in DockWindowId::ALL {
         let st = dock.window(id);
         if st.visible {
@@ -2279,6 +2343,7 @@ fn draw_modern_vis_in_place(surf: &mut BgraSurface, state: &ClassicRenderState, 
                 prev_y = y;
             }
         }
+        ClassicVisMode::Off => {}
     }
 }
 
@@ -2481,7 +2546,7 @@ mod tests {
             NativeWinampSession::new(WszSkin::default_clean_room(), SessionConfig::default());
         session.mount(&mut host).expect("mount");
 
-        assert_eq!(host.created.len(), 4);
+        assert_eq!(host.created.len(), 5);
         assert_eq!(host.presents.len(), 3);
         assert!(host.last_title.contains("100%"));
         assert!(host.last_title.contains("Ghost"));

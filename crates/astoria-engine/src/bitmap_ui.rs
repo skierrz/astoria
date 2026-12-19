@@ -1103,6 +1103,7 @@ fn draw_modern_visualizer(
                 prev_y = y;
             }
         }
+        ClassicVisMode::Off => {}
     }
     surf.mark_dirty(DirtyRect::new(vx as u32, vy as u32, vw as u32, vh as u32));
 }

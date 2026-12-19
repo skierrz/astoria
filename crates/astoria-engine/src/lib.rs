@@ -23,8 +23,8 @@ pub use bitmap_ui::{
     ContextMenuItem, UiColors, FONT_5X7, GLYPH_5X7_ADVANCE, GLYPH_5X7_H, GLYPH_5X7_W,
 };
 pub use controller::{
-    run_native_app, EngineAction, EngineContext, EngineRenderSnapshot, NativeAppController,
-    NativeAppDriver,
+    run_native_app, run_native_app_with_options, EngineAction, EngineContext, EngineRenderSnapshot,
+    NativeAppController, NativeAppDriver,
 };
 pub use dialog::{DialogButton, DialogHit, DialogItem, DialogLayout, DialogSpec};
 pub use dock::{

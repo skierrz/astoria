@@ -68,6 +68,7 @@ pub enum KeyCode {
     End,
     PageUp,
     PageDown,
+    Alt,
     F(u8),
     Char(char),
     Unknown(u32),
@@ -77,6 +78,13 @@ pub enum KeyCode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
     MouseDown {
+        window: DockWindowId,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
+    MouseDoubleClick {
         window: DockWindowId,
         x: i32,
         y: i32,

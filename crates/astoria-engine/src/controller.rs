@@ -9,12 +9,13 @@
 use std::path::PathBuf;
 
 use astoria_wsz::{
-    playlist_visible_rows_for, snap_pl_height, snap_pl_width, ClassicHit, ClassicPlTab,
-    ClassicPlayState, ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow,
-    ClassicVisMode, SkinUiPalette, WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_MAX_HEIGHT,
-    LYRICS_MIN_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y,
-    PL_MAX_HEIGHT, PL_MAX_WIDTH, PL_MIN_HEIGHT, PL_MIN_WIDTH, PL_TILE_H, SHADE_HEIGHT, VIS_HEIGHT,
-    VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
+    playlist_visible_rows_for, snap_options_height, snap_options_width, snap_pl_height,
+    snap_pl_width, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState,
+    ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, SkinUiPalette,
+    WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, MAIN_HEIGHT,
+    MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, OPTIONS_MAX_HEIGHT, OPTIONS_MAX_WIDTH,
+    OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH, PL_MAX_HEIGHT, PL_MAX_WIDTH, PL_MIN_HEIGHT,
+    PL_MIN_WIDTH, PL_TILE_H, SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
 };
 
 use crate::bitmap_ui::{
@@ -50,6 +51,8 @@ pub enum EngineAction {
     ToggleVis,
     ToggleTimeMode,
     SetMono(bool),
+    ClutterOptions,
+    ClutterAlwaysOnTop,
     ClutterInfo,
     ClutterDoubleSize,
     MainMenu,
@@ -61,6 +64,10 @@ pub enum EngineAction {
     ToggleLyrics,
     ToggleLyricsShade,
     CloseLyrics,
+    ToggleOptions,
+    ToggleOptionsShade,
+    ToggleOptionsExpand,
+    CloseOptions,
     LyricsScroll(i32),
     LyricsLineClick(usize),
     MinimizeWindow,
@@ -80,6 +87,7 @@ pub enum EngineAction {
 
     // Playlist, Classic nav & inline search
     PlaylistRowClick(usize),
+    PlaylistRowDoubleClick(usize),
     PlaylistRowRightClick {
         index: usize,
         screen_pos: (i32, i32),
@@ -93,6 +101,7 @@ pub enum EngineAction {
     PlSearchBackspace,
     PlSearchPaste(String),
     PlSearchSubmitted,
+    PlSearchClear,
     PlAdd,
     PlRem,
     PlSel,
@@ -100,6 +109,8 @@ pub enum EngineAction {
     PlListOpts,
     WindowRightClick {
         window: DockWindowId,
+        local_pos: (f32, f32),
+        hit: Option<ClassicHit>,
         screen_pos: (i32, i32),
     },
 
@@ -145,6 +156,10 @@ pub enum EngineAction {
         width: u32,
         height: u32,
     },
+    OptionsSizeChanged {
+        width: u32,
+        height: u32,
+    },
     AlwaysOnTopChanged(bool),
     ScaleQualityChanged(ScaleQuality),
     MoveResizeModeChanged(MoveResizeMode),
@@ -172,6 +187,7 @@ pub struct EngineRenderSnapshot {
     pub window_title: String,
     pub active_popup: Option<DialogSpec>,
     pub popup_anchor: Option<ScreenRect>,
+    pub options_content: Option<DialogSpec>,
     pub dock_dirty_sync: bool,
     pub sync_dock_layout: Option<DockLayout>,
 }
@@ -187,6 +203,7 @@ impl Default for EngineRenderSnapshot {
             window_title: "Astoria".to_string(),
             active_popup: None,
             popup_anchor: None,
+            options_content: None,
             dock_dirty_sync: false,
             sync_dock_layout: None,
         }
@@ -215,20 +232,24 @@ struct PendingEngineOps {
     new_pl_height: Option<u32>,
     new_pl_size: Option<(u32, u32)>,
     new_lyrics_size: Option<(u32, u32)>,
+    new_options_size: Option<(u32, u32)>,
+    toggle_options_expand: bool,
     new_scale_quality: Option<ScaleQuality>,
     new_move_mode: Option<MoveResizeMode>,
     new_modern_mode: Option<bool>,
     new_eq_visible: Option<bool>,
     new_pl_visible: Option<bool>,
     new_lyrics_visible: Option<bool>,
+    new_options_visible: Option<bool>,
     new_shade_mode: Option<bool>,
     new_eq_shaded: Option<bool>,
     new_pl_shaded: Option<bool>,
     new_lyrics_shaded: Option<bool>,
+    new_options_shaded: Option<bool>,
     new_always_on_top: Option<bool>,
     new_dock_layout: Option<DockLayout>,
     minimize_main: bool,
-    repaint: [bool; 4],
+    repaint: [bool; DockWindowId::COUNT],
     repaint_popup: bool,
 }
 
@@ -341,6 +362,17 @@ impl<'a> EngineContext<'a> {
         ));
     }
 
+    pub fn set_options_size(&mut self, width: u32, height: u32) {
+        self.ops.new_options_size = Some((
+            snap_options_width(width),
+            snap_options_height(height),
+        ));
+    }
+
+    pub fn toggle_options_expanded(&mut self) {
+        self.ops.toggle_options_expand = true;
+    }
+
     pub fn set_scale_quality(&mut self, quality: ScaleQuality) {
         self.ops.new_scale_quality = Some(quality);
     }
@@ -365,6 +397,10 @@ impl<'a> EngineContext<'a> {
         self.ops.new_lyrics_visible = Some(visible);
     }
 
+    pub fn set_options_visible(&mut self, visible: bool) {
+        self.ops.new_options_visible = Some(visible);
+    }
+
     pub fn set_shade_mode(&mut self, shaded: bool) {
         self.ops.new_shade_mode = Some(shaded);
     }
@@ -379,6 +415,10 @@ impl<'a> EngineContext<'a> {
 
     pub fn set_lyrics_shaded(&mut self, shaded: bool) {
         self.ops.new_lyrics_shaded = Some(shaded);
+    }
+
+    pub fn set_options_shaded(&mut self, shaded: bool) {
+        self.ops.new_options_shaded = Some(shaded);
     }
 
     pub fn set_always_on_top(&mut self, on_top: bool) {
@@ -398,11 +438,15 @@ impl<'a> EngineContext<'a> {
     }
 
     pub fn request_repaint_all(&mut self) {
-        self.ops.repaint = [true; 4];
+        self.ops.repaint = [true; DockWindowId::COUNT];
     }
 
     pub fn request_popup_repaint(&mut self) {
         self.ops.repaint_popup = true;
+    }
+
+    pub fn request_options_repaint(&mut self) {
+        self.ops.repaint[DockWindowId::Options.index()] = true;
     }
 }
 
@@ -438,6 +482,7 @@ enum ActiveDrag {
         start_cursor: (i32, i32),
         initial_layout: DockLayout,
         last_preview: Vec<(DockWindowId, ScreenRect)>,
+        detach_cluster: bool,
     },
     ResizeScale {
         source_win: DockWindowId,
@@ -467,6 +512,14 @@ enum ActiveDrag {
         pending_w: u32,
         pending_h: u32,
     },
+    ResizeOptionsCorner {
+        start_cursor: (i32, i32),
+        start_w: u32,
+        start_h: u32,
+        initial_layout: DockLayout,
+        pending_w: u32,
+        pending_h: u32,
+    },
     SliderDrag {
         window: DockWindowId,
         target: SliderTarget,
@@ -484,6 +537,7 @@ struct MainVisualKey {
     duration_secs: u32,
     time_remaining: bool,
     window_active: bool,
+    always_on_top: bool,
     pressed: Option<ClassicHit>,
     track_marquee: String,
     bitrate_kbps: u32,
@@ -538,11 +592,14 @@ struct PlVisualKey {
     duration_secs: u32,
     time_remaining: bool,
     playlist_scroll: usize,
+    playlist_selected: Option<usize>,
     pl_nav_enabled: bool,
+    pl_has_radio: bool,
     pl_active_tab: ClassicPlTab,
     pl_breadcrumb: Option<String>,
     pl_search_text: String,
     pl_search_focused: bool,
+    pl_status_flash: Option<String>,
     rows: Vec<PlRowKey>,
 }
 
@@ -558,6 +615,16 @@ struct LyricsVisualKey {
     lyrics_active_line: Option<usize>,
     lyrics_scroll: usize,
     lyrics_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct OptionsVisualKey {
+    window_active: bool,
+    pressed: Option<ClassicHit>,
+    options_width: u32,
+    options_height: u32,
+    options_shaded: bool,
+    content: Option<DialogSpec>,
 }
 
 /// Reusable pure-Rust runtime bridging any `SessionHost` (`Win32Host` or headless mock)
@@ -578,16 +645,23 @@ pub struct NativeAppDriver<C: NativeAppController> {
     eq_surf: BgraSurface,
     pl_surf: BgraSurface,
     lyrics_surf: BgraSurface,
+    options_surf: BgraSurface,
+    options_spec: Option<DialogSpec>,
+    options_layout: Option<DialogLayout>,
+    options_hovered_id: Option<String>,
+    options_pressed_id: Option<String>,
     popup_surf: BgraSurface,
     popup_layout: Option<DialogLayout>,
     popup_rect: Option<ScreenRect>,
     popup_last_anchor: Option<ScreenRect>,
     popup_hovered_id: Option<String>,
+    popup_pressed_id: Option<String>,
     popup_dragged_by_user: bool,
+    swallow_next_dock_left_up: bool,
 
     active_drag: Option<ActiveDrag>,
     pressed_window: Option<DockWindowId>,
-    window_focus: [bool; 4],
+    window_focus: [bool; DockWindowId::COUNT],
     last_click_screen_pos: (i32, i32),
     hover_win: Option<DockWindowId>,
     hover_hit: Option<ClassicHit>,
@@ -604,6 +678,7 @@ pub struct NativeAppDriver<C: NativeAppController> {
     last_eq_key: Option<EqVisualKey>,
     last_pl_key: Option<PlVisualKey>,
     last_lyrics_key: Option<LyricsVisualKey>,
+    last_options_key: Option<OptionsVisualKey>,
     wake_handle: HostWakeHandle,
     monitors_cache: Vec<ScreenRect>,
 }
@@ -629,6 +704,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         let lyr_h = initial_dock
             .lyrics_height
             .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT);
+        let opt_w = snap_options_width(initial_dock.options_width);
+        let opt_h = snap_options_height(initial_dock.options_height);
         let mut render_state = ClassicRenderState::default();
         render_state.pl_width = pl_w;
         render_state.pl_height = pl_h;
@@ -641,6 +718,10 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         render_state.lyrics_shaded = initial_dock.lyrics.shaded;
         render_state.lyrics_width = lyr_w;
         render_state.lyrics_height = lyr_h;
+        render_state.show_options = initial_dock.options.visible;
+        render_state.options_shaded = initial_dock.options.shaded;
+        render_state.options_width = opt_w;
+        render_state.options_height = opt_h;
 
         Self {
             skin: initial_skin,
@@ -657,15 +738,22 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             eq_surf: BgraSurface::new(WINAMP_WIDTH, EQ_HEIGHT),
             pl_surf: BgraSurface::new(pl_w, pl_h),
             lyrics_surf: BgraSurface::new(lyr_w, lyr_h),
+            options_surf: BgraSurface::new(opt_w, opt_h),
+            options_spec: None,
+            options_layout: None,
+            options_hovered_id: None,
+            options_pressed_id: None,
             popup_surf: BgraSurface::new(0, 0),
             popup_layout: None,
             popup_rect: None,
             popup_last_anchor: None,
             popup_hovered_id: None,
+            popup_pressed_id: None,
             popup_dragged_by_user: false,
+            swallow_next_dock_left_up: false,
             active_drag: None,
             pressed_window: None,
-            window_focus: [true, false, false, false],
+            window_focus: [true, false, false, false, false],
             last_click_screen_pos: (0, 0),
             hover_win: None,
             hover_hit: None,
@@ -681,20 +769,33 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             last_eq_key: None,
             last_pl_key: None,
             last_lyrics_key: None,
+            last_options_key: None,
             wake_handle: HostWakeHandle::noop(),
             monitors_cache: Vec::new(),
         }
+    }
+
+    pub fn with_always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
+        self.render_state.always_on_top = always_on_top;
+        self
     }
 
     pub fn is_popup_visible(&self) -> bool {
         self.popup_layout.is_some()
     }
 
+    pub fn is_transient_popup_open(&self) -> bool {
+        self.popup_layout
+            .as_ref()
+            .is_some_and(|l| l.spec().transient)
+    }
+
     pub fn active_popup_rect(&self) -> Option<ScreenRect> {
         self.popup_rect
     }
 
-    /// Realizes the 3 native windows, invokes `controller.on_ready`, and paints the initial frame.
+    /// Realizes all five native windows, invokes `controller.on_ready`, and paints the initial frame.
     pub fn mount<H: SessionHost>(&mut self, host: &mut H) -> Result<(), HostError> {
         self.monitors_cache = host.monitor_work_areas();
         self.dock.ensure_on_screen(&self.monitors_cache);
@@ -724,6 +825,12 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 visible: self.dock.lyrics.visible,
                 always_on_top: self.always_on_top,
             },
+            WindowCreateConfig {
+                id: DockWindowId::Options,
+                rect: self.dock.options.rect,
+                visible: self.dock.options.visible,
+                always_on_top: self.always_on_top,
+            },
         ];
         host.create_windows(&configs)?;
 
@@ -738,7 +845,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.controller.on_ready(host.main_hwnd(), self.wake_handle.clone());
 
         self.apply_all_regions(host)?;
-        self.sync_from_snapshot(host, [true; 4], true)?;
+        self.sync_from_snapshot(host, [true; DockWindowId::COUNT], true)?;
         self.update_tick_cadence(host);
         Ok(())
     }
@@ -751,10 +858,22 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 x,
                 y,
                 button,
-                ..
-            } => self.on_dock_mouse_down(host, window, x, y, button),
-            HostEvent::MouseMove { window, x, y, .. } => {
-                self.on_dock_mouse_move(host, window, x, y);
+                modifiers,
+            } => self.on_dock_mouse_down(host, window, x, y, button, modifiers),
+            HostEvent::MouseDoubleClick {
+                window,
+                x,
+                y,
+                button,
+                modifiers,
+            } => self.on_dock_mouse_double_click(host, window, x, y, button, modifiers),
+            HostEvent::MouseMove {
+                window,
+                x,
+                y,
+                modifiers,
+            } => {
+                self.on_dock_mouse_move(host, window, x, y, modifiers);
                 ControlFlow::Continue
             }
             HostEvent::MouseUp {
@@ -768,14 +887,24 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 if self.hover_win == Some(window) {
                     self.dismiss_hover_tooltip(host);
                 }
+                if window == DockWindowId::Options
+                    && (self.options_hovered_id.take().is_some()
+                        || self.options_pressed_id.take().is_some())
+                {
+                    let _ = self.repaint_window(host, DockWindowId::Options);
+                }
                 if self.active_drag.is_none() {
                     self.clear_pressed_on(host, window);
                 }
                 ControlFlow::Continue
             }
             HostEvent::MouseWheel {
-                window, delta_y, ..
-            } => self.on_dock_mouse_wheel(host, window, delta_y),
+                window,
+                x,
+                y,
+                delta_y,
+                ..
+            } => self.on_dock_mouse_wheel(host, window, x, y, delta_y),
             HostEvent::KeyDown {
                 window,
                 key,
@@ -829,6 +958,10 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     self.set_lyrics_visible(host, false);
                     self.dispatch_action(host, EngineAction::CloseLyrics)
                 }
+                DockWindowId::Options => {
+                    self.set_options_visible(host, false);
+                    self.dispatch_action(host, EngineAction::CloseOptions)
+                }
             },
             HostEvent::WindowCommand(cmd) => {
                 self.dispatch_action(host, EngineAction::WindowCommand(cmd))
@@ -852,7 +985,9 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 self.on_popup_mouse_wheel(host, x, y, delta_y)
             }
             HostEvent::PopupMouseLeave => {
-                if self.popup_hovered_id.take().is_some() {
+                if self.popup_hovered_id.take().is_some()
+                    || self.popup_pressed_id.take().is_some()
+                {
                     self.repaint_popup_in_place(host);
                 }
                 ControlFlow::Continue
@@ -864,6 +999,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 if matches!(self.active_drag, Some(ActiveDrag::PopupMove { .. })) {
                     self.cancel_active_drag(host);
                 }
+                self.popup_pressed_id = None;
                 let is_transient = self
                     .popup_layout
                     .as_ref()
@@ -963,7 +1099,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         let _ = self.apply_pending_ops(host, ops);
 
         // 3. Visualizer 60fps L1-cache dirty-rect fast path (24, 43, 76, 16).
-        let vis_active = self.is_playing || self.has_nonzero_vis_energy();
+        let vis_active = self.render_state.vis_mode != ClassicVisMode::Off
+            && (self.is_playing || self.has_nonzero_vis_energy());
         if vis_active && !self.render_state.shade_mode && self.dock.main.visible {
             self.present_vis_only(host);
         }
@@ -1001,7 +1138,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.ui_colors = UiColors::from_wsz(&self.palette);
             self.clear_tooltip_state();
             self.apply_all_regions(host)?;
-            force_repaint = [true; 4];
+            force_repaint = [true; DockWindowId::COUNT];
             force_popup = true;
         }
         if let Some(modern) = ops.new_modern_mode {
@@ -1014,14 +1151,14 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 };
                 self.clear_tooltip_state();
                 self.apply_all_regions(host)?;
-                force_repaint = [true; 4];
+                force_repaint = [true; DockWindowId::COUNT];
                 force_popup = true;
             }
         }
         if let Some(q) = ops.new_scale_quality {
             if self.scale_quality != q {
                 self.scale_quality = q;
-                force_repaint = [true; 4];
+                force_repaint = [true; DockWindowId::COUNT];
                 force_popup = true;
             }
         }
@@ -1031,7 +1168,9 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         if let Some(on_top) = ops.new_always_on_top {
             if self.always_on_top != on_top {
                 self.always_on_top = on_top;
+                self.render_state.always_on_top = on_top;
                 host.set_always_on_top(on_top);
+                force_repaint[DockWindowId::Main.index()] = true;
             }
         }
         if let Some(layout) = ops.new_dock_layout {
@@ -1039,7 +1178,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.dock.ensure_on_screen(&self.monitors_cache);
             self.sync_all_window_bounds(host)?;
             self.apply_all_regions(host)?;
-            force_repaint = [true; 4];
+            force_repaint = [true; DockWindowId::COUNT];
         }
         if let Some(scale) = ops.new_scale {
             let dpi = host.dpi_scale_for(DockWindowId::Main);
@@ -1048,7 +1187,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.clear_tooltip_state();
             self.sync_all_window_bounds(host)?;
             self.apply_all_regions(host)?;
-            force_repaint = [true; 4];
+            force_repaint = [true; DockWindowId::COUNT];
             force_popup = true;
         }
         if let Some(pl_h) = ops.new_pl_height {
@@ -1074,6 +1213,23 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.sync_all_window_bounds(host)?;
             force_repaint[DockWindowId::Lyrics.index()] = true;
         }
+        if let Some((ow, oh)) = ops.new_options_size {
+            let dpi = host.dpi_scale_for(DockWindowId::Options);
+            self.dock.apply_options_size(ow, oh, dpi);
+            self.render_state.options_width = self.dock.options_width;
+            self.render_state.options_height = self.dock.options_height;
+            self.sync_all_window_bounds(host)?;
+            force_repaint[DockWindowId::Options.index()] = true;
+        }
+        if ops.toggle_options_expand {
+            let dpi = host.dpi_scale_for(DockWindowId::Options);
+            self.dock.toggle_options_expanded(dpi);
+            self.dock.ensure_on_screen(&self.monitors_cache);
+            self.render_state.options_width = self.dock.options_width;
+            self.render_state.options_height = self.dock.options_height;
+            self.sync_all_window_bounds(host)?;
+            force_repaint[DockWindowId::Options.index()] = true;
+        }
         if let Some(eq_vis) = ops.new_eq_visible {
             self.set_eq_visible(host, eq_vis);
             force_repaint[DockWindowId::Main.index()] = true;
@@ -1092,6 +1248,12 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.set_lyrics_visible(host, lyr_vis);
             if lyr_vis {
                 force_repaint[DockWindowId::Lyrics.index()] = true;
+            }
+        }
+        if let Some(opt_vis) = ops.new_options_visible {
+            self.set_options_visible(host, opt_vis);
+            if opt_vis {
+                force_repaint[DockWindowId::Options.index()] = true;
             }
         }
         if let Some(shaded) = ops.new_shade_mode {
@@ -1136,6 +1298,16 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 force_repaint[DockWindowId::Lyrics.index()] = true;
             }
         }
+        if let Some(shaded) = ops.new_options_shaded {
+            if self.dock.options.shaded != shaded {
+                let dpi = host.dpi_scale_for(DockWindowId::Options);
+                self.dock.set_window_shaded(DockWindowId::Options, shaded, dpi);
+                self.render_state.options_shaded = shaded;
+                self.clear_tooltip_state();
+                self.sync_all_window_bounds(host)?;
+                force_repaint[DockWindowId::Options.index()] = true;
+            }
+        }
         if ops.minimize_main {
             host.minimize_window(DockWindowId::Main);
         }
@@ -1146,7 +1318,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     fn sync_from_snapshot<H: SessionHost>(
         &mut self,
         host: &mut H,
-        mut force_repaint: [bool; 4],
+        mut force_repaint: [bool; DockWindowId::COUNT],
         force_popup: bool,
     ) -> Result<(), HostError> {
         let snap = self.controller.snapshot().clone();
@@ -1157,7 +1329,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 self.dock.ensure_on_screen(&self.monitors_cache);
                 self.sync_all_window_bounds(host)?;
                 self.apply_all_regions(host)?;
-                force_repaint = [true; 4];
+                force_repaint = [true; DockWindowId::COUNT];
             }
         }
 
@@ -1176,6 +1348,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.render_state.marquee_offset = saved_marquee_off;
         self.render_state.pressed = saved_pressed;
         self.render_state.window_active = saved_active;
+        self.render_state.always_on_top = self.always_on_top;
         self.render_state.pl_width = self.dock.pl_width;
         self.render_state.pl_height = self.dock.pl_height;
         self.render_state.show_eq = self.dock.eq.visible;
@@ -1187,10 +1360,15 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.render_state.lyrics_shaded = self.dock.lyrics.shaded;
         self.render_state.lyrics_width = self.dock.lyrics_width;
         self.render_state.lyrics_height = self.dock.lyrics_height;
+        self.render_state.show_options = self.dock.options.visible;
+        self.render_state.options_shaded = self.dock.options.shaded;
+        self.render_state.options_width = self.dock.options_width;
+        self.render_state.options_height = self.dock.options_height;
         self.render_state.spectrum_bars = snap.spectrum_bars;
         self.render_state.spectrum_peaks = snap.spectrum_peaks;
         self.render_state.oscilloscope = snap.oscilloscope;
         self.is_playing = snap.is_playing;
+        self.options_spec = snap.options_content.clone();
 
         if !snap.window_title.is_empty() && snap.window_title != self.last_window_title {
             self.last_window_title = snap.window_title.clone();
@@ -1225,6 +1403,14 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.repaint_window(host, DockWindowId::Lyrics)?;
         }
 
+        let opt_key = options_visual_key(&self.render_state, &self.options_spec);
+        if force_repaint[DockWindowId::Options.index()]
+            || self.last_options_key.as_ref() != Some(&opt_key)
+        {
+            self.last_options_key = Some(opt_key);
+            self.repaint_window(host, DockWindowId::Options)?;
+        }
+
         self.sync_popup(host, snap.active_popup, snap.popup_anchor, force_popup)?;
         Ok(())
     }
@@ -1238,11 +1424,13 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     ) -> Result<(), HostError> {
         let Some(spec) = active_popup else {
             if self.popup_layout.is_some() {
+                host.set_popup_transient(false);
                 host.hide_popup();
                 self.popup_layout = None;
                 self.popup_rect = None;
                 self.popup_last_anchor = None;
                 self.popup_hovered_id = None;
+                self.popup_pressed_id = None;
                 self.popup_dragged_by_user = false;
                 // Release 1x popup scratch pixels so idle memory drops cleanly to 0 MB.
                 self.popup_surf = BgraSurface::new(0, 0);
@@ -1261,6 +1449,10 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             return Ok(());
         }
 
+        let is_transient = spec.transient;
+        if spec_changed {
+            self.popup_pressed_id = None;
+        }
         let layout = DialogLayout::compute(&spec);
         let dpi = host.dpi_scale_for(DockWindowId::Main);
         let phys_w = scaled_dim(layout.width(), self.dock.scale_percent, dpi);
@@ -1283,11 +1475,12 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             )
         };
 
-        layout.render_dialog(
+        layout.render_dialog_with_pressed(
             &self.skin,
             !self.modern_mode,
             &self.ui_colors,
             self.popup_hovered_id.as_deref(),
+            self.popup_pressed_id.as_deref(),
             &mut self.popup_surf,
         );
 
@@ -1295,6 +1488,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.popup_layout = Some(layout);
         self.popup_rect = Some(next_rect);
         self.popup_last_anchor = popup_anchor;
+        host.set_popup_transient(is_transient);
 
         if opening || rect_changed {
             host.show_popup(next_rect, &self.popup_surf, self.scale_quality)?;
@@ -1308,11 +1502,12 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         let Some(ref layout) = self.popup_layout else {
             return;
         };
-        layout.render_dialog(
+        layout.render_dialog_with_pressed(
             &self.skin,
             !self.modern_mode,
             &self.ui_colors,
             self.popup_hovered_id.as_deref(),
+            self.popup_pressed_id.as_deref(),
             &mut self.popup_surf,
         );
         let _ =
@@ -1358,6 +1553,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             return ControlFlow::Continue;
         }
 
+        let is_transient = layout.spec().transient;
         let hit = layout.hit_test(lx, ly);
         match hit {
             Some(DialogHit::Close) => self.dispatch_action(host, EngineAction::DialogDismissed),
@@ -1375,7 +1571,15 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 ControlFlow::Continue
             }
             Some(DialogHit::Action(id)) => {
-                self.dispatch_action(host, EngineAction::DialogAction(id))
+                if is_transient {
+                    // Native Windows context menu: record pressed item on mouse-down and
+                    // activate on mouse-up if released over the same item (drag off cancels).
+                    self.popup_pressed_id = Some(id);
+                    self.repaint_popup_in_place(host);
+                    ControlFlow::Continue
+                } else {
+                    self.dispatch_action(host, EngineAction::DialogAction(id))
+                }
             }
             Some(DialogHit::FocusInput(id)) => {
                 host.focus_popup();
@@ -1389,7 +1593,10 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     ControlFlow::Continue
                 }
             }
-            Some(DialogHit::RightClickRow(_)) | None => ControlFlow::Continue,
+            Some(DialogHit::RightClickRow(_)) | None => {
+                self.popup_pressed_id = None;
+                ControlFlow::Continue
+            }
         }
     }
 
@@ -1429,14 +1636,25 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     fn on_popup_mouse_up<H: SessionHost>(
         &mut self,
         host: &mut H,
-        _x: i32,
-        _y: i32,
+        x: i32,
+        y: i32,
         button: MouseButton,
     ) -> ControlFlow {
-        if button == MouseButton::Left
-            && matches!(self.active_drag, Some(ActiveDrag::PopupMove { .. }))
-        {
+        if button != MouseButton::Left {
+            return ControlFlow::Continue;
+        }
+        if matches!(self.active_drag, Some(ActiveDrag::PopupMove { .. })) {
             return self.finish_drag_on_button_release(host);
+        }
+        if let Some(pressed_id) = self.popup_pressed_id.take() {
+            let released_match = self
+                .popup_client_to_logical(x, y)
+                .and_then(|(lx, ly)| self.popup_layout.as_ref().and_then(|l| l.hit_test(lx, ly)))
+                .is_some_and(|h| matches!(h, DialogHit::Action(ref id) if *id == pressed_id));
+            if released_match {
+                return self.dispatch_action(host, EngineAction::DialogAction(pressed_id));
+            }
+            self.repaint_popup_in_place(host);
         }
         ControlFlow::Continue
     }
@@ -1460,6 +1678,57 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.dispatch_action(host, EngineAction::DialogScroll { id: sr_id, delta })
     }
 
+    fn on_dock_mouse_double_click<H: SessionHost>(
+        &mut self,
+        host: &mut H,
+        window: DockWindowId,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) -> ControlFlow {
+        if self.is_transient_popup_open() {
+            self.swallow_next_dock_left_up = true;
+            return self.dispatch_action(host, EngineAction::DialogDismissed);
+        }
+        if button == MouseButton::Left {
+            let (lx, ly) = self.client_to_logical(window, x, y);
+            let kind = dock_to_wsz_kind(window);
+            let hit_opt = self
+                .skin
+                .hit_test_window_with_rect(kind, &self.render_state, lx, ly);
+            let titlebar_h = match window {
+                DockWindowId::Main | DockWindowId::Eq => 14.0,
+                DockWindowId::Playlist | DockWindowId::Lyrics | DockWindowId::Options => {
+                    if self.dock.window(window).shaded {
+                        14.0
+                    } else {
+                        20.0
+                    }
+                }
+            };
+            if ly >= 0.0
+                && ly < titlebar_h
+                && matches!(hit_opt, Some((ClassicHit::DragWindow, _)))
+            {
+                let shade_hit = match window {
+                    DockWindowId::Main => ClassicHit::ToggleShade,
+                    DockWindowId::Eq => ClassicHit::ToggleEqShade,
+                    DockWindowId::Playlist => ClassicHit::TogglePlShade,
+                    DockWindowId::Lyrics => ClassicHit::ToggleLyricsShade,
+                    DockWindowId::Options => ClassicHit::ToggleOptionsShade,
+                };
+                return self.execute_classic_click(host, shade_hit);
+            }
+            if window == DockWindowId::Playlist {
+                if let Some((ClassicHit::PlaylistRow(idx), _)) = hit_opt {
+                    return self.dispatch_action(host, EngineAction::PlaylistRowDoubleClick(idx));
+                }
+            }
+        }
+        self.on_dock_mouse_down(host, window, x, y, button, modifiers)
+    }
+
     fn on_dock_mouse_down<H: SessionHost>(
         &mut self,
         host: &mut H,
@@ -1467,8 +1736,27 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         x: i32,
         y: i32,
         button: MouseButton,
+        modifiers: Modifiers,
     ) -> ControlFlow {
         self.dismiss_hover_tooltip(host);
+
+        // Native Windows click-swallow when a transient context menu is open:
+        // - Left/Middle click outside dismisses the menu AND swallows the click completely
+        //   (so clicking O / LIST OPTS / ADD closes instead of re-opening).
+        // - Right click outside dismisses the old menu and immediately opens the new
+        //   context-aware menu at the new click coordinates.
+        if self.is_transient_popup_open() {
+            let flow = self.dispatch_action(host, EngineAction::DialogDismissed);
+            if flow == ControlFlow::Exit {
+                return ControlFlow::Exit;
+            }
+            if button != MouseButton::Right {
+                self.swallow_next_dock_left_up = true;
+                return ControlFlow::Continue;
+            }
+        } else if button == MouseButton::Left {
+            self.swallow_next_dock_left_up = false;
+        }
 
         let (lx, ly) = self.client_to_logical(window, x, y);
         let kind = dock_to_wsz_kind(window);
@@ -1492,6 +1780,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 host,
                 EngineAction::WindowRightClick {
                     window,
+                    local_pos: (lx, ly),
+                    hit: hit_opt.map(|(h, _)| h),
                     screen_pos: screen_pt,
                 },
             );
@@ -1501,32 +1791,63 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             return ControlFlow::Continue;
         }
 
+        // Route interior widget hits inside the 5th dockable Options window.
+        if window == DockWindowId::Options && !self.render_state.options_shaded && hit_opt.is_none()
+        {
+            if let Some(opt_hit) = self
+                .options_layout
+                .as_ref()
+                .and_then(|l| l.hit_test(lx.floor() as i32, ly.floor() as i32))
+            {
+                match opt_hit {
+                    DialogHit::Action(id) => {
+                        self.options_pressed_id = Some(id);
+                        let _ = self.repaint_window(host, DockWindowId::Options);
+                        return ControlFlow::Continue;
+                    }
+                    DialogHit::FocusInput(id) => {
+                        return self.dispatch_action(host, EngineAction::DialogInputFocus(id));
+                    }
+                    DialogHit::Scroll(delta) => {
+                        if delta != 0 {
+                            let sr_id = self
+                                .options_layout
+                                .as_ref()
+                                .and_then(|l| {
+                                    l.scroll_region_at(lx.floor() as i32, ly.floor() as i32)
+                                })
+                                .map(str::to_string);
+                            return self.dispatch_action(
+                                host,
+                                EngineAction::DialogScroll { id: sr_id, delta },
+                            );
+                        }
+                        return ControlFlow::Continue;
+                    }
+                    _ => return ControlFlow::Continue,
+                }
+            }
+            return ControlFlow::Continue;
+        }
+
         let Some((hit, _)) = hit_opt else {
             if self.render_state.pl_search_focused {
-                return self.dispatch_action(host, EngineAction::PlSearchFocusChanged(false));
+                let flow = self.dispatch_action(host, EngineAction::PlSearchFocusChanged(false));
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+            }
+            // Authentic Winamp 2.91 Easy Move: dragging empty background pixels on Main moves
+            // Main (and its docked cluster unless Shift is held).
+            if window == DockWindowId::Main {
+                return self.begin_move_window_drag(host, window, screen_pt, modifiers);
             }
             return ControlFlow::Continue;
         };
 
         match hit {
             ClassicHit::DragWindow => {
-                let monitors = host.monitor_work_areas();
-                let preview =
-                    self.dock
-                        .compute_drag_positions(window, 0, 0, &monitors, DEFAULT_SNAP_PX);
-                if self.move_resize_mode == MoveResizeMode::Ghost {
-                    let rects: Vec<ScreenRect> = preview.iter().map(|&(_, r)| r).collect();
-                    let spec = GhostOutlineSpec::new(rects, "MOVE", self.accent_rgb());
-                    let _ = host.show_ghost_outline(&spec);
-                }
-                self.active_drag = Some(ActiveDrag::MoveWindow {
-                    id: window,
-                    start_cursor: screen_pt,
-                    initial_layout: self.dock.clone(),
-                    last_preview: preview,
-                });
-                host.set_capture(window);
-                ControlFlow::Continue
+                self.begin_move_window_drag(host, window, screen_pt, modifiers)
             }
             ClassicHit::ResizeGrip => {
                 let initial_scale = self.dock.scale_percent;
@@ -1609,6 +1930,29 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 host.set_capture(window);
                 ControlFlow::Continue
             }
+            ClassicHit::ResizeOptionsCorner => {
+                let start_w = snap_options_width(self.dock.options_width);
+                let start_h = snap_options_height(self.dock.options_height);
+                if self.move_resize_mode == MoveResizeMode::Ghost {
+                    let rects = visible_window_rects(&self.dock);
+                    let spec = GhostOutlineSpec::new(
+                        rects,
+                        format!("{start_w}x{start_h}"),
+                        self.accent_rgb(),
+                    );
+                    let _ = host.show_ghost_outline(&spec);
+                }
+                self.active_drag = Some(ActiveDrag::ResizeOptionsCorner {
+                    start_cursor: screen_pt,
+                    start_w,
+                    start_h,
+                    initial_layout: self.dock.clone(),
+                    pending_w: start_w,
+                    pending_h: start_h,
+                });
+                host.set_capture(window);
+                ControlFlow::Continue
+            }
             ClassicHit::Volume(v) => {
                 let clamped = v.clamp(0.0, 1.0);
                 self.render_state.pressed = Some(ClassicHit::Volume(clamped));
@@ -1673,32 +2017,71 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         }
     }
 
+    fn begin_move_window_drag<H: SessionHost>(
+        &mut self,
+        host: &mut H,
+        window: DockWindowId,
+        screen_pt: (i32, i32),
+        modifiers: Modifiers,
+    ) -> ControlFlow {
+        let detach_cluster = modifiers.shift && window == DockWindowId::Main;
+        let snap_px = if modifiers.shift { 0 } else { DEFAULT_SNAP_PX };
+        let monitors = host.monitor_work_areas();
+        let preview = self.dock.compute_drag_positions_with_opts(
+            window,
+            0,
+            0,
+            &monitors,
+            snap_px,
+            detach_cluster,
+        );
+        if self.move_resize_mode == MoveResizeMode::Ghost {
+            let rects: Vec<ScreenRect> = preview.iter().map(|&(_, r)| r).collect();
+            let label = if detach_cluster { "DETACH" } else { "MOVE" };
+            let spec = GhostOutlineSpec::new(rects, label, self.accent_rgb());
+            let _ = host.show_ghost_outline(&spec);
+        }
+        self.active_drag = Some(ActiveDrag::MoveWindow {
+            id: window,
+            start_cursor: screen_pt,
+            initial_layout: self.dock.clone(),
+            last_preview: preview,
+            detach_cluster,
+        });
+        host.set_capture(window);
+        ControlFlow::Continue
+    }
+
     fn on_dock_mouse_move<H: SessionHost>(
         &mut self,
         host: &mut H,
         window: DockWindowId,
         x: i32,
         y: i32,
+        modifiers: Modifiers,
     ) {
         if let Some(drag) = self.active_drag.clone() {
             let screen_pt = self.resolve_screen_cursor(host, window, x, y);
-        self.last_click_screen_pos = screen_pt;
+            self.last_click_screen_pos = screen_pt;
             match drag {
                 ActiveDrag::MoveWindow {
                     id,
                     start_cursor,
                     initial_layout,
                     last_preview,
+                    detach_cluster,
                 } => {
                     let raw_dx = screen_pt.0.saturating_sub(start_cursor.0);
                     let raw_dy = screen_pt.1.saturating_sub(start_cursor.1);
+                    let snap_px = if modifiers.shift { 0 } else { DEFAULT_SNAP_PX };
                     let monitors = host.monitor_work_areas();
-                    let moved = initial_layout.compute_drag_positions(
+                    let moved = initial_layout.compute_drag_positions_with_opts(
                         id,
                         raw_dx,
                         raw_dy,
                         &monitors,
-                        DEFAULT_SNAP_PX,
+                        snap_px,
+                        detach_cluster,
                     );
                     if self.move_resize_mode == MoveResizeMode::Ghost {
                         if moved != last_preview {
@@ -1725,6 +2108,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                         start_cursor,
                         initial_layout,
                         last_preview: moved,
+                        detach_cluster,
                     });
                 }
                 ActiveDrag::ResizeScale {
@@ -1929,6 +2313,61 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                         pending_h: new_h,
                     });
                 }
+                ActiveDrag::ResizeOptionsCorner {
+                    start_cursor,
+                    start_w,
+                    start_h,
+                    initial_layout,
+                    pending_w,
+                    pending_h,
+                } => {
+                    let dpi = host.dpi_scale_for(DockWindowId::Options);
+                    let px_per_log =
+                        ((self.dock.scale_percent as f32) / 100.0) * dpi.clamp(0.5, 4.0);
+                    let dx_log = ((screen_pt.0 - start_cursor.0) as f32 / px_per_log.max(0.25))
+                        .round() as i32;
+                    let dy_log = ((screen_pt.1 - start_cursor.1) as f32 / px_per_log.max(0.25))
+                        .round() as i32;
+                    let new_w = snap_options_width(
+                        (start_w as i32 + dx_log)
+                            .clamp(OPTIONS_MIN_WIDTH as i32, OPTIONS_MAX_WIDTH as i32)
+                            as u32,
+                    );
+                    let new_h = snap_options_height(
+                        (start_h as i32 + dy_log)
+                            .clamp(OPTIONS_MIN_HEIGHT as i32, OPTIONS_MAX_HEIGHT as i32)
+                            as u32,
+                    );
+                    if new_w != pending_w || new_h != pending_h {
+                        if self.move_resize_mode == MoveResizeMode::Ghost {
+                            let mut preview = initial_layout.clone();
+                            preview.apply_options_size(new_w, new_h, dpi);
+                            let rects = visible_window_rects(&preview);
+                            let spec = GhostOutlineSpec::new(
+                                rects,
+                                format!("{new_w}x{new_h}"),
+                                self.accent_rgb(),
+                            );
+                            let _ = host.show_ghost_outline(&spec);
+                        } else {
+                            let mut next = initial_layout.clone();
+                            next.apply_options_size(new_w, new_h, dpi);
+                            self.dock = next;
+                            self.render_state.options_width = new_w;
+                            self.render_state.options_height = new_h;
+                            let _ = self.sync_all_window_bounds(host);
+                            let _ = self.repaint_window(host, DockWindowId::Options);
+                        }
+                    }
+                    self.active_drag = Some(ActiveDrag::ResizeOptionsCorner {
+                        start_cursor,
+                        start_w,
+                        start_h,
+                        initial_layout,
+                        pending_w: new_w,
+                        pending_h: new_h,
+                    });
+                }
                 ActiveDrag::SliderDrag {
                     window: s_win,
                     target,
@@ -1968,8 +2407,21 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             return;
         }
 
-        // Hover tracking for 550ms static button-anchored tooltips.
+        // Hover tracking inside embedded Options window widgets.
         let (lx, ly) = self.client_to_logical(window, x, y);
+        if window == DockWindowId::Options && !self.render_state.options_shaded {
+            let next_opt_hover = self
+                .options_layout
+                .as_ref()
+                .and_then(|l| l.hovered_id_at(lx.floor() as i32, ly.floor() as i32))
+                .map(str::to_string);
+            if next_opt_hover != self.options_hovered_id {
+                self.options_hovered_id = next_opt_hover;
+                let _ = self.repaint_window(host, DockWindowId::Options);
+            }
+        }
+
+        // Hover tracking for 550ms static button-anchored tooltips.
         let hit_res = self
             .skin
             .hit_test_window_with_rect(dock_to_wsz_kind(window), &self.render_state, lx, ly);
@@ -2014,9 +2466,29 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         if button != MouseButton::Left {
             return ControlFlow::Continue;
         }
+        if self.swallow_next_dock_left_up {
+            self.swallow_next_dock_left_up = false;
+            return ControlFlow::Continue;
+        }
 
         if self.active_drag.is_some() {
             return self.finish_drag_on_button_release(host);
+        }
+
+        if window == DockWindowId::Options {
+            if let Some(pressed_id) = self.options_pressed_id.take() {
+                let (lx, ly) = self.client_to_logical(window, x, y);
+                let matched = self
+                    .options_layout
+                    .as_ref()
+                    .and_then(|l| l.hit_test(lx.floor() as i32, ly.floor() as i32))
+                    .is_some_and(|h| matches!(h, DialogHit::Action(ref id) if *id == pressed_id));
+                let _ = self.repaint_window(host, DockWindowId::Options);
+                if matched {
+                    return self.dispatch_action(host, EngineAction::DialogAction(pressed_id));
+                }
+                return ControlFlow::Continue;
+            }
         }
 
         let pressed = self.render_state.pressed.take();
@@ -2146,6 +2618,44 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 }
                 EngineAction::CloseLyrics
             }
+            ClassicHit::ToggleOptionsExpand => {
+                let dpi = host.dpi_scale_for(DockWindowId::Options);
+                self.dock.toggle_options_expanded(dpi);
+                self.dock.ensure_on_screen(&self.monitors_cache);
+                self.render_state.options_width = self.dock.options_width;
+                self.render_state.options_height = self.dock.options_height;
+                self.clear_tooltip_state();
+                let _ = self.sync_all_window_bounds(host);
+                let _ = self.repaint_window(host, DockWindowId::Options);
+                let flow = self.dispatch_action(host, EngineAction::DockLayoutChanged(self.dock.clone()));
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+                EngineAction::ToggleOptionsExpand
+            }
+            ClassicHit::ToggleOptionsShade => {
+                let next_shade = !self.dock.options.shaded;
+                let dpi = host.dpi_scale_for(DockWindowId::Options);
+                self.dock
+                    .set_window_shaded(DockWindowId::Options, next_shade, dpi);
+                self.render_state.options_shaded = next_shade;
+                self.clear_tooltip_state();
+                let _ = self.sync_all_window_bounds(host);
+                let _ = self.repaint_window(host, DockWindowId::Options);
+                let flow = self.dispatch_action(host, EngineAction::DockLayoutChanged(self.dock.clone()));
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+                EngineAction::ToggleOptionsShade
+            }
+            ClassicHit::CloseOptions => {
+                self.set_options_visible(host, false);
+                let flow = self.dispatch_action(host, EngineAction::DockLayoutChanged(self.dock.clone()));
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+                EngineAction::CloseOptions
+            }
             ClassicHit::LyricsLine(idx) => EngineAction::LyricsLineClick(idx),
             ClassicHit::LyricsScroll(delta) => EngineAction::LyricsScroll(delta),
             ClassicHit::Prev => EngineAction::Prev,
@@ -2159,6 +2669,19 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             ClassicHit::ToggleVis => EngineAction::ToggleVis,
             ClassicHit::ToggleTimeMode => EngineAction::ToggleTimeMode,
             ClassicHit::SetMono(m) => EngineAction::SetMono(m),
+            ClassicHit::ClutterOptions => EngineAction::ClutterOptions,
+            ClassicHit::ClutterAlwaysOnTop => {
+                let next = !self.always_on_top;
+                self.always_on_top = next;
+                self.render_state.always_on_top = next;
+                host.set_always_on_top(next);
+                let _ = self.repaint_window(host, DockWindowId::Main);
+                let flow = self.dispatch_action(host, EngineAction::AlwaysOnTopChanged(next));
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+                EngineAction::ClutterAlwaysOnTop
+            }
             ClassicHit::ClutterInfo => EngineAction::ClutterInfo,
             ClassicHit::ClutterDoubleSize => {
                 let target = if self.dock.scale_percent == 200 {
@@ -2179,7 +2702,15 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             ClassicHit::PlBreadcrumbBack => EngineAction::PlBreadcrumbBack,
             ClassicHit::PlBreadcrumbPlayAll => EngineAction::PlBreadcrumbPlayAll,
             ClassicHit::PlSearchBox => EngineAction::PlSearchFocusChanged(true),
-            ClassicHit::PlSearchSubmit => EngineAction::PlSearchSubmitted,
+            ClassicHit::PlSearchSubmit => {
+                if self.render_state.pl_active_tab == astoria_wsz::ClassicPlTab::Search
+                    && self.render_state.pl_breadcrumb.is_none()
+                {
+                    EngineAction::PlSearchSubmitted
+                } else {
+                    EngineAction::PlSearchClear
+                }
+            }
             ClassicHit::PlAdd => EngineAction::PlAdd,
             ClassicHit::PlRem => EngineAction::PlRem,
             ClassicHit::PlSel => EngineAction::PlSel,
@@ -2194,6 +2725,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         &mut self,
         host: &mut H,
         window: DockWindowId,
+        x: i32,
+        y: i32,
         delta_y: f32,
     ) -> ControlFlow {
         if delta_y.abs() < f32::EPSILON {
@@ -2216,6 +2749,16 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 let lines = if delta_y > 0.0 { -2 } else { 2 };
                 EngineAction::LyricsScroll(lines)
             }
+            DockWindowId::Options => {
+                let delta = if delta_y > 0.0 { -2 } else { 2 };
+                let (lx, ly) = self.client_to_logical(window, x, y);
+                let sr_id = self
+                    .options_layout
+                    .as_ref()
+                    .and_then(|l| l.scroll_region_at(lx.floor() as i32, ly.floor() as i32))
+                    .map(str::to_string);
+                EngineAction::DialogScroll { id: sr_id, delta }
+            }
         };
         self.dispatch_action(host, action)
     }
@@ -2227,6 +2770,9 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         key: KeyCode,
         modifiers: Modifiers,
     ) -> ControlFlow {
+        if key == KeyCode::Alt && self.is_transient_popup_open() {
+            return self.dispatch_action(host, EngineAction::DialogDismissed);
+        }
         if key == KeyCode::Escape {
             if self.active_drag.is_some() {
                 self.cancel_active_drag(host);
@@ -2240,13 +2786,21 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             }
         }
 
-        // Focused TextInput inside active Popup takes priority for editing keys & Ctrl+V paste.
-        if let Some((input_id, submit_id)) = self
+        // Focused TextInput inside active Popup OR embedded Options window takes priority for
+        // editing keys & Ctrl+V paste.
+        let active_input = self
             .popup_layout
             .as_ref()
             .and_then(|l| l.focused_input())
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-        {
+            .or_else(|| {
+                if self.dock.options.visible && !self.dock.options.shaded {
+                    self.options_layout.as_ref().and_then(|l| l.focused_input())
+                } else {
+                    None
+                }
+            })
+            .map(|(a, b)| (a.to_string(), b.to_string()));
+        if let Some((input_id, submit_id)) = active_input {
             if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('v') {
                 if let Some(text) = host.get_clipboard_text() {
                     return self.dispatch_action(
@@ -2365,12 +2919,19 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         if ch.is_control() {
             return ControlFlow::Continue;
         }
-        if let Some((input_id, _)) = self
+        let active_input = self
             .popup_layout
             .as_ref()
             .and_then(|l| l.focused_input())
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-        {
+            .or_else(|| {
+                if self.dock.options.visible && !self.dock.options.shaded {
+                    self.options_layout.as_ref().and_then(|l| l.focused_input())
+                } else {
+                    None
+                }
+            })
+            .map(|(a, b)| (a.to_string(), b.to_string()));
+        if let Some((input_id, _)) = active_input {
             return self.dispatch_action(host, EngineAction::DialogInputChar { id: input_id, ch });
         }
         if self.render_state.pl_search_focused {
@@ -2497,6 +3058,34 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 }
                 self.dispatch_action(host, EngineAction::DockLayoutChanged(self.dock.clone()))
             }
+            ActiveDrag::ResizeOptionsCorner {
+                initial_layout,
+                pending_w,
+                pending_h,
+                ..
+            } => {
+                if self.move_resize_mode == MoveResizeMode::Ghost {
+                    let dpi = host.dpi_scale_for(DockWindowId::Options);
+                    let mut next = initial_layout;
+                    next.apply_options_size(pending_w, pending_h, dpi);
+                    self.dock = next;
+                    self.render_state.options_width = pending_w;
+                    self.render_state.options_height = pending_h;
+                    let _ = self.sync_all_window_bounds(host);
+                    let _ = self.repaint_window(host, DockWindowId::Options);
+                }
+                let flow = self.dispatch_action(
+                    host,
+                    EngineAction::OptionsSizeChanged {
+                        width: self.dock.options_width,
+                        height: self.dock.options_height,
+                    },
+                );
+                if flow == ControlFlow::Exit {
+                    return ControlFlow::Exit;
+                }
+                self.dispatch_action(host, EngineAction::DockLayoutChanged(self.dock.clone()))
+            }
             ActiveDrag::SliderDrag { window, .. } => {
                 self.render_state.pressed = None;
                 self.pressed_window = None;
@@ -2567,6 +3156,20 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     self.render_state.lyrics_height = start_h;
                     let _ = self.sync_all_window_bounds(host);
                     let _ = self.repaint_window(host, DockWindowId::Lyrics);
+                }
+            }
+            ActiveDrag::ResizeOptionsCorner {
+                initial_layout,
+                start_w,
+                start_h,
+                ..
+            } => {
+                if self.move_resize_mode == MoveResizeMode::FastLive {
+                    self.dock = initial_layout;
+                    self.render_state.options_width = start_w;
+                    self.render_state.options_height = start_h;
+                    let _ = self.sync_all_window_bounds(host);
+                    let _ = self.repaint_window(host, DockWindowId::Options);
                 }
             }
             ActiveDrag::SliderDrag { window, .. } => {
@@ -2646,6 +3249,49 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         }
     }
 
+    fn set_options_visible<H: SessionHost>(&mut self, host: &mut H, visible: bool) {
+        if !visible
+            && (self.hover_win == Some(DockWindowId::Options)
+                || self.tooltip_window == Some(DockWindowId::Options))
+        {
+            self.clear_tooltip_state();
+        }
+        let was_visible = self.dock.options.visible;
+        self.dock.options.visible = visible;
+        self.render_state.show_options = visible;
+        if visible && !was_visible {
+            // Seat cleanly beside Main if hidden off-cluster, then clamp inside monitor work area.
+            let dpi = host.dpi_scale_for(DockWindowId::Options);
+            let (pw, ph) = self.dock.physical_size_for(DockWindowId::Options, dpi);
+            let main_r = self.dock.main.rect;
+            let mon = monitor_for_point(
+                main_r.x.saturating_add(main_r.w / 2),
+                main_r.y.saturating_add(main_r.h / 2),
+                &self.monitors_cache,
+            );
+            let want_x = if let Some(m) = mon {
+                if main_r.right() + pw <= m.right() {
+                    main_r.right()
+                } else if main_r.x - pw >= m.x {
+                    main_r.x - pw
+                } else {
+                    main_r.right()
+                }
+            } else {
+                main_r.right()
+            };
+            self.dock.options.rect = ScreenRect::new(want_x, main_r.y, pw, ph);
+            self.dock.ensure_on_screen(&self.monitors_cache);
+        }
+        let _ = self.sync_all_window_bounds(host);
+        if visible {
+            let _ = self.repaint_window(host, DockWindowId::Options);
+        } else {
+            self.options_hovered_id = None;
+            self.options_pressed_id = None;
+        }
+    }
+
     fn active_drag_window(&self) -> Option<DockWindowId> {
         match self.active_drag {
             Some(ActiveDrag::MoveWindow { id, .. }) => Some(id),
@@ -2654,6 +3300,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 Some(DockWindowId::Playlist)
             }
             Some(ActiveDrag::ResizeLyricsCorner { .. }) => Some(DockWindowId::Lyrics),
+            Some(ActiveDrag::ResizeOptionsCorner { .. }) => Some(DockWindowId::Options),
             Some(ActiveDrag::SliderDrag { window, .. }) => Some(window),
             Some(ActiveDrag::PopupMove { .. }) | None => None,
         }
@@ -2668,7 +3315,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     }
 
     fn update_tick_cadence<H: SessionHost>(&self, host: &mut H) {
-        let vis_running = self.is_playing || self.has_nonzero_vis_energy();
+        let vis_running = self.render_state.vis_mode != ClassicVisMode::Off
+            && (self.is_playing || self.has_nonzero_vis_energy());
         let waiting_tooltip =
             self.active_drag.is_none() && self.hover_hit.is_some() && !self.tooltip_visible;
         let ms = if vis_running || waiting_tooltip {
@@ -2768,6 +3416,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Main | DockWindowId::Eq => WINAMP_WIDTH,
             DockWindowId::Playlist => snap_pl_width(self.dock.pl_width),
             DockWindowId::Lyrics => snap_pl_width(self.dock.lyrics_width),
+            DockWindowId::Options => snap_options_width(self.dock.options_width),
         }
     }
 
@@ -2801,6 +3450,15 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     self.dock
                         .lyrics_height
                         .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT)
+                }
+            }
+            DockWindowId::Options => {
+                if self.render_state.options_shaded {
+                    SHADE_HEIGHT
+                } else {
+                    self.dock
+                        .options_height
+                        .clamp(OPTIONS_MIN_HEIGHT, OPTIONS_MAX_HEIGHT)
                 }
             }
         }
@@ -2856,6 +3514,11 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 self.dock.lyrics.rect,
                 self.dock.lyrics.visible,
             ),
+            (
+                DockWindowId::Options,
+                self.dock.options.rect,
+                self.dock.options.visible,
+            ),
         ];
         host.defer_move_resize(&updates)
     }
@@ -2865,6 +3528,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.apply_region_for(host, DockWindowId::Eq)?;
         self.apply_region_for(host, DockWindowId::Playlist)?;
         self.apply_region_for(host, DockWindowId::Lyrics)?;
+        self.apply_region_for(host, DockWindowId::Options)?;
         Ok(())
     }
 
@@ -2882,6 +3546,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Eq => self.render_state.eq_shaded,
             DockWindowId::Playlist => self.render_state.pl_shaded,
             DockWindowId::Lyrics => self.render_state.lyrics_shaded,
+            DockWindowId::Options => self.render_state.options_shaded,
         };
         if let Some((mask, mw, mh)) = self.skin.region_mask_for(kind, shaded) {
             let r = self.dock.window(window).rect;
@@ -3017,6 +3682,47 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     self.scale_quality,
                 )
             }
+            DockWindowId::Options => {
+                let target_w = self.logical_width_for(DockWindowId::Options);
+                if self.options_surf.width != target_w || self.options_surf.height != target_h {
+                    self.options_surf.resize_clear(target_w, target_h);
+                }
+                let (img, (ix, iy, iw, ih)) = self.skin.render_options_frame(&self.render_state);
+                WszSkin::blit_rgba_to_bgra(
+                    &img,
+                    &mut self.options_surf.pixels,
+                    target_w as usize,
+                );
+                if !self.render_state.options_shaded && iw > 0 && ih > 0 {
+                    if let Some(ref spec) = self.options_spec {
+                        let body = ScreenRect::new(ix, iy, iw, ih);
+                        let layout = DialogLayout::compute_embedded(spec, body);
+                        layout.render_widgets_into(
+                            &self.ui_colors,
+                            self.options_hovered_id.as_deref(),
+                            self.options_pressed_id.as_deref(),
+                            &mut self.options_surf,
+                        );
+                        self.options_layout = Some(layout);
+                    } else {
+                        self.options_layout = None;
+                    }
+                } else {
+                    self.options_layout = None;
+                }
+                self.options_surf.mark_all_dirty();
+                self.stamp_visible_tooltip_on(DockWindowId::Options);
+                let dirty = self
+                    .options_surf
+                    .take_dirty()
+                    .unwrap_or_else(|| self.options_surf.bounds());
+                host.present_surface(
+                    DockWindowId::Options,
+                    &self.options_surf,
+                    dirty,
+                    self.scale_quality,
+                )
+            }
         }
     }
 
@@ -3095,6 +3801,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Eq => &self.eq_surf,
             DockWindowId::Playlist => &self.pl_surf,
             DockWindowId::Lyrics => &self.lyrics_surf,
+            DockWindowId::Options => &self.options_surf,
         }
     }
 
@@ -3104,6 +3811,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Eq => &mut self.eq_surf,
             DockWindowId::Playlist => &mut self.pl_surf,
             DockWindowId::Lyrics => &mut self.lyrics_surf,
+            DockWindowId::Options => &mut self.options_surf,
         }
     }
 }
@@ -3117,6 +3825,27 @@ pub fn run_native_app<C: NativeAppController>(
     initial_modern: bool,
     controller: C,
 ) -> Result<(), HostError> {
+    run_native_app_with_options(
+        initial_skin,
+        initial_dock,
+        initial_scale_quality,
+        initial_move_mode,
+        initial_modern,
+        false,
+        controller,
+    )
+}
+
+/// Runs a complete native Astoria desktop application with explicit initial `always_on_top`.
+pub fn run_native_app_with_options<C: NativeAppController>(
+    initial_skin: WszSkin,
+    initial_dock: DockLayout,
+    initial_scale_quality: ScaleQuality,
+    initial_move_mode: MoveResizeMode,
+    initial_modern: bool,
+    initial_always_on_top: bool,
+    controller: C,
+) -> Result<(), HostError> {
     let mut host = Win32Host::new();
     host.set_default_scale_quality(initial_scale_quality);
     let mut driver = NativeAppDriver::new(
@@ -3126,41 +3855,64 @@ pub fn run_native_app<C: NativeAppController>(
         initial_move_mode,
         initial_modern,
         controller,
-    );
+    )
+    .with_always_on_top(initial_always_on_top);
     driver.mount(&mut host)?;
     host.run_event_loop(|h, ev| driver.handle_event(h, ev))
 }
 
-fn clamp_rect_to_monitors(rect: ScreenRect, monitors: &[ScreenRect]) -> ScreenRect {
-    if monitors.is_empty() {
-        return rect;
-    }
-    let cx = rect.x as i64 + (rect.w as i64) / 2;
-    let cy = rect.y as i64 + (rect.h as i64) / 2;
-    let target = monitors
-        .iter()
-        .copied()
-        .filter(|m| !m.is_empty())
-        .min_by_key(|m| {
-            let mx = cx.clamp(m.x as i64, m.right() as i64);
-            let my = cy.clamp(m.y as i64, m.bottom() as i64);
-            let dx = cx - mx;
-            let dy = cy - my;
-            dx * dx + dy * dy
-        })
-        .unwrap_or(monitors[0]);
+fn point_to_rect_dist_sq(px: i32, py: i32, rect: ScreenRect) -> i64 {
+    let x = px as i64;
+    let y = py as i64;
+    let mx = x.clamp(rect.x as i64, rect.right() as i64);
+    let my = y.clamp(rect.y as i64, rect.bottom() as i64);
+    let dx = x - mx;
+    let dy = y - my;
+    dx * dx + dy * dy
+}
 
-    let x = if rect.w <= target.w {
-        rect.x.clamp(target.x, target.right() - rect.w)
+fn monitor_for_point(px: i32, py: i32, monitors: &[ScreenRect]) -> Option<ScreenRect> {
+    let mut non_empty = monitors.iter().copied().filter(|m| !m.is_empty());
+    let first = non_empty.next()?;
+    if first.contains(px, py) {
+        return Some(first);
+    }
+    let mut best = first;
+    let mut best_dist = point_to_rect_dist_sq(px, py, first);
+    for m in non_empty {
+        if m.contains(px, py) {
+            return Some(m);
+        }
+        let d = point_to_rect_dist_sq(px, py, m);
+        if d < best_dist {
+            best = m;
+            best_dist = d;
+        }
+    }
+    Some(best)
+}
+
+fn clamp_rect_to_monitor(rect: ScreenRect, mon: ScreenRect) -> ScreenRect {
+    let x = if rect.w <= mon.w {
+        rect.x.clamp(mon.x, mon.right() - rect.w)
     } else {
-        target.x
+        mon.x
     };
-    let y = if rect.h <= target.h {
-        rect.y.clamp(target.y, target.bottom() - rect.h)
+    let y = if rect.h <= mon.h {
+        rect.y.clamp(mon.y, mon.bottom() - rect.h)
     } else {
-        target.y
+        mon.y
     };
     ScreenRect::new(x, y, rect.w, rect.h)
+}
+
+fn clamp_rect_to_monitors(rect: ScreenRect, monitors: &[ScreenRect]) -> ScreenRect {
+    let cx = rect.x.saturating_add(rect.w / 2);
+    let cy = rect.y.saturating_add(rect.h / 2);
+    match monitor_for_point(cx, cy, monitors) {
+        Some(target) => clamp_rect_to_monitor(rect, target),
+        None => rect,
+    }
 }
 
 fn compute_popup_screen_rect(
@@ -3170,12 +3922,98 @@ fn compute_popup_screen_rect(
     h: i32,
     monitors: &[ScreenRect],
 ) -> ScreenRect {
-    let desired = match anchor {
-        Some(a) if a.w <= 0 && a.h <= 0 => ScreenRect::new(a.x, a.y, w, h),
-        Some(a) => ScreenRect::new(a.x, a.bottom() + 2, w, h),
-        None => ScreenRect::new(main_rect.right() + 4, main_rect.y, w, h),
+    let (ref_x, ref_y) = match anchor {
+        Some(a) if a.w <= 0 && a.h <= 0 => (a.x, a.y),
+        Some(a) => (a.x.saturating_add(a.w / 2), a.y.saturating_add(a.h / 2)),
+        None => (
+            main_rect.x.saturating_add(main_rect.w / 2),
+            main_rect.y.saturating_add(main_rect.h / 2),
+        ),
     };
-    clamp_rect_to_monitors(desired, monitors)
+    let Some(mon) = monitor_for_point(ref_x, ref_y, monitors) else {
+        return match anchor {
+            Some(a) if a.w <= 0 && a.h <= 0 => ScreenRect::new(a.x, a.y, w, h),
+            Some(a) => ScreenRect::new(a.x, a.bottom() + 2, w, h),
+            None => ScreenRect::new(main_rect.right() + 4, main_rect.y, w, h),
+        };
+    };
+
+    let desired = match anchor {
+        // Windows TrackPopupMenuEx point-anchor flipping: opens down-right by default,
+        // flipping cleanly to anchor right edge on a.x and/or bottom edge on a.y when
+        // too close to the right or bottom edge of the active monitor work area.
+        Some(a) if a.w <= 0 && a.h <= 0 => {
+            let fits_right = a.x + w <= mon.right();
+            let fits_left = a.x - w >= mon.x;
+            let x = if fits_right {
+                a.x
+            } else if fits_left || (a.x - mon.x) > (mon.right() - a.x) {
+                a.x - w
+            } else {
+                a.x
+            };
+
+            let fits_down = a.y + h <= mon.bottom();
+            let fits_up = a.y - h >= mon.y;
+            let y = if fits_down {
+                a.y
+            } else if fits_up || (a.y - mon.y) > (mon.bottom() - a.y) {
+                a.y - h
+            } else {
+                a.y
+            };
+            ScreenRect::new(x, y, w, h)
+        }
+        // Button-rect dropdown flipping: left/below by default, flipping to right-aligned/above.
+        Some(a) => {
+            let fits_right = a.x + w <= mon.right();
+            let fits_left = a.right() - w >= mon.x;
+            let x = if fits_right {
+                a.x
+            } else if fits_left || (a.right() - mon.x) > (mon.right() - a.x) {
+                a.right() - w
+            } else {
+                a.x
+            };
+
+            let below_y = a.bottom() + 2;
+            let above_y = a.y - 2 - h;
+            let fits_down = below_y + h <= mon.bottom();
+            let fits_up = above_y >= mon.y;
+            let y = if fits_down {
+                below_y
+            } else if fits_up || (a.y - mon.y) > (mon.bottom() - a.bottom()) {
+                above_y
+            } else {
+                below_y
+            };
+            ScreenRect::new(x, y, w, h)
+        }
+        // Unanchored utility dialog: prefer right of Main, flipping left of Main near right edge.
+        None => {
+            let right_x = main_rect.right() + 4;
+            let left_x = main_rect.x - 4 - w;
+            let x = if right_x + w <= mon.right() {
+                right_x
+            } else if left_x >= mon.x
+                || (main_rect.x - mon.x) > (mon.right() - main_rect.right())
+            {
+                left_x
+            } else {
+                right_x
+            };
+            let y = if main_rect.y + h <= mon.bottom() {
+                main_rect.y
+            } else if main_rect.bottom() - h >= mon.y {
+                main_rect.bottom() - h
+            } else {
+                main_rect.y
+            };
+            ScreenRect::new(x, y, w, h)
+        }
+    };
+
+    clamp_rect_to_monitor(desired, mon)
 }
 
 fn main_visual_key(s: &ClassicRenderState) -> MainVisualKey {
@@ -3185,6 +4023,7 @@ fn main_visual_key(s: &ClassicRenderState) -> MainVisualKey {
         duration_secs: s.duration_secs,
         time_remaining: s.time_remaining,
         window_active: s.window_active,
+        always_on_top: s.always_on_top,
         pressed: s.pressed,
         track_marquee: s.track_marquee.clone(),
         bitrate_kbps: s.bitrate_kbps,
@@ -3228,11 +4067,14 @@ fn pl_visual_key(s: &ClassicRenderState) -> PlVisualKey {
         duration_secs: s.duration_secs,
         time_remaining: s.time_remaining,
         playlist_scroll: s.playlist_scroll,
+        playlist_selected: s.playlist_selected,
         pl_nav_enabled: s.pl_nav_enabled,
+        pl_has_radio: s.pl_has_radio,
         pl_active_tab: s.pl_active_tab,
         pl_breadcrumb: s.pl_breadcrumb.clone(),
         pl_search_text: s.pl_search_text.clone(),
         pl_search_focused: s.pl_search_focused,
+        pl_status_flash: s.pl_status_flash.clone(),
         rows: s.playlist_rows.iter().map(PlRowKey::from).collect(),
     }
 }
@@ -3252,17 +4094,29 @@ fn lyrics_visual_key(s: &ClassicRenderState) -> LyricsVisualKey {
     }
 }
 
+fn options_visual_key(s: &ClassicRenderState, content: &Option<DialogSpec>) -> OptionsVisualKey {
+    OptionsVisualKey {
+        window_active: s.window_active,
+        pressed: s.pressed,
+        options_width: s.options_width,
+        options_height: s.options_height,
+        options_shaded: s.options_shaded,
+        content: content.clone(),
+    }
+}
+
 fn dock_to_wsz_kind(id: DockWindowId) -> WinampWindowKind {
     match id {
         DockWindowId::Main => WinampWindowKind::Main,
         DockWindowId::Eq => WinampWindowKind::Eq,
         DockWindowId::Playlist => WinampWindowKind::Playlist,
         DockWindowId::Lyrics => WinampWindowKind::Lyrics,
+        DockWindowId::Options => WinampWindowKind::Options,
     }
 }
 
 fn visible_window_rects(dock: &DockLayout) -> Vec<ScreenRect> {
-    let mut rects = Vec::with_capacity(4);
+    let mut rects = Vec::with_capacity(DockWindowId::COUNT);
     for id in DockWindowId::ALL {
         let st = dock.window(id);
         if st.visible {
@@ -3310,11 +4164,24 @@ fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<&'stati
         ClassicHit::ToggleLyrics => Some("LYRICS (ALT+L)"),
         ClassicHit::ToggleLyricsShade => Some("LYRICS SHADE"),
         ClassicHit::CloseLyrics => Some("CLOSE LYRICS"),
-        ClassicHit::ToggleVis => Some("VISUALIZER"),
+        ClassicHit::ToggleOptionsExpand => Some("EXPAND / COMPACT"),
+        ClassicHit::ToggleOptionsShade => Some("OPTIONS SHADE"),
+        ClassicHit::CloseOptions => Some("CLOSE OPTIONS"),
+        ClassicHit::ToggleVis => Some(match st.vis_mode {
+            ClassicVisMode::Spectrum => "VISUALIZER: SPECTRUM",
+            ClassicVisMode::Oscilloscope => "VISUALIZER: OSCILLOSCOPE",
+            ClassicVisMode::Off => "VISUALIZER: OFF",
+        }),
         ClassicHit::ToggleTimeMode => Some("ELAPSED / REMAINING"),
         ClassicHit::SetMono(true) => Some("MONO"),
         ClassicHit::SetMono(false) => Some("STEREO"),
-        ClassicHit::ClutterInfo => Some("LYRICS / INFO"),
+        ClassicHit::ClutterOptions => Some("OPTIONS / PREFS (CTRL+P)"),
+        ClassicHit::ClutterAlwaysOnTop => Some(if st.always_on_top {
+            "ALWAYS ON TOP: ON (CTRL+A)"
+        } else {
+            "ALWAYS ON TOP: OFF (CTRL+A)"
+        }),
+        ClassicHit::ClutterInfo => Some("LYRICS / INFO (ALT+L)"),
         ClassicHit::ClutterDoubleSize => Some("DOUBLE SIZE (CTRL+D)"),
         ClassicHit::MainMenu => Some("ASTORIA MENU"),
         ClassicHit::MinimizeWindow => Some("MINIMIZE"),
@@ -3324,19 +4191,28 @@ fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<&'stati
         ClassicHit::Volume(_) => Some("VOLUME (SCROLL)"),
         ClassicHit::Balance(_) => Some("BALANCE"),
         ClassicHit::EqToggleOn => Some("EQ ON / OFF"),
-        ClassicHit::EqToggleAuto => Some("SPOTIFY AUTOPLAY"),
-        ClassicHit::EqPresets => Some("CYCLE EQ PRESET"),
+        ClassicHit::EqToggleAuto => Some("AUTO-LEVEL (NORMALIZE)"),
+        ClassicHit::EqPresets => Some("EQ PRESETS"),
         ClassicHit::EqPreamp(_) => Some("PREAMP"),
         ClassicHit::EqBand(_, _) => Some("EQ BAND"),
-        ClassicHit::PlAdd => Some("ADD MENU"),
-        ClassicHit::PlRem => Some("REMOVE MENU"),
-        ClassicHit::PlSel => Some("SORT / VIEW MENU"),
-        ClassicHit::PlMisc => Some("SPOTIFY / MISC MENU"),
-        ClassicHit::PlListOpts => Some("OPTIONS MENU"),
+        ClassicHit::PlAdd => Some(if st.now_playing_liked {
+            "LIKED * - CLICK TO ADD TO PLAYLIST"
+        } else {
+            "1-CLICK: SAVE TO LIKED SONGS"
+        }),
+        ClassicHit::PlRem => Some(if st.now_playing_liked {
+            "1-CLICK: REMOVE FROM LIKED SONGS"
+        } else {
+            "REMOVE / CLEAR MENU"
+        }),
+        ClassicHit::PlSel => Some("EXPLORE / RADIO / DJ"),
+        ClassicHit::PlMisc => Some("LYRICS / DEVICES / SHARE"),
+        ClassicHit::PlListOpts => Some("OPTIONS / PREFERENCES"),
         ClassicHit::ResizeGrip => Some("DRAG TO SCALE"),
         ClassicHit::ResizePlHeight => Some("DRAG HEIGHT"),
         ClassicHit::ResizePlCorner => Some("RESIZE PLAYLIST"),
         ClassicHit::ResizeLyricsCorner => Some("RESIZE LYRICS"),
+        ClassicHit::ResizeOptionsCorner => Some("RESIZE OPTIONS"),
         _ => None,
     }
 }
@@ -3389,6 +4265,7 @@ fn draw_modern_vis_in_place(surf: &mut BgraSurface, state: &ClassicRenderState, 
                 prev_y = y;
             }
         }
+        ClassicVisMode::Off => {}
     }
 }
 
@@ -3890,5 +4767,341 @@ mod tests {
         );
         assert!(driver.modern_mode);
         assert_eq!(driver.dock.scale_percent, 150);
+    }
+
+    #[test]
+    fn popup_context_menu_flips_anchor_side_near_screen_edges_and_dual_monitors() {
+        let mon0 = ScreenRect::new(0, 0, 1920, 1080);
+        let mon1 = ScreenRect::new(1920, 0, 1920, 1080);
+        let monitors = [mon0, mon1];
+        let main = ScreenRect::new(200, 200, 275, 116);
+
+        // 1. Plenty of room: opens down-right from click point
+        let r_normal = compute_popup_screen_rect(
+            main,
+            Some(ScreenRect::new(500, 400, 0, 0)),
+            200,
+            160,
+            &monitors,
+        );
+        assert_eq!(r_normal, ScreenRect::new(500, 400, 200, 160));
+
+        // 2. Too close to right edge of monitor 0: flips left (right == anchor.x), stays on mon0
+        let r_right = compute_popup_screen_rect(
+            main,
+            Some(ScreenRect::new(1850, 400, 0, 0)),
+            200,
+            160,
+            &monitors,
+        );
+        assert_eq!(r_right, ScreenRect::new(1650, 400, 200, 160));
+
+        // 3. Too close to bottom edge: flips up (bottom == anchor.y)
+        let r_bottom = compute_popup_screen_rect(
+            main,
+            Some(ScreenRect::new(500, 1000, 0, 0)),
+            200,
+            160,
+            &monitors,
+        );
+        assert_eq!(r_bottom, ScreenRect::new(500, 840, 200, 160));
+
+        // 4. Too close to bottom-right corner: flips BOTH axes (up-left of click point)
+        let r_corner = compute_popup_screen_rect(
+            main,
+            Some(ScreenRect::new(1850, 1000, 0, 0)),
+            200,
+            160,
+            &monitors,
+        );
+        assert_eq!(r_corner, ScreenRect::new(1650, 840, 200, 160));
+
+        // 5. Right edge of monitor 1 flips cleanly onto monitor 1
+        let r_mon1_right = compute_popup_screen_rect(
+            main,
+            Some(ScreenRect::new(3760, 300, 0, 0)),
+            200,
+            160,
+            &monitors,
+        );
+        assert_eq!(r_mon1_right, ScreenRect::new(3560, 300, 200, 160));
+
+        // 6. Unanchored utility dialog flips left of Main when Main is near right monitor edge
+        let main_right = ScreenRect::new(1600, 300, 275, 116);
+        let r_dialog = compute_popup_screen_rect(main_right, None, 275, 220, &monitors);
+        assert_eq!(r_dialog, ScreenRect::new(1600 - 4 - 275, 300, 275, 220));
+    }
+
+    #[test]
+    fn transient_context_menu_swallows_outside_left_click_triggers_on_mouse_up_and_supports_options_window()
+    {
+        struct MenuTestApp {
+            actions: Vec<EngineAction>,
+            snap: EngineRenderSnapshot,
+        }
+        impl NativeAppController for MenuTestApp {
+            fn on_ready(&mut self, _main_hwnd: u64, _wake: HostWakeHandle) {}
+            fn on_action(&mut self, action: EngineAction, ctx: &mut EngineContext) -> bool {
+                self.actions.push(action.clone());
+                match action {
+                    EngineAction::MainMenu | EngineAction::WindowRightClick { .. } => {
+                        self.snap.active_popup = Some(DialogSpec::context_menu(160).with_items(
+                            vec![DialogItem::MenuRow {
+                                id: "item:one".to_string(),
+                                label: "Item One".to_string(),
+                                right_label: String::new(),
+                                active: false,
+                                accent: false,
+                                right_actions: Vec::new(),
+                            }],
+                        ));
+                    }
+                    EngineAction::ClutterOptions => {
+                        let next = !ctx.dock_layout().options.visible;
+                        ctx.set_options_visible(next);
+                        self.snap.options_content = if next {
+                            Some(DialogSpec::new("OPTIONS", 255, 280, false).with_items(vec![
+                                DialogItem::ButtonRow(vec![DialogButton::new("opt:ping", "PING")]),
+                            ]))
+                        } else {
+                            None
+                        };
+                    }
+                    EngineAction::DialogDismissed => {
+                        self.snap.active_popup = None;
+                    }
+                    _ => {}
+                }
+                false
+            }
+            fn poll_tick(&mut self, _dt_ms: u32, _ctx: &mut EngineContext) {}
+            fn snapshot(&mut self) -> &EngineRenderSnapshot {
+                &self.snap
+            }
+        }
+
+        let mut snap = EngineRenderSnapshot::default();
+        snap.render_state.playlist_rows = vec![ClassicTrackRow {
+            label: "Song One".to_string(),
+            duration_text: "03:00".to_string(),
+            is_current: true,
+        }];
+        let mut host = MockControllerHost::new();
+        let dock = DockLayout::default_stacked(100, 100, 100, 145, 1.0);
+        let mut driver = NativeAppDriver::new(
+            WszSkin::default_clean_room(),
+            dock,
+            ScaleQuality::Smooth,
+            MoveResizeMode::Ghost,
+            false,
+            MenuTestApp {
+                actions: Vec::new(),
+                snap,
+            },
+        );
+        driver.mount(&mut host).expect("mount");
+
+        // 1. Open transient context menu by clicking Main menu button (10, 6)
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver.is_popup_visible());
+
+        // 2. Left-clicking the opener button (10, 6) again dismisses AND swallows (does NOT reopen!)
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(!driver.is_popup_visible(), "click-swallow must close instead of reopening");
+        assert!(driver.controller.actions.contains(&EngineAction::DialogDismissed));
+        assert!(!driver.controller.actions.contains(&EngineAction::MainMenu));
+
+        // 3. Re-open, then right-click EQ window: dismisses old menu AND immediately emits WindowRightClick!
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Main,
+                x: 10,
+                y: 6,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver.is_popup_visible());
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Eq,
+                x: 60,
+                y: 40,
+                button: MouseButton::Right,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver.controller.actions.contains(&EngineAction::DialogDismissed));
+        assert!(driver.controller.actions.iter().any(|a| matches!(
+            a,
+            EngineAction::WindowRightClick {
+                window: DockWindowId::Eq,
+                ..
+            }
+        )));
+        assert!(driver.is_popup_visible());
+
+        // 4. Inside transient menu: MouseDown presses, dragging off before MouseUp cancels!
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::PopupMouseDown {
+                x: 20,
+                y: 8,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(
+            !driver
+                .controller
+                .actions
+                .contains(&EngineAction::DialogAction("item:one".to_string())),
+            "transient menu must trigger on mouse-up, not mouse-down"
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::PopupMouseUp {
+                x: 20,
+                y: 100,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(
+            !driver
+                .controller
+                .actions
+                .contains(&EngineAction::DialogAction("item:one".to_string())),
+            "releasing off the row must cancel cleanly"
+        );
+
+        // Pressing & releasing on the same row triggers DialogAction!
+        driver.handle_event(
+            &mut host,
+            HostEvent::PopupMouseDown {
+                x: 20,
+                y: 8,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::PopupMouseUp {
+                x: 20,
+                y: 8,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver
+            .controller
+            .actions
+            .contains(&EngineAction::DialogAction("item:one".to_string())));
+
+        // Bare Alt dismisses transient popup
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::PopupKeyDown {
+                key: KeyCode::Alt,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(!driver.is_popup_visible());
+
+        // 5. Playlist double-click emits PlaylistRowDoubleClick
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDoubleClick {
+                window: DockWindowId::Playlist,
+                x: 40,
+                y: 36,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver
+            .controller
+            .actions
+            .contains(&EngineAction::PlaylistRowDoubleClick(0)));
+
+        // 6. Clutterbar O opens 5th dockable Options window with embedded widgets
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Main,
+                x: 13,
+                y: 26,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Main,
+                x: 13,
+                y: 26,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver.dock.options.visible);
+        assert!(driver.options_layout.is_some());
     }
 }

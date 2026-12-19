@@ -562,22 +562,30 @@ fn dock_default_stacked_flush_contact_and_rigid_main_drag() {
 }
 
 #[test]
-fn dock_playlist_above_main_moves_rigidly_when_dragging_main() {
+fn dock_winamp_291_main_master_anchor_shift_detach_and_corner_flushness() {
     let mut layout = DockLayout::default_stacked(300, 300, 100, PL_HEIGHT, 1.0);
-    // Re-dock Playlist directly ABOVE Main, and EQ flush to the RIGHT of Playlist (L-shape!)
+    // Re-dock Playlist directly ABOVE Main, and EQ flush to the RIGHT of Playlist (L-shape)
     layout.playlist.rect = ScreenRect::new(300, 300 - 145, 275, 145);
     layout.eq.rect = ScreenRect::new(300 + 275, 300 - 145, 275, 116);
 
     assert_eq!(layout.playlist.rect.bottom(), layout.main.rect.y);
     assert_eq!(layout.playlist.rect.right(), layout.eq.rect.x);
+    assert!(are_flush_touching(layout.playlist.rect, layout.main.rect));
+    assert!(!are_flush_touching(
+        ScreenRect::new(300, 300 - 146, 275, 145),
+        layout.main.rect
+    ));
 
     let cluster = layout.docked_cluster_from_main();
     assert_eq!(cluster.len(), 3);
+    assert!(cluster.contains(&DockWindowId::Main));
     assert!(cluster.contains(&DockWindowId::Playlist));
     assert!(cluster.contains(&DockWindowId::Eq));
 
     let monitors = [ScreenRect::new(0, 0, 1920, 1080)];
-    let moved = layout.compute_drag_positions(DockWindowId::Main, 80, 25, &monitors, DEFAULT_SNAP_PX);
+    // Authentic Winamp 2.91 rule: dragging Main ALWAYS moves the entire transitively docked cluster rigidly
+    let moved =
+        layout.compute_drag_positions(DockWindowId::Main, 80, 25, &monitors, DEFAULT_SNAP_PX);
     assert_eq!(moved.len(), 3);
     layout.apply_positions(&moved);
 
@@ -586,6 +594,54 @@ fn dock_playlist_above_main_moves_rigidly_when_dragging_main() {
     assert_eq!(layout.eq.rect, ScreenRect::new(655, 180, 275, 116));
     assert_eq!(layout.playlist.rect.bottom(), layout.main.rect.y);
     assert_eq!(layout.playlist.rect.right(), layout.eq.rect.x);
+
+    // Non-Main windows (Playlist, EQ) always detach individually when dragged
+    let detach_pl =
+        layout.compute_drag_positions(DockWindowId::Playlist, 0, -60, &monitors, DEFAULT_SNAP_PX);
+    assert_eq!(detach_pl.len(), 1);
+    assert_eq!(detach_pl[0].0, DockWindowId::Playlist);
+
+    // Holding Shift (`detach_cluster = true`, `snap_px = 0`) drags Main alone and bypasses snapping
+    let shift_main = layout.compute_drag_positions_with_opts(
+        DockWindowId::Main,
+        4,
+        4,
+        &monitors,
+        0,
+        true,
+    );
+    assert_eq!(shift_main.len(), 1);
+    assert_eq!(shift_main[0].0, DockWindowId::Main);
+    assert_eq!(shift_main[0].1, ScreenRect::new(384, 329, 275, 116));
+
+    // Corner anti-overlap resolution: dragging EQ near Main's bottom-right corner snaps flush without overlap
+    let mut corner = DockLayout::default_stacked(200, 200, 100, PL_HEIGHT, 1.0);
+    corner.eq.rect = ScreenRect::new(700, 500, 275, 116);
+    corner.playlist.visible = false;
+    // Target Main.right=475, Main.bottom=316 -> move EQ to (472, 312) (within 10px of both edges!)
+    let snapped = corner.compute_drag_positions(
+        DockWindowId::Eq,
+        472 - 700,
+        312 - 500,
+        &monitors,
+        DEFAULT_SNAP_PX,
+    );
+    assert_eq!(snapped.len(), 1);
+    assert_eq!(
+        snapped[0].1.intersection_area(corner.main.rect),
+        0,
+        "corner snap must resolve cleanly flush with zero overlap"
+    );
+
+    // 5th dockable Options window: toggle expanded 275 <-> 400 and dock flush
+    let mut opts_layout = DockLayout::default_stacked(100, 100, 100, PL_HEIGHT, 1.0);
+    opts_layout.options.visible = true;
+    assert_eq!(opts_layout.options_width, astoria_wsz::OPTIONS_MIN_WIDTH);
+    opts_layout.toggle_options_expanded(1.0);
+    assert_eq!(opts_layout.options_width, astoria_wsz::OPTIONS_EXPANDED_WIDTH);
+    assert_eq!(opts_layout.options.rect.w, astoria_wsz::OPTIONS_EXPANDED_WIDTH as i32);
+    opts_layout.toggle_options_expanded(1.0);
+    assert_eq!(opts_layout.options_width, astoria_wsz::OPTIONS_MIN_WIDTH);
 }
 
 #[test]

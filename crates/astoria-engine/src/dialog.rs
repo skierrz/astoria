@@ -314,6 +314,45 @@ impl DialogLayout {
         }
     }
 
+    /// Computes exact 1x layout rectangles embedded inside a pre-rendered window interior
+    /// `body` (such as the `GEN.BMP` well of the 5th dockable Winamp Options window).
+    pub fn compute_embedded(spec: &DialogSpec, body: ScreenRect) -> Self {
+        let pad_x = 4i32;
+        let content_x = body.x + pad_x;
+        let content_w = (body.w - pad_x * 2).max(20);
+        let mut cur_y = body.y + 4;
+        let body_bottom = body.bottom() - 3;
+
+        let mut widgets = Vec::with_capacity(spec.items.len() * 2);
+        let mut hits = Vec::with_capacity(spec.items.len() * 2);
+        let mut scroll_regions = Vec::new();
+        let mut focused_input: Option<(String, String)> = None;
+
+        layout_item_slice(
+            &spec.items,
+            content_x,
+            content_w,
+            body_bottom,
+            &mut cur_y,
+            &mut widgets,
+            &mut hits,
+            &mut scroll_regions,
+            &mut focused_input,
+        );
+
+        Self {
+            spec: spec.clone(),
+            width: body.right().max(1) as u32,
+            height: body.bottom().max(1) as u32,
+            close_rect: ScreenRect::default(),
+            titlebar_rect: ScreenRect::default(),
+            widgets,
+            hits,
+            scroll_regions,
+            focused_input,
+        }
+    }
+
     #[inline]
     pub fn width(&self) -> u32 {
         self.width
@@ -424,6 +463,20 @@ impl DialogLayout {
         hovered_id: Option<&str>,
         surface: &mut BgraSurface,
     ) {
+        self.render_dialog_with_pressed(skin, classic_mode, colors, hovered_id, None, surface);
+    }
+
+    /// Renders this dialog with both hover and pressed states (used for native mouse-up menu
+    /// activation feedback).
+    pub fn render_dialog_with_pressed(
+        &self,
+        skin: &WszSkin,
+        classic_mode: bool,
+        colors: &UiColors,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+        surface: &mut BgraSurface,
+    ) {
         if surface.width != self.width || surface.height != self.height {
             surface.resize_clear(self.width, self.height);
         }
@@ -450,6 +503,18 @@ impl DialogLayout {
             draw_modern_dialog_frame(surface, self.width, self.height, &self.spec.title, colors);
         }
 
+        self.render_widgets_into(colors, hovered_id, pressed_id, surface);
+    }
+
+    /// Renders all laid-out widgets directly onto an already-framed `surface` (used by both
+    /// `render_dialog` and the embedded interior of the 5th dockable `.wsz` Options window).
+    pub fn render_widgets_into(
+        &self,
+        colors: &UiColors,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+        surface: &mut BgraSurface,
+    ) {
         for widget in &self.widgets {
             match widget {
                 PlacedWidget::ScrollFrame {
@@ -548,7 +613,7 @@ impl DialogLayout {
                     active,
                     accent,
                 } => {
-                    let st = if *active {
+                    let st = if *active || pressed_id == Some(id.as_str()) {
                         ButtonVisualState::Active
                     } else if hovered_id == Some(id.as_str()) {
                         ButtonVisualState::Hovered
@@ -576,7 +641,8 @@ impl DialogLayout {
                     actions,
                     text_max_x,
                 } => {
-                    let is_hovered = hovered_id == Some(id.as_str());
+                    let is_hovered =
+                        hovered_id == Some(id.as_str()) || pressed_id == Some(id.as_str());
                     if *active || is_hovered {
                         surface.fill_rect(rect.x, rect.y, rect.w, rect.h, colors.selected_bg);
                     }

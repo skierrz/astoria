@@ -413,7 +413,7 @@ pub fn rasterize_ghost_outline(spec: &GhostOutlineSpec, dpi_scale: f32) -> Optio
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::ffi::{c_void, OsString};
     use std::mem::{size_of, zeroed};
@@ -523,6 +523,8 @@ mod imp {
 
     const HTCLIENT: usize = 1;
     const HTTRANSPARENT: LRESULT = -1;
+    const MA_ACTIVATE: LRESULT = 1;
+    const MA_ACTIVATEANDEAT: LRESULT = 2;
     const MA_NOACTIVATE: LRESULT = 3;
     const ERROR_CLASS_ALREADY_EXISTS: DWORD = 1410;
 
@@ -536,6 +538,8 @@ mod imp {
     const WM_MOUSEACTIVATE: UINT = 0x0021;
     const WM_NCCREATE: UINT = 0x0081;
     const WM_NCHITTEST: UINT = 0x0084;
+    const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+    const WM_NCMBUTTONDOWN: UINT = 0x00A7;
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
@@ -977,6 +981,7 @@ mod imp {
             VK_END => KeyCode::End,
             VK_PRIOR => KeyCode::PageUp,
             VK_NEXT => KeyCode::PageDown,
+            vk if vk == VK_MENU as u32 => KeyCode::Alt,
             VK_F1..=VK_F12 => KeyCode::F((vk - VK_F1 + 1) as u8),
             VK_OEM_PLUS | VK_ADD => KeyCode::Char('='),
             VK_OEM_MINUS | VK_SUBTRACT => KeyCode::Char('-'),
@@ -1129,8 +1134,10 @@ mod imp {
     }
 
     struct SharedWndState {
-        slots: [RefCell<WindowSlot>; 4],
+        slots: [RefCell<WindowSlot>; DockWindowId::COUNT],
         popup_slot: RefCell<WindowSlot>,
+        popup_transient: Cell<bool>,
+        swallow_next_dock_left_up: Cell<bool>,
         events: RefCell<VecDeque<HostEvent>>,
         taskbar_created_msg: UINT,
         pending_high_surrogate: RefCell<Option<u16>>,
@@ -1143,6 +1150,12 @@ mod imp {
                 SurfaceTarget::Dock(id) => &self.slots[id.index()],
                 SurfaceTarget::Popup => &self.popup_slot,
             }
+        }
+
+        #[inline]
+        fn is_transient_popup_visible(&self) -> bool {
+            self.popup_transient.get()
+                && self.popup_slot.try_borrow().map_or(false, |s| s.visible)
         }
     }
 
@@ -1227,7 +1240,65 @@ mod imp {
                 let _ = EndPaint(hwnd, &ps);
                 0
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            WM_MOUSEACTIVATE => {
+                // Native Windows TrackPopupMenuEx click-swallow: when a transient context menu
+                // is open and the user left/middle-clicks any dock window (including opener buttons
+                // like O / LIST OPTS / ADD), activate the dock window (dismissing the menu) and
+                // eat the triggering mouse-down so the button underneath does not re-open it.
+                // Right-click returns MA_ACTIVATE without eating so the new context menu opens
+                // immediately at the new cursor position.
+                if matches!(target, SurfaceTarget::Dock(_)) && shared.is_transient_popup_visible() {
+                    let mouse_msg = ((lparam >> 16) & 0xFFFF) as UINT;
+                    if matches!(
+                        mouse_msg,
+                        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCMBUTTONDOWN
+                    ) {
+                        shared.swallow_next_dock_left_up.set(true);
+                        if let Ok(mut q) = shared.events.try_borrow_mut() {
+                            q.push_back(HostEvent::PopupFocusLost);
+                        }
+                        return MA_ACTIVATEANDEAT;
+                    }
+                    if mouse_msg == WM_RBUTTONDOWN {
+                        if let Ok(mut q) = shared.events.try_borrow_mut() {
+                            q.push_back(HostEvent::PopupFocusLost);
+                        }
+                        return MA_ACTIVATE;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDBLCLK => {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if matches!(target, SurfaceTarget::Dock(_)) && shared.is_transient_popup_visible() {
+                    shared.swallow_next_dock_left_up.set(true);
+                    if let Ok(mut q) = shared.events.try_borrow_mut() {
+                        q.push_back(HostEvent::PopupFocusLost);
+                    }
+                    return 0;
+                }
+                if let Ok(mut q) = shared.events.try_borrow_mut() {
+                    let ev = match target {
+                        SurfaceTarget::Dock(window) => HostEvent::MouseDoubleClick {
+                            window,
+                            x,
+                            y,
+                            button: MouseButton::Left,
+                            modifiers: query_modifiers(),
+                        },
+                        SurfaceTarget::Popup => HostEvent::PopupMouseDown {
+                            x,
+                            y,
+                            button: MouseButton::Left,
+                            modifiers: query_modifiers(),
+                        },
+                    };
+                    q.push_back(ev);
+                }
+                0
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 let x = (lparam as i16) as i32;
                 let y = ((lparam >> 16) as i16) as i32;
                 let button = match msg {
@@ -1235,6 +1306,20 @@ mod imp {
                     WM_MBUTTONDOWN => MouseButton::Middle,
                     _ => MouseButton::Left,
                 };
+                if matches!(target, SurfaceTarget::Dock(_)) && shared.is_transient_popup_visible() {
+                    if button != MouseButton::Right {
+                        shared.swallow_next_dock_left_up.set(true);
+                        if let Ok(mut q) = shared.events.try_borrow_mut() {
+                            q.push_back(HostEvent::PopupFocusLost);
+                        }
+                        return 0;
+                    }
+                    if let Ok(mut q) = shared.events.try_borrow_mut() {
+                        q.push_back(HostEvent::PopupFocusLost);
+                    }
+                } else if matches!(target, SurfaceTarget::Dock(_)) && button == MouseButton::Left {
+                    shared.swallow_next_dock_left_up.set(false);
+                }
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
                     let ev = match target {
                         SurfaceTarget::Dock(window) => HostEvent::MouseDown {
@@ -1263,6 +1348,12 @@ mod imp {
                     WM_MBUTTONUP => MouseButton::Middle,
                     _ => MouseButton::Left,
                 };
+                if matches!(target, SurfaceTarget::Dock(_))
+                    && button == MouseButton::Left
+                    && shared.swallow_next_dock_left_up.replace(false)
+                {
+                    return 0;
+                }
                 if let Ok(mut q) = shared.events.try_borrow_mut() {
                     let ev = match target {
                         SurfaceTarget::Dock(window) => HostEvent::MouseUp {
@@ -1498,9 +1589,18 @@ mod imp {
             }
             WM_ACTIVATE => {
                 let active = (wparam & 0xFFFF) != 0;
-                if let SurfaceTarget::Dock(window) = target {
-                    if let Ok(mut q) = shared.events.try_borrow_mut() {
-                        q.push_back(HostEvent::WindowActivated { window, active });
+                match target {
+                    SurfaceTarget::Dock(window) => {
+                        if let Ok(mut q) = shared.events.try_borrow_mut() {
+                            q.push_back(HostEvent::WindowActivated { window, active });
+                        }
+                    }
+                    SurfaceTarget::Popup => {
+                        if !active && shared.is_transient_popup_visible() {
+                            if let Ok(mut q) = shared.events.try_borrow_mut() {
+                                q.push_back(HostEvent::PopupFocusLost);
+                            }
+                        }
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1559,7 +1659,7 @@ mod imp {
     pub struct Win32Host {
         h_instance: HINSTANCE,
         shared: *mut SharedWndState,
-        tags: [*mut WndTag; 4],
+        tags: [*mut WndTag; DockWindowId::COUNT],
         popup_tag: *mut WndTag,
         ghost_hwnd: HWND,
         ghost_dib: Option<DibBackbuffer>,
@@ -1588,8 +1688,11 @@ mod imp {
                     RefCell::new(WindowSlot::default()),
                     RefCell::new(WindowSlot::default()),
                     RefCell::new(WindowSlot::default()),
+                    RefCell::new(WindowSlot::default()),
                 ],
                 popup_slot: RefCell::new(WindowSlot::default()),
+                popup_transient: Cell::new(false),
+                swallow_next_dock_left_up: Cell::new(false),
                 events: RefCell::new(VecDeque::with_capacity(64)),
                 taskbar_created_msg,
                 pending_high_surrogate: RefCell::new(None),
@@ -1597,7 +1700,7 @@ mod imp {
             Self {
                 h_instance,
                 shared,
-                tags: [null_mut(), null_mut(), null_mut(), null_mut()],
+                tags: [null_mut(); DockWindowId::COUNT],
                 popup_tag: null_mut(),
                 ghost_hwnd: null_mut(),
                 ghost_dib: None,
@@ -1720,6 +1823,15 @@ mod imp {
                 unsafe {
                     let _ = SetCapture(hwnd);
                 }
+            }
+        }
+
+        /// Marks whether the currently open Popup is a transient context menu (enables native
+        /// Windows `MA_ACTIVATEANDEAT` click-swallow when dismissed by an outside left-click).
+        pub fn set_popup_transient(&mut self, transient: bool) {
+            self.shared().popup_transient.set(transient);
+            if !transient {
+                self.shared().swallow_next_dock_left_up.set(false);
             }
         }
 
@@ -1866,6 +1978,9 @@ mod imp {
                     target_h as i32,
                     flags,
                 );
+                if !was_visible {
+                    let _ = SetFocus(hwnd);
+                }
                 let win_dc = GetDC(hwnd);
                 if !win_dc.is_null() {
                     let _ = BitBlt(
@@ -1937,6 +2052,7 @@ mod imp {
 
         /// Hides the owned Popup window and IMMEDIATELY frees its `DIBSection` (0 MB idle RAM).
         pub fn hide_popup(&mut self) {
+            self.shared().popup_transient.set(false);
             let (hwnd, was_visible) = {
                 let mut slot = self.shared().popup_slot.borrow_mut();
                 let h = slot.hwnd;
@@ -2111,8 +2227,8 @@ mod imp {
             &mut self,
             updates: &[(DockWindowId, ScreenRect, bool)],
         ) -> Result<(), HostError> {
-            let mut mapped = [(DockWindowId::Main, ScreenRect::default(), None); 4];
-            let count = updates.len().min(4);
+            let mut mapped = [(DockWindowId::Main, ScreenRect::default(), None); DockWindowId::COUNT];
+            let count = updates.len().min(DockWindowId::COUNT);
             for i in 0..count {
                 let (id, rect, visible) = updates[i];
                 mapped[i] = (id, rect, Some(visible));
@@ -2120,7 +2236,7 @@ mod imp {
             self.apply_defer_move_resize(&mapped[..count])
         }
 
-        /// Toggles OS always-on-top z-order across all four dock windows.
+        /// Toggles OS always-on-top z-order across all five dock windows and any open popup.
         pub fn set_always_on_top(&mut self, on_top: bool) {
             self.main_always_on_top = on_top;
             let insert_after = if on_top {
@@ -2128,13 +2244,17 @@ mod imp {
             } else {
                 (-2isize) as HWND // HWND_NOTOPMOST
             };
-            let hwnds: Vec<HWND> = DockWindowId::ALL
+            let mut hwnds: Vec<HWND> = DockWindowId::ALL
                 .iter()
                 .filter_map(|&id| {
                     let h = self.shared().slots[id.index()].borrow().hwnd;
                     if h.is_null() { None } else { Some(h) }
                 })
                 .collect();
+            let pop_h = self.shared().popup_slot.borrow().hwnd;
+            if !pop_h.is_null() {
+                hwnds.push(pop_h);
+            }
             for hwnd in hwnds {
                 // SAFETY: Live top-level HWND owned by this host.
                 unsafe {
@@ -2389,6 +2509,12 @@ mod imp {
                     DockWindowId::Lyrics => (
                         CLASS_TOOL,
                         "Astoria Lyrics",
+                        WS_POPUP | WS_CLIPCHILDREN,
+                        WS_EX_TOOLWINDOW,
+                    ),
+                    DockWindowId::Options => (
+                        CLASS_TOOL,
+                        "Astoria Options",
                         WS_POPUP | WS_CLIPCHILDREN,
                         WS_EX_TOOLWINDOW,
                     ),
@@ -2942,6 +3068,7 @@ mod imp {
             // 3. Detach GWLP_USERDATA and destroy owned tool windows before Main so
             //    teardown callbacks can never dereference tags or shared state.
             for id in [
+                DockWindowId::Options,
                 DockWindowId::Lyrics,
                 DockWindowId::Playlist,
                 DockWindowId::Eq,
@@ -3075,6 +3202,8 @@ mod imp {
         }
 
         pub fn hide_popup(&mut self) {}
+
+        pub fn set_popup_transient(&mut self, _transient: bool) {}
 
         pub fn set_popup_capture(&mut self) {}
 
