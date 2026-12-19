@@ -93,7 +93,10 @@ pub enum EngineAction {
         screen_pos: (i32, i32),
     },
     PlaylistScroll(i32),
+    PlaylistScrollToRatio(f32),
     PlTabSelected(ClassicPlTab),
+    PlRadioChipClick(usize),
+    PlRadioChipScroll(i32),
     PlBreadcrumbBack,
     PlBreadcrumbPlayAll,
     PlSearchFocusChanged(bool),
@@ -473,6 +476,7 @@ enum SliderTarget {
     Seek,
     EqPreamp,
     EqBand(usize),
+    PlaylistScrollbar,
 }
 
 #[derive(Debug, Clone)]
@@ -592,11 +596,16 @@ struct PlVisualKey {
     duration_secs: u32,
     time_remaining: bool,
     playlist_scroll: usize,
+    playlist_total_rows: usize,
+    playlist_window_start: usize,
+    playlist_total_secs: Option<u32>,
     playlist_selected: Option<usize>,
     pl_nav_enabled: bool,
     pl_has_radio: bool,
     pl_active_tab: ClassicPlTab,
     pl_breadcrumb: Option<String>,
+    pl_radio_chips: Vec<astoria_wsz::ClassicRadioChip>,
+    pl_radio_chip_scroll: usize,
     pl_search_text: String,
     pl_search_focused: bool,
     pl_status_flash: Option<String>,
@@ -1052,8 +1061,6 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     }
 
     fn on_tick<H: SessionHost>(&mut self, host: &mut H, dt_ms: u32) -> ControlFlow {
-        let dt = dt_ms.max(1);
-
         if self.active_drag.is_some() && !host.is_primary_mouse_down() {
             let flow = self.finish_drag_on_button_release(host);
             if flow == ControlFlow::Exit {
@@ -1062,14 +1069,14 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         }
 
         // 1. Static button-anchored hover tooltip (550ms delay).
-        if self.active_drag.is_none() && !self.tooltip_visible {
+        if dt_ms > 0 && self.active_drag.is_none() && !self.tooltip_visible {
             if let (Some(h_win), Some(h_hit), Some(h_rect)) =
                 (self.hover_win, self.hover_hit, self.hover_rect)
             {
-                self.hover_elapsed_ms = self.hover_elapsed_ms.saturating_add(dt);
+                self.hover_elapsed_ms = self.hover_elapsed_ms.saturating_add(dt_ms);
                 if self.hover_elapsed_ms >= TOOLTIP_DELAY_MS {
                     if let Some(label) = tooltip_label_for(h_hit, &self.render_state) {
-                        self.reveal_tooltip(host, h_win, h_rect, label);
+                        self.reveal_tooltip(host, h_win, h_rect, &label);
                     }
                 }
             }
@@ -1093,7 +1100,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 clipboard: host,
                 ops: PendingEngineOps::default(),
             };
-            self.controller.poll_tick(dt, &mut ctx);
+            self.controller.poll_tick(dt_ms, &mut ctx);
             ctx.ops
         };
         let _ = self.apply_pending_ops(host, ops);
@@ -1101,13 +1108,13 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         // 3. Visualizer 60fps L1-cache dirty-rect fast path (24, 43, 76, 16).
         let vis_active = self.render_state.vis_mode != ClassicVisMode::Off
             && (self.is_playing || self.has_nonzero_vis_energy());
-        if vis_active && !self.render_state.shade_mode && self.dock.main.visible {
+        if dt_ms > 0 && vis_active && !self.render_state.shade_mode && self.dock.main.visible {
             self.present_vis_only(host);
         }
 
         // 4. Marquee 160ms dirty-rect fast path (111, 27, 154, 6).
-        if self.marquee_needs_scroll() {
-            self.marquee_accum_ms = self.marquee_accum_ms.saturating_add(dt);
+        if dt_ms > 0 && self.marquee_needs_scroll() {
+            self.marquee_accum_ms = self.marquee_accum_ms.saturating_add(dt_ms);
             if self.marquee_accum_ms >= MARQUEE_TICK_MS {
                 let steps = (self.marquee_accum_ms / MARQUEE_TICK_MS) as usize;
                 self.marquee_accum_ms %= MARQUEE_TICK_MS;
@@ -2008,6 +2015,22 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 host.set_capture(window);
                 self.dispatch_action(host, EngineAction::EqBand { band, db: clamped })
             }
+            ClassicHit::PlaylistScroll(_)
+                if window == DockWindowId::Playlist
+                    && ly >= 20.0
+                    && ly < (self.dock.pl_height as f32 - 38.0) =>
+            {
+                let travel = ((self.dock.pl_height as f32) - 58.0 - 18.0).max(1.0);
+                let ratio = ((ly - 29.0) / travel).clamp(0.0, 1.0);
+                self.render_state.pressed = Some(ClassicHit::PlaylistScroll(0));
+                self.pressed_window = Some(window);
+                self.active_drag = Some(ActiveDrag::SliderDrag {
+                    window,
+                    target: SliderTarget::PlaylistScrollbar,
+                });
+                host.set_capture(window);
+                self.dispatch_action(host, EngineAction::PlaylistScrollToRatio(ratio))
+            }
             other => {
                 self.render_state.pressed = Some(other);
                 self.pressed_window = Some(window);
@@ -2399,6 +2422,12 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                             self.render_state.pressed = Some(ClassicHit::EqBand(band, db));
                             EngineAction::EqBand { band, db }
                         }
+                        SliderTarget::PlaylistScrollbar => {
+                            let travel = ((self.dock.pl_height as f32) - 58.0 - 18.0).max(1.0);
+                            let ratio = ((ly - 29.0) / travel).clamp(0.0, 1.0);
+                            self.render_state.pressed = Some(ClassicHit::PlaylistScroll(0));
+                            EngineAction::PlaylistScrollToRatio(ratio)
+                        }
                     };
                     let _ = self.dispatch_action(host, action);
                 }
@@ -2699,6 +2728,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             ClassicHit::PlaylistRow(idx) => EngineAction::PlaylistRowClick(idx),
             ClassicHit::PlaylistScroll(delta) => EngineAction::PlaylistScroll(delta),
             ClassicHit::PlTab(tab) => EngineAction::PlTabSelected(tab),
+            ClassicHit::PlRadioChip(idx) => EngineAction::PlRadioChipClick(idx),
+            ClassicHit::PlRadioChipScroll(delta) => EngineAction::PlRadioChipScroll(delta),
             ClassicHit::PlBreadcrumbBack => EngineAction::PlBreadcrumbBack,
             ClassicHit::PlBreadcrumbPlayAll => EngineAction::PlBreadcrumbPlayAll,
             ClassicHit::PlSearchBox => EngineAction::PlSearchFocusChanged(true),
@@ -3406,7 +3437,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             if let Some(label) = tooltip_label_for(hit, &self.render_state) {
                 let colors = self.ui_colors;
                 let surf = self.surface_mut(window);
-                let _ = draw_tooltip_pill(surf, anchor, label, &colors);
+                let _ = draw_tooltip_pill(surf, anchor, &label, &colors);
             }
         }
     }
@@ -3735,7 +3766,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                 let colors = self.ui_colors;
                 let pill = {
                     let surf = self.surface_mut(window);
-                    draw_tooltip_pill(surf, anchor, label, &colors)
+                    draw_tooltip_pill(surf, anchor, &label, &colors)
                 };
                 if !pill.is_empty() {
                     self.tooltip_rect = Some(pill);
@@ -4067,11 +4098,16 @@ fn pl_visual_key(s: &ClassicRenderState) -> PlVisualKey {
         duration_secs: s.duration_secs,
         time_remaining: s.time_remaining,
         playlist_scroll: s.playlist_scroll,
+        playlist_total_rows: s.playlist_total_rows,
+        playlist_window_start: s.playlist_window_start,
+        playlist_total_secs: s.playlist_total_secs,
         playlist_selected: s.playlist_selected,
         pl_nav_enabled: s.pl_nav_enabled,
         pl_has_radio: s.pl_has_radio,
         pl_active_tab: s.pl_active_tab,
         pl_breadcrumb: s.pl_breadcrumb.clone(),
+        pl_radio_chips: s.pl_radio_chips.clone(),
+        pl_radio_chip_scroll: s.pl_radio_chip_scroll,
         pl_search_text: s.pl_search_text.clone(),
         pl_search_focused: s.pl_search_focused,
         pl_status_flash: s.pl_status_flash.clone(),
@@ -4139,8 +4175,17 @@ fn same_tooltip_kind(a: ClassicHit, b: ClassicHit) -> bool {
     }
 }
 
-fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<&'static str> {
-    match hit {
+fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<String> {
+    if let ClassicHit::PlRadioChip(idx) = hit {
+        return st.pl_radio_chips.get(idx).map(|c| {
+            if c.selected {
+                format!("ACTIVE: {} (CLICK TO RESET)", c.label.to_ascii_uppercase())
+            } else {
+                c.label.to_ascii_uppercase()
+            }
+        });
+    }
+    let static_lbl: Option<&'static str> = match hit {
         ClassicHit::Prev => Some("PREVIOUS"),
         ClassicHit::Play => Some("PLAY (SPACE)"),
         ClassicHit::Pause => Some("PAUSE (SPACE)"),
@@ -4208,13 +4253,16 @@ fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<&'stati
         ClassicHit::PlSel => Some("EXPLORE / RADIO / DJ"),
         ClassicHit::PlMisc => Some("LYRICS / DEVICES / SHARE"),
         ClassicHit::PlListOpts => Some("OPTIONS / PREFERENCES"),
+        ClassicHit::PlRadioChipScroll(-1) => Some("PREV RADIO FILTERS"),
+        ClassicHit::PlRadioChipScroll(1) => Some("MORE RADIO FILTERS"),
         ClassicHit::ResizeGrip => Some("DRAG TO SCALE"),
         ClassicHit::ResizePlHeight => Some("DRAG HEIGHT"),
         ClassicHit::ResizePlCorner => Some("RESIZE PLAYLIST"),
         ClassicHit::ResizeLyricsCorner => Some("RESIZE LYRICS"),
         ClassicHit::ResizeOptionsCorner => Some("RESIZE OPTIONS"),
         _ => None,
-    }
+    };
+    static_lbl.map(str::to_string)
 }
 
 fn draw_modern_vis_in_place(surf: &mut BgraSurface, state: &ClassicRenderState, colors: &UiColors) {
@@ -5103,5 +5151,192 @@ mod tests {
         );
         assert!(driver.dock.options.visible);
         assert!(driver.options_layout.is_some());
+    }
+
+    #[test]
+    fn zero_dt_wake_tick_polls_controller_and_radio_chips_and_scrollbar_drag_emit_actions() {
+        struct RadioAndWakeApp {
+            actions: Vec<EngineAction>,
+            zero_dt_polls: usize,
+            snap: EngineRenderSnapshot,
+        }
+        impl NativeAppController for RadioAndWakeApp {
+            fn on_ready(&mut self, _main_hwnd: u64, _wake: HostWakeHandle) {}
+            fn on_action(&mut self, action: EngineAction, _ctx: &mut EngineContext) -> bool {
+                self.actions.push(action);
+                false
+            }
+            fn poll_tick(&mut self, dt_ms: u32, _ctx: &mut EngineContext) {
+                if dt_ms == 0 {
+                    self.zero_dt_polls += 1;
+                }
+            }
+            fn snapshot(&mut self) -> &EngineRenderSnapshot {
+                &self.snap
+            }
+        }
+
+        let mut snap = EngineRenderSnapshot::default();
+        snap.render_state.pl_nav_enabled = true;
+        snap.render_state.pl_active_tab = astoria_wsz::ClassicPlTab::Radio;
+        snap.render_state.pl_has_radio = true;
+        snap.render_state.pl_radio_chips = vec![
+            astoria_wsz::ClassicRadioChip {
+                label: "Make it non-personalized".to_string(),
+                selected: false,
+            },
+            astoria_wsz::ClassicRadioChip {
+                label: "More discovery tracks".to_string(),
+                selected: true,
+            },
+            astoria_wsz::ClassicRadioChip {
+                label: "Lean into bedroom pop".to_string(),
+                selected: false,
+            },
+            astoria_wsz::ClassicRadioChip {
+                label: "Make it more bubblegum pop".to_string(),
+                selected: false,
+            },
+        ];
+        snap.render_state.playlist_total_rows = 250_000;
+        snap.render_state.playlist_window_start = 10_000;
+        snap.render_state.playlist_scroll = 10_000;
+        snap.render_state.playlist_rows = vec![ClassicTrackRow {
+            label: "10001. Test Song".to_string(),
+            duration_text: "03:20".to_string(),
+            is_current: false,
+        }];
+
+        let mut host = MockControllerHost::new();
+        let dock = DockLayout::default_stacked(100, 100, 100, 145, 1.0);
+        let mut driver = NativeAppDriver::new(
+            WszSkin::default_clean_room(),
+            dock,
+            ScaleQuality::Smooth,
+            MoveResizeMode::Ghost,
+            false,
+            RadioAndWakeApp {
+                actions: Vec::new(),
+                zero_dt_polls: 0,
+                snap,
+            },
+        );
+        driver.mount(&mut host).expect("mount");
+
+        // 1. Zero-dt wake tick calls poll_tick(0) without advancing hover timer
+        driver.handle_event(&mut host, HostEvent::Tick { dt_ms: 0 });
+        assert_eq!(driver.controller.zero_dt_polls, 1);
+        assert_eq!(driver.hover_elapsed_ms, 0);
+
+        // 2. Radio steering chip click + tooltip + scroll arrow
+        let layout = astoria_wsz::pl_radio_chip_layout(
+            275,
+            &driver.render_state.pl_radio_chips,
+            0,
+        );
+        assert!(!layout.is_empty());
+        let (first_hit, _, _, x0, x1) = layout[0].clone();
+        let first_idx = match first_hit {
+            ClassicHit::PlRadioChip(i) => i,
+            other => panic!("expected PlRadioChip, got {other:?}"),
+        };
+        let cx = (x0 + x1) / 2;
+        let cy = 37;
+        assert_eq!(
+            tooltip_label_for(ClassicHit::PlRadioChip(first_idx), &driver.render_state).as_deref(),
+            Some("MAKE IT NON-PERSONALIZED")
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Playlist,
+                x: cx,
+                y: cy,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Playlist,
+                x: cx,
+                y: cy,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver
+            .controller
+            .actions
+            .contains(&EngineAction::PlRadioChipClick(first_idx)));
+
+        let (_, _, _, rx0, rx1) = layout
+            .iter()
+            .find(|(h, ..)| matches!(h, ClassicHit::PlRadioChipScroll(1)))
+            .expect("expected right overflow scroll arrow")
+            .clone();
+        let rcx = (rx0 + rx1) / 2;
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Playlist,
+                x: rcx,
+                y: cy,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Playlist,
+                x: rcx,
+                y: cy,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver
+            .controller
+            .actions
+            .contains(&EngineAction::PlRadioChipScroll(1)));
+
+        // 3. Scrollbar drag emits PlaylistScrollToRatio
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseDown {
+                window: DockWindowId::Playlist,
+                x: 260,
+                y: 60,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseMove {
+                window: DockWindowId::Playlist,
+                x: 260,
+                y: 80,
+                modifiers: Modifiers::default(),
+            },
+        );
+        driver.handle_event(
+            &mut host,
+            HostEvent::MouseUp {
+                window: DockWindowId::Playlist,
+                x: 260,
+                y: 80,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(driver
+            .controller
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::PlaylistScrollToRatio(r) if *r > 0.0 && *r <= 1.0)));
     }
 }

@@ -1619,7 +1619,16 @@ mod imp {
                 0
             }
             WM_DPICHANGED => 0,
-            WM_APP_WAKE => 0,
+            WM_APP_WAKE => {
+                // Push a zero-dt tick so idle hosts (tick_interval_ms == u32::MAX) immediately
+                // wake from MsgWaitForMultipleObjectsEx and drain background controller events.
+                if let Ok(mut q) = shared.events.try_borrow_mut() {
+                    if !matches!(q.back(), Some(HostEvent::Tick { dt_ms: 0 })) {
+                        q.push_back(HostEvent::Tick { dt_ms: 0 });
+                    }
+                }
+                0
+            }
             WM_SETCURSOR => {
                 if (lparam as usize & 0xFFFF) == HTCLIENT {
                     let cur = LoadCursorW(null_mut(), IDC_ARROW);
