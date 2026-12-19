@@ -118,10 +118,12 @@ dependencies = [
  "astoria-spotify",
  "astoria-wsz",
  "dirs",
+ "open",
  "reqwest",
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

@@ -3,18 +3,22 @@
 //! built on `astoria-engine` (zero Electron, zero iced, zero WebView).
 //!
 //! Features:
-//! - Authentic Winamp 2.91 4-window magnetic docking (`Main`, `EQ`, `Playlist`, `Lyrics`)
-//!   with per-window WindowShade, 25x29px tiled Playlist/Lyrics resizing, and `REGION.TXT` cutouts
-//! - Real `.wsz`-sampled borderless Winamp context menus & Archive.org Skin Museum browser
-//! - Hybrid Spotify Premium parity: native Rust `spclient`/Web API for library, search, Likes,
-//!   playlists, Track Radio, AI DJ (`DJ X` + Connect vibe switch), and synced Lyrics, paired
-//!   with Official Spotify Soloist for 24-bit/44.1 kHz Lossless FLAC playback + `librespot` fallback
+//! - Authentic Winamp 2.91 5-window magnetic docking (`Main`, `EQ`, `Playlist`, `Lyrics`,
+//!   `Options`) with per-window WindowShade, 25x29px tiled resizing, `REGION.TXT` cutouts,
+//!   and native Clutterbar `A` Always-on-Top pinning
+//! - Context-aware `.wsz`-sampled borderless Winamp menus with native Windows click-swallow
+//!   and embedded 4-tab `GEN.BMP` Options drawer (Display, Audio, Spotify/Soloist, Skins/Museum)
+//! - Hybrid Spotify Premium parity: native Rust `spclient`/Web API for library, catalog search,
+//!   live in-list filter, Likes, playlist context playback, dynamic Song Radio tab, AI DJ (`DJ X`
+//!   + official Connect cluster vibe signals), and synced Lyrics, paired with Official Spotify
+//!   Soloist for 24-bit/44.1 kHz Lossless FLAC playback + `librespot` fallback
 //! - Native Windows `ITaskbarList3` hover toolbar, 2048-pt Winamp FFT + WASAPI Process Loopback,
 //!   10-band biquad EQ, local FLAC/MP3/Vorbis/Opus/AAC/WAV/AIFF, and zero-gap GUI hot-swap
 
 mod menus;
 mod settings;
 mod skin_museum;
+mod updater;
 mod win_taskbar;
 
 use std::path::{Path, PathBuf};
@@ -26,8 +30,9 @@ use astoria_audio::{
     AudioEngine, EqSettings, MediaCommand, MediaTrackMeta, OsMediaControls, PlayState,
 };
 use astoria_engine::{
-    run_native_app, DockLayout, EngineAction, EngineContext, EngineRenderSnapshot,
-    HostWakeHandle, KeyCode, MoveResizeMode, NativeAppController, ScaleQuality, ScreenRect,
+    run_native_app_with_options, DockLayout, DockWindowId, EngineAction, EngineContext,
+    EngineRenderSnapshot, HostWakeHandle, KeyCode, MoveResizeMode, NativeAppController,
+    ScaleQuality, ScreenRect,
 };
 use astoria_providers::{
     is_supported_audio_path, is_wsz_path, scan_local_folder, track_from_local_path, ProviderId,
@@ -37,17 +42,23 @@ use astoria_spotify::{
     active_lyric_line_index, SpotifyAuthState, SpotifyManager, SpotifySnapshot,
 };
 use astoria_wsz::{
-    playlist_visible_rows_for, ClassicPlTab, ClassicPlayState, ClassicRenderState,
+    playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState,
     ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, WszSkin,
-    LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, PL_MAX_HEIGHT, PL_MIN_HEIGHT,
+    LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH,
+    OPTIONS_MAX_HEIGHT, OPTIONS_MAX_WIDTH, OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH, PL_HEIGHT,
+    PL_MAX_HEIGHT, PL_MIN_HEIGHT, PL_MIN_WIDTH,
 };
 
-use menus::{build_popup_spec, ActivePopup, MainSubmenu, MenuBuildContext};
+use menus::{
+    build_options_window_spec, build_popup_spec, ActivePopup, MainSubmenu, MenuBuildContext,
+    OptionsSkinSubtab, OptionsTab, OptionsWindowState, UpdateUiState,
+};
 use settings::{
     cache_skin_file, discover_cached_skins, AppSettings, ResizeDragMode, MAX_SCALE_PERCENT,
     MIN_SCALE_PERCENT,
 };
 use skin_museum::{default_base_skin_path, MuseumSkinEntry};
+use updater::{AppliedUpdate, UpdateCheckOutcome, RELEASES_PAGE_URL};
 use win_taskbar::{WinTaskbarCommand, WinTaskbarState};
 
 const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
@@ -65,21 +76,45 @@ const AUDIO_PICKER_EXTS: &[&str] = &[
 #[derive(Debug, Default)]
 struct CliOptions {
     exit_after_ms: Option<u64>,
+    skin_path: Option<PathBuf>,
+    audio_paths: Vec<PathBuf>,
 }
 
-fn parse_cli_args() -> CliOptions {
+fn parse_cli_args_from<I>(args: I) -> CliOptions
+where
+    I: IntoIterator<Item = String>,
+{
     let mut opts = CliOptions::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         if let Some(val) = arg.strip_prefix("--exit-after-ms=") {
             opts.exit_after_ms = val.parse::<u64>().ok();
         } else if arg == "--exit-after-ms" {
-            if let Some(val) = args.next() {
+            if let Some(val) = iter.next() {
                 opts.exit_after_ms = val.parse::<u64>().ok();
+            }
+        } else if let Some(val) = arg.strip_prefix("--skin=") {
+            if !val.is_empty() {
+                opts.skin_path = Some(PathBuf::from(val));
+            }
+        } else if arg == "--skin" {
+            if let Some(val) = iter.next() {
+                opts.skin_path = Some(PathBuf::from(val));
+            }
+        } else if !arg.starts_with('-') {
+            let p = PathBuf::from(&arg);
+            if is_wsz_path(&p) {
+                opts.skin_path = Some(p);
+            } else if p.is_dir() || is_supported_audio_path(&p) {
+                opts.audio_paths.push(p);
             }
         }
     }
     opts
+}
+
+fn parse_cli_args() -> CliOptions {
+    parse_cli_args_from(std::env::args().skip(1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +128,8 @@ enum PlRowTarget {
     SpotifyTrack {
         track: Track,
         playlist_id: Option<String>,
+        context_uri: Option<String>,
+        is_radio: bool,
     },
     LocalTrack(usize),
     SpotifyPlaylist {
@@ -118,6 +155,11 @@ enum BgEvent {
     DefaultSkinReady(PathBuf),
     MuseumSearchDone(Result<Vec<MuseumSkinEntry>, String>),
     MuseumDownloadDone(Result<PathBuf, String>),
+    UpdateCheckDone {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateApplyDone(Result<AppliedUpdate, String>),
     SmokeExit,
 }
 
@@ -141,6 +183,7 @@ struct AstoriaController {
     local_index: Option<usize>,
     last_local_finished_seq: u64,
     last_sp_finished_seq: u64,
+    last_sp_feedback_seq: u64,
 
     // Playback position tracking for smooth Pause/Stop parity and synced lyrics
     paused_position_secs: Option<f64>,
@@ -152,9 +195,15 @@ struct AstoriaController {
     active_tab: ClassicPlTab,
     breadcrumb: Option<String>,
     drill_playlist_id: Option<String>,
-    search_text: String,
+    global_search_text: String,
+    list_filter_text: String,
     search_focused: bool,
     playlist_scroll: usize,
+    playlist_selected: Option<usize>,
+    pending_slam_to_current: bool,
+    pending_autoplay_radio: bool,
+    last_now_playing_uri: Option<String>,
+    session_queue_prev: Vec<Track>,
     pl_row_targets: Vec<PlRowTarget>,
     auto_loaded_liked: bool,
     auto_loaded_recent: bool,
@@ -163,6 +212,10 @@ struct AstoriaController {
     lyrics_scroll: usize,
     lyrics_manual_scroll_until: Option<Instant>,
     last_lyrics_track_uri: String,
+
+    // 5th Dockable GEN.BMP Options drawer state
+    options_state: OptionsWindowState,
+    update_state: UpdateUiState,
 
     // Skin, EQ & visual state
     cached_skins: Vec<PathBuf>,
@@ -231,6 +284,7 @@ impl AstoriaController {
         let sp_snap = spotify.snapshot();
         let cached_skins = discover_cached_skins();
         let now = Instant::now();
+        let eq_preset_idx = detect_eq_preset_index(&settings.eq_bands_db);
 
         let mut app = Self {
             audio,
@@ -250,6 +304,7 @@ impl AstoriaController {
             local_index: None,
             last_local_finished_seq: 0,
             last_sp_finished_seq: 0,
+            last_sp_feedback_seq: 0,
             paused_position_secs: None,
             stopped_by_user: false,
             last_spotify_pos_secs: 0.0,
@@ -257,18 +312,26 @@ impl AstoriaController {
             active_tab: ClassicPlTab::Queue,
             breadcrumb: None,
             drill_playlist_id: None,
-            search_text: String::new(),
+            global_search_text: String::new(),
+            list_filter_text: String::new(),
             search_focused: false,
             playlist_scroll: 0,
+            playlist_selected: None,
+            pending_slam_to_current: true,
+            pending_autoplay_radio: false,
+            last_now_playing_uri: None,
+            session_queue_prev: Vec::new(),
             pl_row_targets: Vec::new(),
             auto_loaded_liked: false,
             auto_loaded_recent: false,
             lyrics_scroll: 0,
             lyrics_manual_scroll_until: None,
             last_lyrics_track_uri: String::new(),
+            options_state: OptionsWindowState::default(),
+            update_state: UpdateUiState::Idle,
             cached_skins,
             active_skin_name: initial_skin_name,
-            eq_preset_idx: 0,
+            eq_preset_idx,
             vis_mode: ClassicVisMode::Spectrum,
             status_flash: None,
             active_popup: None,
@@ -280,8 +343,54 @@ impl AstoriaController {
             should_quit: false,
             keep_soloist_on_exit: false,
         };
+        if !cli.audio_paths.is_empty() {
+            app.add_local_paths(cli.audio_paths, true);
+        }
         app.rebuild_render_snapshot(None, None);
         app
+    }
+
+    fn spawn_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading(_)
+        ) {
+            return;
+        }
+        if !silent {
+            self.update_state = UpdateUiState::Checking;
+        }
+        let tx = self.bg_tx.clone();
+        let wake = self.wake.clone();
+        self.tokio_rt.spawn(async move {
+            let result = updater::check_for_update().await;
+            let _ = tx.send(BgEvent::UpdateCheckDone { silent, result });
+            wake.wake();
+        });
+    }
+
+    fn spawn_apply_update(&mut self) {
+        let info = match &self.update_state {
+            UpdateUiState::Available(info) => info.clone(),
+            _ => return,
+        };
+        self.update_state = UpdateUiState::Downloading(info.version.clone());
+        self.flash(format!("DOWNLOADING ASTORIA v{}...", info.version));
+        let tx = self.bg_tx.clone();
+        let wake = self.wake.clone();
+        self.tokio_rt.spawn(async move {
+            let result = updater::download_and_apply_update(&info).await;
+            let _ = tx.send(BgEvent::UpdateApplyDone(result));
+            wake.wake();
+        });
+    }
+
+    fn is_global_search_bar(&self) -> bool {
+        self.active_tab == ClassicPlTab::Search && self.breadcrumb.is_none()
+    }
+
+    fn has_radio_tab(&self) -> bool {
+        !self.sp_snap.radio_tracks.is_empty() || self.sp_snap.radio_label.is_some()
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -308,7 +417,12 @@ impl AstoriaController {
         self.status_flash = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
     }
 
-    fn open_popup(&mut self, popup: ActivePopup, anchor: Option<ScreenRect>, ctx: &mut EngineContext) {
+    fn open_popup(
+        &mut self,
+        popup: ActivePopup,
+        anchor: Option<ScreenRect>,
+        ctx: &mut EngineContext,
+    ) {
         self.active_popup = Some(popup);
         self.popup_anchor = anchor;
         ctx.request_popup_repaint();
@@ -322,8 +436,37 @@ impl AstoriaController {
         }
     }
 
+    fn open_options_on_tab(&mut self, tab: OptionsTab, ctx: &mut EngineContext) {
+        self.options_state.tab = tab;
+        self.options_state.soloist_key_focused = tab == OptionsTab::Spotify;
+        self.options_state.museum_query_focused =
+            tab == OptionsTab::Skins && self.options_state.skin_subtab == OptionsSkinSubtab::Museum;
+        if tab == OptionsTab::Skins {
+            self.cached_skins = discover_cached_skins();
+        }
+        ctx.set_options_visible(true);
+        ctx.set_options_shaded(false);
+        ctx.request_options_repaint();
+    }
+
     fn anchor_point(pos: (i32, i32)) -> ScreenRect {
         ScreenRect::new(pos.0, pos.1, 0, 0)
+    }
+
+    fn now_playing_as_track(&self) -> Option<Track> {
+        let np = self.sp_snap.now_playing.as_ref()?;
+        Some(Track {
+            id: np.uri.clone(),
+            title: np.title.clone(),
+            artist: np.artist.clone(),
+            album: np.album.clone(),
+            duration_secs: Some(np.duration_secs.round() as u32),
+            provider: ProviderId::Spotify,
+            source: TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri: np.uri.clone(),
+            },
+        })
     }
 
     fn apply_skin_from_path(&mut self, path: &Path, ctx: &mut EngineContext) {
@@ -479,6 +622,7 @@ impl AstoriaController {
             if let Some(path) = trk.source.local_path() {
                 self.active_source = ActiveSource::Local;
                 self.local_index = Some(idx);
+                self.playlist_selected = Some(idx);
                 self.stopped_by_user = false;
                 self.paused_position_secs = None;
                 if self.sp_snap.play_state == PlayState::Playing {
@@ -524,6 +668,119 @@ impl AstoriaController {
         self.spotify.play_uri(uri);
     }
 
+    fn play_spotify_track_in_context(&mut self, context_uri: String, track_uri: String) {
+        self.active_source = ActiveSource::Spotify;
+        self.stopped_by_user = false;
+        self.paused_position_secs = None;
+        if self.audio.snapshot().state == PlayState::Playing {
+            self.audio.stop();
+        }
+        self.spotify.play_track_in_context(context_uri, track_uri);
+    }
+
+    fn play_spotify_radio_from(&mut self, start_uri: String) {
+        let uris: Vec<String> = self
+            .sp_snap
+            .radio_tracks
+            .iter()
+            .filter_map(|t| t.source.spotify_uri().map(str::to_string))
+            .collect();
+        if uris.is_empty() {
+            self.play_spotify_track(start_uri);
+            return;
+        }
+        self.active_source = ActiveSource::Spotify;
+        self.stopped_by_user = false;
+        self.paused_position_secs = None;
+        if self.audio.snapshot().state == PlayState::Playing {
+            self.audio.stop();
+        }
+        let ctx_uri = format!("spotify:station:track:{}", start_uri.trim_start_matches("spotify:track:"));
+        self.spotify.play_track_list(ctx_uri, uris, start_uri);
+    }
+
+    fn start_song_radio_for(&mut self, uri: String, title: String, autoplay: bool) {
+        self.active_tab = ClassicPlTab::Radio;
+        self.breadcrumb = None;
+        self.drill_playlist_id = None;
+        self.list_filter_text.clear();
+        self.playlist_scroll = 0;
+        self.playlist_selected = None;
+        self.pending_slam_to_current = true;
+        self.pending_autoplay_radio = autoplay;
+        self.spotify.start_track_radio(uri, title);
+    }
+
+    fn activate_playlist_row(&mut self, idx: usize, ctx: &mut EngineContext) {
+        let Some(target) = self.pl_row_targets.get(idx).cloned() else {
+            return;
+        };
+        self.playlist_selected = Some(idx);
+        match target {
+            PlRowTarget::SpotifyTrack {
+                track,
+                context_uri,
+                is_radio,
+                ..
+            } => {
+                if let Some(uri) = track.source.spotify_uri() {
+                    if is_radio {
+                        self.play_spotify_radio_from(uri.to_string());
+                    } else if let Some(ctx_uri) = context_uri {
+                        self.play_spotify_track_in_context(ctx_uri, uri.to_string());
+                    } else {
+                        self.play_spotify_track(uri.to_string());
+                    }
+                }
+            }
+            PlRowTarget::LocalTrack(li) => self.play_local_index(li),
+            PlRowTarget::SpotifyPlaylist { id, name } => {
+                self.breadcrumb = Some(name.clone());
+                self.drill_playlist_id = Some(id.clone());
+                self.list_filter_text.clear();
+                self.playlist_scroll = 0;
+                self.playlist_selected = None;
+                self.pending_slam_to_current = true;
+                self.spotify.load_playlist_tracks(id, name);
+            }
+            PlRowTarget::StartDj => {
+                self.active_source = ActiveSource::Spotify;
+                self.stopped_by_user = false;
+                self.paused_position_secs = None;
+                self.spotify.start_dj();
+            }
+            PlRowTarget::DjNextVibe => {
+                self.active_source = ActiveSource::Spotify;
+                self.stopped_by_user = false;
+                self.paused_position_secs = None;
+                self.spotify.dj_switch_vibe();
+                self.flash("AI DJ: SWITCHING VIBE...");
+            }
+            PlRowTarget::RefreshDevices => {
+                self.spotify.load_devices();
+                self.flash("REFRESHING CONNECT DEVICES...");
+            }
+            PlRowTarget::SpotifyDevice { id, name } => {
+                self.active_source = ActiveSource::Spotify;
+                self.spotify.transfer_playback(id);
+                self.flash(format!("TRANSFERRING TO {name}"));
+            }
+            PlRowTarget::SignInSpotify => self.spotify.sign_in_oauth(),
+            PlRowTarget::OpenSoloistSetup => {
+                self.open_options_on_tab(OptionsTab::Spotify, ctx);
+            }
+            PlRowTarget::OpenLocalFiles => {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Audio Files", AUDIO_PICKER_EXTS)
+                    .pick_files()
+                {
+                    self.add_local_paths(files, true);
+                }
+            }
+            PlRowTarget::InfoOnly => {}
+        }
+    }
+
     fn cmd_play(&mut self) {
         match self.active_source {
             ActiveSource::Spotify => {
@@ -543,7 +800,10 @@ impl AstoriaController {
             ActiveSource::Local => {
                 let asnap = self.audio.snapshot();
                 if asnap.state == PlayState::Stopped {
-                    if let Some(idx) = self.local_index.or_else(|| (!self.local_tracks.is_empty()).then_some(0)) {
+                    if let Some(idx) = self
+                        .local_index
+                        .or_else(|| (!self.local_tracks.is_empty()).then_some(0))
+                    {
                         self.play_local_index(idx);
                     }
                 } else {
@@ -595,6 +855,7 @@ impl AstoriaController {
             ActiveSource::Spotify => {
                 self.stopped_by_user = false;
                 self.paused_position_secs = None;
+                self.pending_slam_to_current = true;
                 self.spotify.next_connect();
             }
             ActiveSource::Local => {
@@ -615,6 +876,7 @@ impl AstoriaController {
             ActiveSource::Spotify => {
                 self.stopped_by_user = false;
                 self.paused_position_secs = None;
+                self.pending_slam_to_current = true;
                 self.spotify.prev_connect();
             }
             ActiveSource::Local => {
@@ -668,22 +930,40 @@ impl AstoriaController {
         self.mark_settings_dirty();
     }
 
+    fn cmd_set_shuffle_mode(&mut self, shuffle: bool, smart: bool) {
+        self.settings.shuffle = shuffle || smart;
+        self.settings.smart_shuffle = smart;
+        self.spotify.set_shuffle_mode(self.settings.shuffle, smart);
+        self.mark_settings_dirty();
+        self.flash(if smart {
+            "SMART SHUFFLE"
+        } else if self.settings.shuffle {
+            "SHUFFLE: ON"
+        } else {
+            "SHUFFLE: OFF"
+        });
+    }
+
     fn cmd_cycle_shuffle(&mut self) {
         let (next_shuf, next_smart) = match (self.settings.shuffle, self.settings.smart_shuffle) {
             (false, _) => (true, false),
             (true, false) => (true, true),
             (true, true) => (false, false),
         };
-        self.settings.shuffle = next_shuf;
-        self.settings.smart_shuffle = next_smart;
-        self.spotify.set_shuffle_mode(next_shuf, next_smart);
+        self.cmd_set_shuffle_mode(next_shuf, next_smart);
+    }
+
+    fn cmd_set_repeat_mode(&mut self, repeat_all: bool, repeat_one: bool) {
+        self.settings.repeat = repeat_all && !repeat_one;
+        self.settings.repeat_track = repeat_one;
+        self.spotify.set_repeat(self.settings.repeat, repeat_one);
         self.mark_settings_dirty();
-        self.flash(if next_smart {
-            "SMART SHUFFLE"
-        } else if next_shuf {
-            "SHUFFLE: ON"
+        self.flash(if repeat_one {
+            "REPEAT: ONE"
+        } else if self.settings.repeat {
+            "REPEAT: ALL"
         } else {
-            "SHUFFLE: OFF"
+            "REPEAT: OFF"
         });
     }
 
@@ -693,39 +973,46 @@ impl AstoriaController {
             (true, false) => (false, true),
             _ => (false, false),
         };
-        self.settings.repeat = next_all;
-        self.settings.repeat_track = next_one;
-        self.spotify.set_repeat(next_all, next_one);
-        self.mark_settings_dirty();
-        self.flash(if next_one {
-            "REPEAT: ONE"
-        } else if next_all {
-            "REPEAT: ALL"
-        } else {
-            "REPEAT: OFF"
-        });
+        self.cmd_set_repeat_mode(next_all, next_one);
+    }
+
+    fn playlist_name_for_id(&self, pid: &str) -> String {
+        self.sp_snap
+            .playlists
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "PLAYLIST".to_string())
     }
 
     fn cmd_toggle_like_now_playing(&mut self) {
-        if let Some(uri) = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone()) {
-            let was_liked = self.sp_snap.liked_uris.contains(&uri);
-            self.spotify.toggle_saved_track(uri);
+        if let Some(np) = self.sp_snap.now_playing.clone() {
+            let was_liked = self.sp_snap.liked_uris.contains(&np.uri);
+            self.spotify.toggle_saved_track(np.uri);
             self.flash(if was_liked {
-                "REMOVED FROM LIKED SONGS"
+                format!("- REMOVED FROM LIKED: {}", np.title)
             } else {
-                "SAVED TO LIKED SONGS"
+                format!("+ SAVED TO LIKED: {}", np.title)
             });
         }
     }
 
+    fn cmd_apply_eq_preset(&mut self, idx: usize) {
+        if let Some((name, bands)) = EQ_PRESETS.get(idx) {
+            self.eq_preset_idx = idx;
+            self.settings.eq_bands_db = *bands;
+            if idx != 0 {
+                self.settings.eq_enabled = true;
+            }
+            self.push_eq();
+            self.mark_settings_dirty();
+            self.flash(format!("EQ PRESET: {name}"));
+        }
+    }
+
     fn cmd_cycle_eq_preset(&mut self) {
-        self.eq_preset_idx = (self.eq_preset_idx + 1) % EQ_PRESETS.len();
-        let (name, bands) = EQ_PRESETS[self.eq_preset_idx];
-        self.settings.eq_bands_db = bands;
-        self.settings.eq_enabled = true;
-        self.push_eq();
-        self.mark_settings_dirty();
-        self.flash(format!("EQ PRESET: {name}"));
+        let next = (self.eq_preset_idx + 1) % EQ_PRESETS.len();
+        self.cmd_apply_eq_preset(next);
     }
 
     fn push_eq(&self) {
@@ -759,13 +1046,8 @@ impl AstoriaController {
     fn spawn_museum_search(&mut self, query: String) {
         let tx = self.bg_tx.clone();
         let wake = self.wake.clone();
-        if let Some(ActivePopup::MuseumDialog {
-            loading, status, ..
-        }) = self.active_popup.as_mut()
-        {
-            *loading = true;
-            *status = Some("Searching Archive.org...".to_string());
-        }
+        self.options_state.museum_loading = true;
+        self.options_state.museum_status = Some("Searching Archive.org...".to_string());
         self.tokio_rt.spawn(async move {
             let res = skin_museum::search_museum(query).await;
             let _ = tx.send(BgEvent::MuseumSearchDone(res));
@@ -776,9 +1058,7 @@ impl AstoriaController {
     fn spawn_museum_download(&mut self, identifier: String, title: String) {
         let tx = self.bg_tx.clone();
         let wake = self.wake.clone();
-        if let Some(ActivePopup::MuseumDialog { status, .. }) = self.active_popup.as_mut() {
-            *status = Some(format!("Downloading {title}..."));
-        }
+        self.options_state.museum_status = Some(format!("Downloading {title}..."));
         self.tokio_rt.spawn(async move {
             let res = skin_museum::download_museum_skin(identifier, title).await;
             let _ = tx.send(BgEvent::MuseumDownloadDone(res));
@@ -791,20 +1071,27 @@ impl AstoriaController {
         self.breadcrumb = None;
         self.drill_playlist_id = None;
         self.playlist_scroll = 0;
+        self.playlist_selected = None;
+        self.pending_slam_to_current = matches!(
+            tab,
+            ClassicPlTab::Queue | ClassicPlTab::Liked | ClassicPlTab::Recent | ClassicPlTab::Radio
+        );
+        if tab == ClassicPlTab::Search {
+            self.search_focused = true;
+        }
         let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
         if connected {
             match tab {
                 ClassicPlTab::Queue => self.spotify.refresh_queue(),
+                ClassicPlTab::Search => {}
                 ClassicPlTab::Playlists => {
                     if self.sp_snap.playlists.is_empty() {
                         self.spotify.refresh_playlists();
                     }
                 }
                 ClassicPlTab::Liked => {
-                    if !self.auto_loaded_liked || self.sp_snap.active_tracks.is_empty() {
+                    if !self.auto_loaded_liked || self.sp_snap.liked_tracks.is_empty() {
                         self.auto_loaded_liked = true;
-                        self.spotify.load_liked_songs();
-                    } else {
                         self.spotify.load_liked_songs();
                     }
                 }
@@ -812,21 +1099,25 @@ impl AstoriaController {
                     self.auto_loaded_recent = true;
                     self.spotify.load_recently_played();
                 }
+                ClassicPlTab::Radio => {}
                 ClassicPlTab::Devices => self.spotify.load_devices(),
                 ClassicPlTab::Dj => {}
             }
         }
     }
 
-    fn submit_inline_search(&mut self) {
-        let q = self.search_text.trim().to_string();
+    fn submit_global_spotify_search(&mut self, query: String) {
+        let q = query.trim().to_string();
         if q.is_empty() {
             return;
         }
+        self.global_search_text = q.clone();
+        self.active_tab = ClassicPlTab::Search;
+        self.breadcrumb = None;
+        self.drill_playlist_id = None;
         self.search_focused = false;
         self.playlist_scroll = 0;
-        self.drill_playlist_id = None;
-        self.breadcrumb = Some(format!("SEARCH: {q}"));
+        self.playlist_selected = None;
         if matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. }) {
             self.spotify.search(q);
         } else {
@@ -839,36 +1130,77 @@ impl AstoriaController {
         let mut rows = Vec::new();
         let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
         let cur_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.as_str());
+        let filter_low = if self.is_global_search_bar() {
+            String::new()
+        } else {
+            self.list_filter_text.trim().to_ascii_lowercase()
+        };
+
+        let push_spotify_track = |rows: &mut Vec<ClassicTrackRow>,
+                                  targets: &mut Vec<PlRowTarget>,
+                                  trk: &Track,
+                                  is_cur: bool,
+                                  playlist_id: Option<String>,
+                                  context_uri: Option<String>,
+                                  is_radio: bool,
+                                  liked_uris: &std::collections::HashSet<String>,
+                                  filter_low: &str| {
+            let liked_mark = trk
+                .source
+                .spotify_uri()
+                .is_some_and(|u| liked_uris.contains(u));
+            let label = if liked_mark {
+                format!("* {} - {}", trk.artist, trk.title)
+            } else {
+                format!("{} - {}", trk.artist, trk.title)
+            };
+            if !filter_low.is_empty()
+                && !label.to_ascii_lowercase().contains(filter_low)
+                && !trk.album.to_ascii_lowercase().contains(filter_low)
+            {
+                return;
+            }
+            rows.push(ClassicTrackRow {
+                label,
+                duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
+                is_current: is_cur,
+            });
+            targets.push(PlRowTarget::SpotifyTrack {
+                track: trk.clone(),
+                playlist_id,
+                context_uri,
+                is_radio,
+            });
+        };
 
         if self.breadcrumb.is_some() {
+            let ctx_uri = self
+                .drill_playlist_id
+                .as_ref()
+                .map(|pid| format!("spotify:playlist:{pid}"));
             for trk in &self.sp_snap.active_tracks {
                 let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                let dur = trk.duration_secs.map(fmt_mmss).unwrap_or_default();
-                let liked_mark = trk
-                    .source
-                    .spotify_uri()
-                    .is_some_and(|u| self.sp_snap.liked_uris.contains(u));
-                let label = if liked_mark {
-                    format!("* {} - {}", trk.artist, trk.title)
-                } else {
-                    format!("{} - {}", trk.artist, trk.title)
-                };
-                rows.push(ClassicTrackRow {
-                    label,
-                    duration_text: dur,
-                    is_current: is_cur,
-                });
-                self.pl_row_targets.push(PlRowTarget::SpotifyTrack {
-                    track: trk.clone(),
-                    playlist_id: self.drill_playlist_id.clone(),
-                });
+                push_spotify_track(
+                    &mut rows,
+                    &mut self.pl_row_targets,
+                    trk,
+                    is_cur,
+                    self.drill_playlist_id.clone(),
+                    ctx_uri.clone(),
+                    false,
+                    &self.sp_snap.liked_uris,
+                    &filter_low,
+                );
             }
             if rows.is_empty() {
-                let msg = self
-                    .sp_snap
-                    .busy_message
-                    .clone()
-                    .unwrap_or_else(|| "NO TRACKS FOUND".to_string());
+                let msg = if !filter_low.is_empty() {
+                    format!("NO MATCHES FOR \"{}\"", self.list_filter_text.trim())
+                } else {
+                    self.sp_snap
+                        .busy_message
+                        .clone()
+                        .unwrap_or_else(|| "NO TRACKS FOUND".to_string())
+                };
                 rows.push(ClassicTrackRow {
                     label: msg,
                     duration_text: String::new(),
@@ -883,12 +1215,26 @@ impl AstoriaController {
             ClassicPlTab::Queue => {
                 if self.active_source == ActiveSource::Local && !self.local_tracks.is_empty() {
                     for (i, trk) in self.local_tracks.iter().enumerate() {
+                        let label = format!("{} - {}", trk.artist, trk.title);
+                        if !filter_low.is_empty()
+                            && !label.to_ascii_lowercase().contains(&filter_low)
+                        {
+                            continue;
+                        }
                         rows.push(ClassicTrackRow {
-                            label: format!("{} - {}", trk.artist, trk.title),
+                            label,
                             duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
                             is_current: self.local_index == Some(i),
                         });
                         self.pl_row_targets.push(PlRowTarget::LocalTrack(i));
+                    }
+                    if rows.is_empty() && !filter_low.is_empty() {
+                        rows.push(ClassicTrackRow {
+                            label: format!("NO MATCHES FOR \"{}\"", self.list_filter_text.trim()),
+                            duration_text: String::new(),
+                            is_current: false,
+                        });
+                        self.pl_row_targets.push(PlRowTarget::InfoOnly);
                     }
                     return rows;
                 }
@@ -913,58 +1259,100 @@ impl AstoriaController {
                     self.pl_row_targets.push(PlRowTarget::OpenLocalFiles);
                     return rows;
                 }
-                if let Some(ref np) = self.sp_snap.now_playing {
-                    let trk = Track {
-                        id: np.uri.clone(),
-                        title: np.title.clone(),
-                        artist: np.artist.clone(),
-                        album: np.album.clone(),
-                        duration_secs: Some(np.duration_secs.round() as u32),
-                        provider: ProviderId::Spotify,
-                        source: TrackSource::RemoteUri {
-                            provider: ProviderId::Spotify,
-                            uri: np.uri.clone(),
-                        },
-                    };
-                    let liked = self.sp_snap.liked_uris.contains(&np.uri);
-                    rows.push(ClassicTrackRow {
-                        label: format!(
-                            "{}{} - {}",
-                            if liked { "* " } else { "" },
-                            np.artist,
-                            np.title
-                        ),
-                        duration_text: fmt_mmss(np.duration_secs.round() as u32),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SpotifyTrack {
-                        track: trk,
-                        playlist_id: None,
-                    });
+                // Preserve previous queue tracks in-place before current & upcoming so advancing
+                // keeps #1, #2, ... intact and allows scrolling back through played songs.
+                let prev_list: &[Track] = if !self.sp_snap.queue_previous.is_empty() {
+                    &self.sp_snap.queue_previous
+                } else {
+                    &self.session_queue_prev
+                };
+                for trk in prev_list {
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        false,
+                        None,
+                        None,
+                        false,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
+                }
+                if let Some(np_trk) = self.now_playing_as_track() {
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        &np_trk,
+                        true,
+                        None,
+                        None,
+                        false,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
                 }
                 for trk in &self.sp_snap.queue_upcoming {
-                    let liked = trk
-                        .source
-                        .spotify_uri()
-                        .is_some_and(|u| self.sp_snap.liked_uris.contains(u));
-                    rows.push(ClassicTrackRow {
-                        label: format!(
-                            "{}{} - {}",
-                            if liked { "* " } else { "" },
-                            trk.artist,
-                            trk.title
-                        ),
-                        duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SpotifyTrack {
-                        track: trk.clone(),
-                        playlist_id: None,
-                    });
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        false,
+                        None,
+                        None,
+                        false,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
                 }
                 if rows.is_empty() {
+                    let msg = if !filter_low.is_empty() {
+                        format!("NO QUEUE MATCHES FOR \"{}\"", self.list_filter_text.trim())
+                    } else {
+                        "QUEUE EMPTY - PICK A PLAYLIST OR USE FIND TAB".to_string()
+                    };
                     rows.push(ClassicTrackRow {
-                        label: "QUEUE EMPTY - PICK A PLAYLIST OR SEARCH BELOW".to_string(),
+                        label: msg,
+                        duration_text: String::new(),
+                        is_current: false,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                }
+            }
+            ClassicPlTab::Search => {
+                if !connected {
+                    rows.push(ClassicTrackRow {
+                        label: "SIGN IN TO SPOTIFY TO SEARCH CATALOG".to_string(),
+                        duration_text: "CLICK".to_string(),
+                        is_current: true,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
+                    return rows;
+                }
+                for trk in &self.sp_snap.search_results {
+                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        is_cur,
+                        None,
+                        None,
+                        false,
+                        &self.sp_snap.liked_uris,
+                        "",
+                    );
+                }
+                if rows.is_empty() {
+                    let msg = if let Some(ref busy) = self.sp_snap.busy_message {
+                        busy.clone()
+                    } else if !self.sp_snap.search_query.is_empty() {
+                        format!("NO SPOTIFY RESULTS FOR \"{}\"", self.sp_snap.search_query)
+                    } else {
+                        "TYPE BELOW + ENTER OR GO TO SEARCH SPOTIFY".to_string()
+                    };
+                    rows.push(ClassicTrackRow {
+                        label: msg,
                         duration_text: String::new(),
                         is_current: false,
                     });
@@ -982,10 +1370,20 @@ impl AstoriaController {
                     return rows;
                 }
                 for pl in &self.sp_snap.playlists {
+                    if !filter_low.is_empty()
+                        && !pl.name.to_ascii_lowercase().contains(&filter_low)
+                        && !pl.owner.to_ascii_lowercase().contains(&filter_low)
+                    {
+                        continue;
+                    }
                     rows.push(ClassicTrackRow {
                         label: pl.name.clone(),
                         duration_text: format!("{} TRK", pl.track_count),
-                        is_current: false,
+                        is_current: self
+                            .sp_snap
+                            .context_uri
+                            .as_deref()
+                            .is_some_and(|c| c.ends_with(&pl.id)),
                     });
                     self.pl_row_targets.push(PlRowTarget::SpotifyPlaylist {
                         id: pl.id.clone(),
@@ -993,19 +1391,23 @@ impl AstoriaController {
                     });
                 }
                 if rows.is_empty() {
-                    rows.push(ClassicTrackRow {
-                        label: self
-                            .sp_snap
+                    let msg = if !filter_low.is_empty() {
+                        format!("NO PLAYLISTS MATCH \"{}\"", self.list_filter_text.trim())
+                    } else {
+                        self.sp_snap
                             .busy_message
                             .clone()
-                            .unwrap_or_else(|| "LOADING PLAYLISTS...".to_string()),
+                            .unwrap_or_else(|| "LOADING PLAYLISTS...".to_string())
+                    };
+                    rows.push(ClassicTrackRow {
+                        label: msg,
                         duration_text: String::new(),
                         is_current: false,
                     });
                     self.pl_row_targets.push(PlRowTarget::InfoOnly);
                 }
             }
-            ClassicPlTab::Liked | ClassicPlTab::Recent => {
+            ClassicPlTab::Liked => {
                 if !connected {
                     rows.push(ClassicTrackRow {
                         label: "SIGN IN TO SPOTIFY FIRST".to_string(),
@@ -1015,34 +1417,119 @@ impl AstoriaController {
                     self.pl_row_targets.push(PlRowTarget::SignInSpotify);
                     return rows;
                 }
-                for trk in &self.sp_snap.active_tracks {
+                let collection_ctx = self
+                    .sp_snap
+                    .owner_username
+                    .as_ref()
+                    .map(|u| format!("spotify:user:{u}:collection"));
+                for trk in &self.sp_snap.liked_tracks {
                     let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                    let liked = trk
-                        .source
-                        .spotify_uri()
-                        .is_some_and(|u| self.sp_snap.liked_uris.contains(u));
-                    rows.push(ClassicTrackRow {
-                        label: format!(
-                            "{}{} - {}",
-                            if liked { "* " } else { "" },
-                            trk.artist,
-                            trk.title
-                        ),
-                        duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
-                        is_current: is_cur,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SpotifyTrack {
-                        track: trk.clone(),
-                        playlist_id: None,
-                    });
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        is_cur,
+                        None,
+                        collection_ctx.clone(),
+                        false,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
                 }
                 if rows.is_empty() {
-                    rows.push(ClassicTrackRow {
-                        label: self
-                            .sp_snap
+                    let msg = if !filter_low.is_empty() {
+                        format!("NO LIKED MATCHES FOR \"{}\"", self.list_filter_text.trim())
+                    } else {
+                        self.sp_snap
                             .busy_message
                             .clone()
-                            .unwrap_or_else(|| "LOADING TRACKS...".to_string()),
+                            .unwrap_or_else(|| "LOADING LIKED SONGS...".to_string())
+                    };
+                    rows.push(ClassicTrackRow {
+                        label: msg,
+                        duration_text: String::new(),
+                        is_current: false,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                }
+            }
+            ClassicPlTab::Recent => {
+                if !connected {
+                    rows.push(ClassicTrackRow {
+                        label: "SIGN IN TO SPOTIFY FIRST".to_string(),
+                        duration_text: "CLICK".to_string(),
+                        is_current: true,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
+                    return rows;
+                }
+                for trk in &self.sp_snap.recent_tracks {
+                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        is_cur,
+                        None,
+                        None,
+                        false,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
+                }
+                if rows.is_empty() {
+                    let msg = if !filter_low.is_empty() {
+                        format!("NO RECENT MATCHES FOR \"{}\"", self.list_filter_text.trim())
+                    } else {
+                        self.sp_snap
+                            .busy_message
+                            .clone()
+                            .unwrap_or_else(|| "LOADING RECENTLY PLAYED...".to_string())
+                    };
+                    rows.push(ClassicTrackRow {
+                        label: msg,
+                        duration_text: String::new(),
+                        is_current: false,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                }
+            }
+            ClassicPlTab::Radio => {
+                if !connected {
+                    rows.push(ClassicTrackRow {
+                        label: "SIGN IN TO SPOTIFY FOR SONG RADIO".to_string(),
+                        duration_text: "CLICK".to_string(),
+                        is_current: true,
+                    });
+                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
+                    return rows;
+                }
+                for trk in &self.sp_snap.radio_tracks {
+                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                    push_spotify_track(
+                        &mut rows,
+                        &mut self.pl_row_targets,
+                        trk,
+                        is_cur,
+                        None,
+                        None,
+                        true,
+                        &self.sp_snap.liked_uris,
+                        &filter_low,
+                    );
+                }
+                if rows.is_empty() {
+                    let msg = if !filter_low.is_empty() {
+                        format!("NO RADIO MATCHES FOR \"{}\"", self.list_filter_text.trim())
+                    } else {
+                        self.sp_snap
+                            .busy_message
+                            .clone()
+                            .or_else(|| self.sp_snap.radio_label.clone())
+                            .unwrap_or_else(|| "LOADING SONG RADIO...".to_string())
+                    };
+                    rows.push(ClassicTrackRow {
+                        label: msg,
                         duration_text: String::new(),
                         is_current: false,
                     });
@@ -1102,6 +1589,11 @@ impl AstoriaController {
                 });
                 self.pl_row_targets.push(PlRowTarget::RefreshDevices);
                 for dev in &self.sp_snap.devices {
+                    if !filter_low.is_empty()
+                        && !dev.name.to_ascii_lowercase().contains(&filter_low)
+                    {
+                        continue;
+                    }
                     rows.push(ClassicTrackRow {
                         label: format!(
                             "{}{}",
@@ -1130,83 +1622,118 @@ impl AstoriaController {
         let bus_vis = self.audio.shared_bus().vis_snapshot();
         let rows = self.build_playlist_rows();
 
-        let (play_state, elapsed_secs, duration_secs, bitrate_kbps, sample_rate_khz, track_marquee, win_title, is_playing) =
-            match self.active_source {
-                ActiveSource::Spotify => {
-                    let ps = if self.stopped_by_user {
-                        ClassicPlayState::Stopped
-                    } else if self.paused_position_secs.is_some()
-                        || self.sp_snap.play_state == PlayState::Paused
-                    {
-                        ClassicPlayState::Paused
-                    } else if self.sp_snap.play_state == PlayState::Playing {
-                        ClassicPlayState::Playing
-                    } else {
-                        ClassicPlayState::Stopped
-                    };
-                    let pos = self.current_spotify_position_secs().round() as u32;
-                    let dur = self
-                        .sp_snap
-                        .now_playing
-                        .as_ref()
-                        .map_or(0, |n| n.duration_secs.round() as u32);
-                    let marquee = if let Some((ref msg, until)) = self.status_flash {
-                        if Instant::now() < until {
-                            msg.clone()
-                        } else {
-                            self.default_spotify_marquee()
-                        }
+        // Clamp selection and slam scroll/selection to newly active track on Shuffle/Next/Prev
+        if let Some(sel) = self.playlist_selected {
+            if sel >= rows.len() {
+                self.playlist_selected = None;
+            }
+        }
+        let pl_h = dock_opt.map_or(self.settings.pl_height, |d| d.pl_height);
+        let vis_rows = playlist_visible_rows_for(pl_h, true);
+        let max_pl_scroll = rows.len().saturating_sub(vis_rows);
+        if self.playlist_scroll > max_pl_scroll {
+            self.playlist_scroll = max_pl_scroll;
+        }
+        if self.pending_slam_to_current && self.list_filter_text.trim().is_empty() {
+            let is_placeholder =
+                rows.len() == 1 && matches!(self.pl_row_targets.first(), Some(PlRowTarget::InfoOnly));
+            if let Some(cur_idx) = rows.iter().position(|r| r.is_current) {
+                if !is_placeholder {
+                    self.playlist_selected = Some(cur_idx);
+                    let target_scroll = cur_idx.saturating_sub(vis_rows / 3).min(max_pl_scroll);
+                    self.playlist_scroll = target_scroll;
+                    self.pending_slam_to_current = false;
+                }
+            } else if !rows.is_empty() && !is_placeholder {
+                self.pending_slam_to_current = false;
+            }
+        }
+
+        let (
+            play_state,
+            elapsed_secs,
+            duration_secs,
+            bitrate_kbps,
+            sample_rate_khz,
+            track_marquee,
+            win_title,
+            is_playing,
+        ) = match self.active_source {
+            ActiveSource::Spotify => {
+                let ps = if self.stopped_by_user {
+                    ClassicPlayState::Stopped
+                } else if self.paused_position_secs.is_some()
+                    || self.sp_snap.play_state == PlayState::Paused
+                {
+                    ClassicPlayState::Paused
+                } else if self.sp_snap.play_state == PlayState::Playing {
+                    ClassicPlayState::Playing
+                } else {
+                    ClassicPlayState::Stopped
+                };
+                let pos = self.current_spotify_position_secs().round() as u32;
+                let dur = self
+                    .sp_snap
+                    .now_playing
+                    .as_ref()
+                    .map_or(0, |n| n.duration_secs.round() as u32);
+                let marquee = if let Some((ref msg, until)) = self.status_flash {
+                    if Instant::now() < until {
+                        msg.clone()
                     } else {
                         self.default_spotify_marquee()
-                    };
-                    let title = if let Some(ref np) = self.sp_snap.now_playing {
-                        format!("{} - {} - Astoria", np.artist, np.title)
-                    } else {
-                        "Astoria".to_string()
-                    };
-                    (
-                        ps,
-                        pos,
-                        dur,
-                        self.sp_snap.bitrate_kbps,
-                        44u32,
-                        marquee,
-                        title,
-                        ps == ClassicPlayState::Playing,
-                    )
-                }
-                ActiveSource::Local => {
-                    let ps = match asnap.state {
-                        PlayState::Playing => ClassicPlayState::Playing,
-                        PlayState::Paused => ClassicPlayState::Paused,
-                        PlayState::Stopped => ClassicPlayState::Stopped,
-                    };
-                    let marquee = if let Some((ref msg, until)) = self.status_flash {
-                        if Instant::now() < until {
-                            msg.clone()
-                        } else {
-                            self.default_local_marquee()
-                        }
+                    }
+                } else {
+                    self.default_spotify_marquee()
+                };
+                let title = if let Some(ref np) = self.sp_snap.now_playing {
+                    format!("{} - {} - Astoria", np.artist, np.title)
+                } else {
+                    "Astoria".to_string()
+                };
+                (
+                    ps,
+                    pos,
+                    dur,
+                    self.sp_snap.bitrate_kbps,
+                    44u32,
+                    marquee,
+                    title,
+                    ps == ClassicPlayState::Playing,
+                )
+            }
+            ActiveSource::Local => {
+                let ps = match asnap.state {
+                    PlayState::Playing => ClassicPlayState::Playing,
+                    PlayState::Paused => ClassicPlayState::Paused,
+                    PlayState::Stopped => ClassicPlayState::Stopped,
+                };
+                let marquee = if let Some((ref msg, until)) = self.status_flash {
+                    if Instant::now() < until {
+                        msg.clone()
                     } else {
                         self.default_local_marquee()
-                    };
-                    let title = self
-                        .local_index
-                        .and_then(|i| self.local_tracks.get(i))
-                        .map(|t| format!("{} - {} - Astoria", t.artist, t.title))
-                        .unwrap_or_else(|| "Astoria".to_string());
-                    (
-                        ps,
-                        asnap.position_secs.round() as u32,
-                        asnap.duration_secs.round() as u32,
-                        asnap.bitrate_kbps,
-                        (asnap.sample_rate_hz / 1000).max(1),
-                        marquee,
-                        title,
-                        ps == ClassicPlayState::Playing,
-                    )
-                }
-            };
+                    }
+                } else {
+                    self.default_local_marquee()
+                };
+                let title = self
+                    .local_index
+                    .and_then(|i| self.local_tracks.get(i))
+                    .map(|t| format!("{} - {} - Astoria", t.artist, t.title))
+                    .unwrap_or_else(|| "Astoria".to_string());
+                (
+                    ps,
+                    asnap.position_secs.round() as u32,
+                    asnap.duration_secs.round() as u32,
+                    asnap.bitrate_kbps,
+                    (asnap.sample_rate_hz / 1000).max(1),
+                    marquee,
+                    title,
+                    ps == ClassicPlayState::Playing,
+                )
+            }
+        };
 
         let (bars, peaks, osc) = match self.active_source {
             ActiveSource::Spotify => (
@@ -1224,7 +1751,12 @@ impl AstoriaController {
             if let Some(ref np) = self.sp_snap.now_playing {
                 let title = format!("{} - {}", np.artist, np.title);
                 if self.sp_snap.lyrics.loading {
-                    (title, Vec::new(), None, Some("LOADING SYNCED LYRICS...".to_string()))
+                    (
+                        title,
+                        Vec::new(),
+                        None,
+                        Some("LOADING SYNCED LYRICS...".to_string()),
+                    )
                 } else if !self.sp_snap.lyrics.lines.is_empty() {
                     let pos_ms = (self.current_spotify_position_secs() * 1000.0).round() as u64;
                     let active = active_lyric_line_index(
@@ -1272,11 +1804,18 @@ impl AstoriaController {
                 )
             };
 
+        let active_bar_text = if self.is_global_search_bar() {
+            self.global_search_text.clone()
+        } else {
+            self.list_filter_text.clone()
+        };
+
         let mut rs = ClassicRenderState::default();
         rs.play_state = play_state;
         rs.elapsed_secs = elapsed_secs;
         rs.duration_secs = duration_secs;
         rs.time_remaining = self.settings.time_remaining;
+        rs.always_on_top = self.settings.always_on_top;
         rs.track_marquee = track_marquee;
         rs.bitrate_kbps = bitrate_kbps;
         rs.sample_rate_khz = sample_rate_khz;
@@ -1298,44 +1837,82 @@ impl AstoriaController {
             ClassicRepeatMode::Off
         };
         rs.eq_enabled = self.settings.eq_enabled;
-        rs.eq_auto = self.sp_snap.autoplay_enabled;
+        rs.eq_auto = self.settings.normalize;
         rs.eq_preamp_db = self.settings.eq_preamp_db;
         rs.eq_bands_db = self.settings.eq_bands_db;
         rs.vis_mode = self.vis_mode;
         rs.playlist_rows = rows;
         rs.playlist_scroll = self.playlist_scroll;
+        rs.playlist_selected = self.playlist_selected;
         rs.pl_nav_enabled = true;
+        rs.pl_has_radio = self.has_radio_tab();
         rs.pl_active_tab = self.active_tab;
         rs.pl_breadcrumb = self.breadcrumb.clone();
-        rs.pl_search_text = self.search_text.clone();
+        let active_flash = self
+            .status_flash
+            .as_ref()
+            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()));
+        let now_playing_liked = self
+            .sp_snap
+            .now_playing
+            .as_ref()
+            .is_some_and(|n| self.sp_snap.liked_uris.contains(&n.uri));
+
+        rs.pl_search_text = active_bar_text;
         rs.pl_search_focused = self.search_focused;
+        rs.pl_status_flash = active_flash;
+        rs.now_playing_liked = now_playing_liked;
         rs.lyrics_title = lyrics_title;
         rs.lyrics_lines = lyrics_lines;
         rs.lyrics_active_line = lyrics_active;
         rs.lyrics_scroll = self.lyrics_scroll;
         rs.lyrics_status = lyrics_status;
 
-        let active_popup_spec = if let (Some(popup), Some(dock), Some((sq, mm))) =
-            (&self.active_popup, dock_opt, ctx_meta)
-        {
-            let mctx = MenuBuildContext {
-                settings: &self.settings,
-                dock,
-                spotify: &self.sp_snap,
-                cached_skins: &self.cached_skins,
-                active_skin_name: &self.active_skin_name,
-                scale_quality: sq,
-                move_resize_mode: mm,
-                vis_mode: self.vis_mode,
-                active_tab: self.active_tab,
-                eq_preset_name: EQ_PRESETS[self.eq_preset_idx].0,
-                has_local_tracks: !self.local_tracks.is_empty(),
-                has_now_playing_spotify: self.sp_snap.now_playing.is_some(),
+        let drill_playlist_editable = self.drill_playlist_id.as_deref().is_some_and(|pid| {
+            self.sp_snap
+                .playlists
+                .iter()
+                .any(|p| p.id == pid && p.can_edit)
+        });
+
+        let (active_popup_spec, options_content_spec) =
+            if let (Some(dock), Some((sq, mm))) = (dock_opt, ctx_meta) {
+                let mctx = MenuBuildContext {
+                    settings: &self.settings,
+                    dock,
+                    spotify: &self.sp_snap,
+                    cached_skins: &self.cached_skins,
+                    active_skin_name: &self.active_skin_name,
+                    scale_quality: sq,
+                    move_resize_mode: mm,
+                    vis_mode: self.vis_mode,
+                    active_tab: self.active_tab,
+                    eq_preset_idx: self.eq_preset_idx,
+                    eq_preset_name: EQ_PRESETS[self.eq_preset_idx].0,
+                    is_playing,
+                    has_local_tracks: !self.local_tracks.is_empty(),
+                    has_now_playing_spotify: self.sp_snap.now_playing.is_some(),
+                    now_playing_liked,
+                    has_active_filter: !self.list_filter_text.trim().is_empty()
+                        || !self.global_search_text.trim().is_empty(),
+                    has_radio: self.has_radio_tab(),
+                    drill_playlist_editable,
+                    options_tab: self.options_state.tab,
+                    update_state: &self.update_state,
+                };
+                let pop = self
+                    .active_popup
+                    .as_ref()
+                    .map(|p| build_popup_spec(p, &mctx));
+                let opt = if dock.options.visible {
+                    Some(build_options_window_spec(&self.options_state, &mctx))
+                } else {
+                    None
+                };
+                (pop, opt)
+            } else {
+                (None, None)
             };
-            Some(build_popup_spec(popup, &mctx))
-        } else {
-            None
-        };
 
         self.snapshot = EngineRenderSnapshot {
             render_state: rs,
@@ -1346,6 +1923,7 @@ impl AstoriaController {
             window_title: win_title,
             active_popup: active_popup_spec,
             popup_anchor: self.popup_anchor,
+            options_content: options_content_spec,
             dock_dirty_sync: false,
             sync_dock_layout: None,
         };
@@ -1384,6 +1962,76 @@ impl AstoriaController {
     }
 
     fn handle_dialog_action(&mut self, id: &str, ctx: &mut EngineContext) -> bool {
+        // 5th Dockable GEN.BMP Options window tab & layout navigation
+        match id {
+            "optwin:tab:display" => {
+                self.open_options_on_tab(OptionsTab::Display, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "optwin:tab:audio" => {
+                self.open_options_on_tab(OptionsTab::Audio, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "optwin:tab:spotify" => {
+                self.open_options_on_tab(OptionsTab::Spotify, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "optwin:tab:skins" => {
+                self.open_options_on_tab(OptionsTab::Skins, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "optwin:skins:local" => {
+                self.options_state.tab = OptionsTab::Skins;
+                self.options_state.skin_subtab = OptionsSkinSubtab::Local;
+                self.options_state.museum_query_focused = false;
+                self.cached_skins = discover_cached_skins();
+                ctx.request_options_repaint();
+                return false;
+            }
+            "optwin:skins:museum" => {
+                self.options_state.tab = OptionsTab::Skins;
+                self.options_state.skin_subtab = OptionsSkinSubtab::Museum;
+                self.options_state.museum_query_focused = true;
+                if self.options_state.museum_results.is_empty() && !self.options_state.museum_loading
+                {
+                    let q = self.options_state.museum_query.clone();
+                    self.spawn_museum_search(q);
+                }
+                ctx.request_options_repaint();
+                return false;
+            }
+            "optwin:toggle_expand" => {
+                ctx.toggle_options_expanded();
+                self.close_popup(ctx);
+                return false;
+            }
+            "win:open_options:display" => {
+                self.open_options_on_tab(OptionsTab::Display, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "win:open_options:audio" => {
+                self.open_options_on_tab(OptionsTab::Audio, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "win:open_options:spotify" => {
+                self.open_options_on_tab(OptionsTab::Spotify, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            "win:open_options:skins" => {
+                self.open_options_on_tab(OptionsTab::Skins, ctx);
+                self.close_popup(ctx);
+                return false;
+            }
+            _ => {}
+        }
+
         // Submenu navigation inside Main Winamp context menu
         match id {
             "sub:root" => {
@@ -1430,7 +2078,151 @@ impl AstoriaController {
             "app:reload_ui" => {
                 return self.trigger_hotswap_reload();
             }
+            "app:check_updates" => {
+                self.spawn_update_check(false);
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "app:apply_update" => {
+                self.spawn_apply_update();
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "app:open_releases" => {
+                let _ = open::that(RELEASES_PAGE_URL);
+                self.close_popup(ctx);
+                return false;
+            }
+            "app:open_release_notes" => {
+                let url = match &self.update_state {
+                    UpdateUiState::Available(info) => info.html_url.as_str(),
+                    _ => RELEASES_PAGE_URL,
+                };
+                let _ = open::that(url);
+                self.close_popup(ctx);
+                return false;
+            }
             _ => {}
+        }
+
+        // Playback / Transport / Vis / Clock / EQ menu actions
+        match id {
+            "pb:play_pause" => {
+                self.cmd_pause();
+                self.close_popup(ctx);
+                return false;
+            }
+            "pb:play" => {
+                self.cmd_play();
+                self.close_popup(ctx);
+                return false;
+            }
+            "pb:pause" => {
+                self.cmd_pause();
+                self.close_popup(ctx);
+                return false;
+            }
+            "pb:stop" => {
+                self.cmd_stop();
+                self.close_popup(ctx);
+                return false;
+            }
+            "pb:prev" => {
+                self.cmd_prev();
+                self.close_popup(ctx);
+                return false;
+            }
+            "pb:next" => {
+                self.cmd_next();
+                self.close_popup(ctx);
+                return false;
+            }
+            "shuf:off" => {
+                self.cmd_set_shuffle_mode(false, false);
+                self.close_popup(ctx);
+                return false;
+            }
+            "shuf:on" => {
+                self.cmd_set_shuffle_mode(true, false);
+                self.close_popup(ctx);
+                return false;
+            }
+            "shuf:smart" => {
+                self.cmd_set_shuffle_mode(true, true);
+                self.close_popup(ctx);
+                return false;
+            }
+            "rep:off" => {
+                self.cmd_set_repeat_mode(false, false);
+                self.close_popup(ctx);
+                return false;
+            }
+            "rep:all" => {
+                self.cmd_set_repeat_mode(true, false);
+                self.close_popup(ctx);
+                return false;
+            }
+            "rep:one" => {
+                self.cmd_set_repeat_mode(false, true);
+                self.close_popup(ctx);
+                return false;
+            }
+            "vis:spectrum" => {
+                self.vis_mode = ClassicVisMode::Spectrum;
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "vis:osc" => {
+                self.vis_mode = ClassicVisMode::Oscilloscope;
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "vis:off" => {
+                self.vis_mode = ClassicVisMode::Off;
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "clock:elapsed" => {
+                self.settings.time_remaining = false;
+                self.mark_settings_dirty();
+                self.close_popup(ctx);
+                return false;
+            }
+            "clock:remaining" => {
+                self.settings.time_remaining = true;
+                self.mark_settings_dirty();
+                self.close_popup(ctx);
+                return false;
+            }
+            "eq:toggle_on" => {
+                self.settings.eq_enabled = !self.settings.eq_enabled;
+                self.push_eq();
+                self.mark_settings_dirty();
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            "eq:reset_flat" => {
+                self.settings.eq_preamp_db = 0.0;
+                self.cmd_apply_eq_preset(0);
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+                return false;
+            }
+            _ => {}
+        }
+        if let Some(idx_str) = id.strip_prefix("eq:preset:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.cmd_apply_eq_preset(idx);
+                self.close_popup(ctx);
+                ctx.request_options_repaint();
+            }
+            return false;
         }
 
         // Play / local files actions
@@ -1459,6 +2251,7 @@ impl AstoriaController {
             self.settings.classic_show_eq = next;
             self.mark_settings_dirty();
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if id == "win:toggle_pl" {
@@ -1467,6 +2260,7 @@ impl AstoriaController {
             self.settings.classic_show_pl = next;
             self.mark_settings_dirty();
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if id == "win:toggle_lyrics" {
@@ -1479,6 +2273,16 @@ impl AstoriaController {
                 }
             }
             self.close_popup(ctx);
+            ctx.request_options_repaint();
+            return false;
+        }
+        if id == "win:toggle_options" {
+            let next = !ctx.dock_layout().options.visible;
+            if next {
+                self.cached_skins = discover_cached_skins();
+            }
+            ctx.set_options_visible(next);
+            self.close_popup(ctx);
             return false;
         }
         if id == "win:toggle_aot" {
@@ -1486,7 +2290,13 @@ impl AstoriaController {
             self.settings.always_on_top = next;
             ctx.set_always_on_top(next);
             self.mark_settings_dirty();
+            self.flash(if next {
+                "ALWAYS ON TOP: ON"
+            } else {
+                "ALWAYS ON TOP: OFF"
+            });
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if id == "win:shade_main" {
@@ -1509,18 +2319,47 @@ impl AstoriaController {
             self.close_popup(ctx);
             return false;
         }
+        if id == "win:shade_options" {
+            ctx.set_options_shaded(!ctx.dock_layout().options.shaded);
+            self.close_popup(ctx);
+            return false;
+        }
         if id == "win:reset_layout" {
             let cur = ctx.dock_layout();
             let fresh = DockLayout::default_stacked(
                 cur.main.rect.x,
                 cur.main.rect.y,
                 cur.scale_percent,
-                astoria_wsz::PL_HEIGHT,
+                PL_HEIGHT,
                 ctx.dpi_scale(),
             );
             ctx.set_dock_layout(fresh.clone());
             self.settings.dock_layout = Some(fresh);
-            self.settings.pl_height = astoria_wsz::PL_HEIGHT;
+            self.settings.pl_height = PL_HEIGHT;
+            self.mark_settings_dirty();
+            self.close_popup(ctx);
+            return false;
+        }
+
+        // Lyrics window menu actions
+        if id == "lyr:jump_current" {
+            self.lyrics_manual_scroll_until = None;
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "lyr:refresh" {
+            if let Some(uri) = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone()) {
+                self.last_lyrics_track_uri.clear();
+                self.spotify.load_lyrics(uri);
+                self.flash("REFRESHING SYNCED LYRICS...");
+            }
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "lyr:reset_size" {
+            let mut next = ctx.dock_layout().clone();
+            next.apply_lyrics_size(LYRICS_MIN_WIDTH, LYRICS_DEFAULT_HEIGHT, ctx.dpi_scale());
+            ctx.set_dock_layout(next);
             self.mark_settings_dirty();
             self.close_popup(ctx);
             return false;
@@ -1559,12 +2398,71 @@ impl AstoriaController {
             self.close_popup(ctx);
             return false;
         }
+        if id == "sp:toggle_like_now" {
+            self.cmd_toggle_like_now_playing();
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "sp:add_now_to_pl" {
+            if let Some(track) = self.now_playing_as_track() {
+                let anchor = self.popup_anchor.or_else(|| Some(Self::anchor_point(ctx.last_click_screen_pos())));
+                self.open_popup(
+                    ActivePopup::TrackMenu {
+                        track,
+                        playlist_id: None,
+                        adding_to_playlist: true,
+                        pl_scroll: 0,
+                        from_plus_button: true,
+                    },
+                    anchor,
+                    ctx,
+                );
+            }
+            return false;
+        }
+        if id == "sp:add_now_queue" {
+            if let Some(ref np) = self.sp_snap.now_playing {
+                self.spotify.add_to_queue(np.uri.clone());
+                self.flash(format!("QUEUED: {}", np.title));
+            }
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "sp:remove_now_from_pl" {
+            if let (Some(pid), Some(np)) =
+                (self.drill_playlist_id.clone(), self.sp_snap.now_playing.clone())
+            {
+                let pl_name = self.playlist_name_for_id(&pid);
+                self.spotify.remove_track_from_playlist(pid, np.uri);
+                self.flash(format!("- REMOVED FROM \"{pl_name}\": {}", np.title));
+            }
+            self.close_popup(ctx);
+            return false;
+        }
         if id == "sp:radio_now" {
             if let Some(ref np) = self.sp_snap.now_playing {
-                self.breadcrumb = Some(format!("RADIO: {}", np.title));
-                self.drill_playlist_id = None;
-                self.playlist_scroll = 0;
-                self.spotify.start_track_radio(np.uri.clone(), np.title.clone());
+                let uri = np.uri.clone();
+                let title = np.title.clone();
+                self.start_song_radio_for(uri, title, true);
+            }
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "sp:search_now_artist" {
+            if let Some(artist) = self.sp_snap.now_playing.as_ref().map(|n| n.artist.clone()) {
+                self.submit_global_spotify_search(artist);
+            }
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "sp:search_now_album" {
+            if let Some(q) = self
+                .sp_snap
+                .now_playing
+                .as_ref()
+                .map(|n| format!("{} {}", n.artist, n.album))
+            {
+                self.submit_global_spotify_search(q);
             }
             self.close_popup(ctx);
             return false;
@@ -1581,6 +2479,7 @@ impl AstoriaController {
         }
         if id == "sp:refresh_all" {
             self.spotify.refresh_playlists();
+            self.spotify.load_liked_songs();
             self.spotify.refresh_queue();
             self.spotify.load_devices();
             self.flash("REFRESHING SPOTIFY...");
@@ -1592,7 +2491,13 @@ impl AstoriaController {
             self.settings.autoplay = next;
             self.spotify.set_autoplay(next);
             self.mark_settings_dirty();
+            self.flash(if next {
+                "SPOTIFY AUTOPLAY: ON"
+            } else {
+                "SPOTIFY AUTOPLAY: OFF"
+            });
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if id == "sp:tab_devices" {
@@ -1601,18 +2506,12 @@ impl AstoriaController {
             return false;
         }
         if id == "sp:soloist_setup" {
-            self.open_popup(
-                ActivePopup::SoloistDialog {
-                    api_key_input: String::new(),
-                    input_focused: true,
-                },
-                None,
-                ctx,
-            );
+            self.open_options_on_tab(OptionsTab::Spotify, ctx);
+            self.close_popup(ctx);
             return false;
         }
 
-        // Soloist setup dialog buttons
+        // Soloist setup buttons (inside Options -> SPOTIFY tab OR SoloistDialog)
         if id == "solo:docs" {
             self.spotify.open_soloist_docs();
             return false;
@@ -1620,46 +2519,47 @@ impl AstoriaController {
         if id == "solo:download" {
             self.spotify.download_soloist();
             ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
         if id == "solo:browse" {
             if let Some(exe) = rfd::FileDialog::new().pick_file() {
                 self.spotify.set_soloist_binary_path(exe);
                 ctx.request_popup_repaint();
+                ctx.request_options_repaint();
             }
             return false;
         }
         if id == "solo:start" {
             self.spotify.start_soloist();
             ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
         if id == "solo:stop" {
             self.spotify.stop_soloist();
             ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
         if id == "solo:clear_key" {
             self.spotify.clear_soloist_api_key();
             ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
         if id == "solo:save_key" {
-            if let Some(ActivePopup::SoloistDialog { api_key_input, .. }) =
-                self.active_popup.as_mut()
-            {
-                let key = api_key_input.trim().to_string();
-                if !key.is_empty() {
-                    api_key_input.clear();
-                    self.spotify.save_soloist_api_key(key);
-                    self.flash("SOLOIST API KEY SAVED");
-                    ctx.request_popup_repaint();
-                }
+            let key = self.options_state.soloist_key_input.trim().to_string();
+            if !key.is_empty() {
+                self.options_state.soloist_key_input.clear();
+                self.spotify.save_soloist_api_key(key);
+                self.flash("SOLOIST API KEY SAVED");
+                ctx.request_options_repaint();
             }
             return false;
         }
 
-        // Skins actions
+        // Skins actions (both Skins submenu and Options -> SKINS tab)
         if id == "skin:builtin" {
             let skin = WszSkin::default_clean_room();
             self.active_skin_name = skin.name.clone();
@@ -1668,6 +2568,7 @@ impl AstoriaController {
             self.mark_settings_dirty();
             ctx.set_skin(skin);
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if let Some(idx_str) = id.strip_prefix("skin:idx:") {
@@ -1677,6 +2578,7 @@ impl AstoriaController {
                 }
             }
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if id == "skin:load_file" {
@@ -1690,41 +2592,31 @@ impl AstoriaController {
             return false;
         }
         if id == "skin:museum" {
-            self.open_popup(
-                ActivePopup::MuseumDialog {
-                    query: String::new(),
-                    input_focused: true,
-                    scroll: 0,
-                    loading: true,
-                    status: Some("Loading popular Winamp skins...".to_string()),
-                    results: Vec::new(),
-                },
-                None,
-                ctx,
-            );
-            self.spawn_museum_search(String::new());
+            self.options_state.skin_subtab = OptionsSkinSubtab::Museum;
+            self.open_options_on_tab(OptionsTab::Skins, ctx);
+            self.close_popup(ctx);
+            if self.options_state.museum_results.is_empty() && !self.options_state.museum_loading {
+                let q = self.options_state.museum_query.clone();
+                self.spawn_museum_search(q);
+            }
             return false;
         }
         if id == "mus:search" {
-            let q = match &self.active_popup {
-                Some(ActivePopup::MuseumDialog { query, .. }) => query.clone(),
-                _ => return false,
-            };
+            let q = self.options_state.museum_query.clone();
             self.spawn_museum_search(q);
-            ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
         if let Some(idx_str) = id.strip_prefix("mus:dl:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
-                let target = match &self.active_popup {
-                    Some(ActivePopup::MuseumDialog { results, .. }) => {
-                        results.get(idx).map(|e| (e.identifier.clone(), e.title.clone()))
-                    }
-                    _ => None,
-                };
+                let target = self
+                    .options_state
+                    .museum_results
+                    .get(idx)
+                    .map(|e| (e.identifier.clone(), e.title.clone()));
                 if let Some((ident, title)) = target {
                     self.spawn_museum_download(ident, title);
-                    ctx.request_popup_repaint();
+                    ctx.request_options_repaint();
                 }
             }
             return false;
@@ -1738,6 +2630,7 @@ impl AstoriaController {
                 self.mark_settings_dirty();
             }
             self.close_popup(ctx);
+            ctx.request_options_repaint();
             return false;
         }
         if matches!(id, "scale:dec5" | "scale:dec1" | "scale:inc1" | "scale:inc5") {
@@ -1753,6 +2646,7 @@ impl AstoriaController {
             self.settings.scale_percent = next;
             self.mark_settings_dirty();
             ctx.request_popup_repaint();
+            ctx.request_options_repaint();
             return false;
         }
 
@@ -1763,6 +2657,7 @@ impl AstoriaController {
                 self.settings.smooth_filter = true;
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:filter_crisp" => {
@@ -1770,6 +2665,7 @@ impl AstoriaController {
                 self.settings.smooth_filter = false;
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:drag_ghost" => {
@@ -1777,6 +2673,7 @@ impl AstoriaController {
                 self.settings.resize_drag_mode = ResizeDragMode::GhostOutline;
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:drag_live" => {
@@ -1784,6 +2681,7 @@ impl AstoriaController {
                 self.settings.resize_drag_mode = ResizeDragMode::LiveFastPreview;
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:qual_highest" | "opt:qual_high" | "opt:qual_med" | "opt:qual_low" => {
@@ -1797,6 +2695,7 @@ impl AstoriaController {
                 self.spotify.set_quality(q);
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:toggle_norm" => {
@@ -1804,7 +2703,13 @@ impl AstoriaController {
                 self.audio.set_normalize(self.settings.normalize);
                 self.spotify.set_normalize(self.settings.normalize);
                 self.mark_settings_dirty();
+                self.flash(if self.settings.normalize {
+                    "AUTO-LEVEL (NORMALIZE): ON"
+                } else {
+                    "AUTO-LEVEL (NORMALIZE): OFF"
+                });
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:toggle_mono" => {
@@ -1812,37 +2717,57 @@ impl AstoriaController {
                 self.audio.set_mono(self.settings.mono);
                 self.mark_settings_dirty();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:toggle_vis" => {
                 self.vis_mode = match self.vis_mode {
                     ClassicVisMode::Spectrum => ClassicVisMode::Oscilloscope,
-                    ClassicVisMode::Oscilloscope => ClassicVisMode::Spectrum,
+                    ClassicVisMode::Oscilloscope => ClassicVisMode::Off,
+                    ClassicVisMode::Off => ClassicVisMode::Spectrum,
                 };
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             "opt:cycle_eq" => {
                 self.cmd_cycle_eq_preset();
                 self.close_popup(ctx);
+                ctx.request_options_repaint();
                 return false;
             }
             _ => {}
         }
 
-        // Playlist bottom menu actions
+        // Playlist bottom menu & playlist-item context actions
         match id {
-            "pl:focus_search" => {
+            "pl:focus_filter" | "pl:focus_search" => {
                 self.search_focused = true;
                 self.close_popup(ctx);
                 return false;
             }
             "pl:clear_search" => {
-                self.search_text.clear();
+                self.list_filter_text.clear();
+                self.global_search_text.clear();
                 self.search_focused = false;
-                if self.breadcrumb.as_deref().is_some_and(|b| b.starts_with("SEARCH:")) {
-                    self.breadcrumb = None;
+                self.playlist_scroll = 0;
+                self.close_popup(ctx);
+                return false;
+            }
+            "pl:close_radio" => {
+                self.spotify.clear_radio();
+                if self.active_tab == ClassicPlTab::Radio {
+                    self.select_pl_tab(ClassicPlTab::Queue);
                 }
+                self.close_popup(ctx);
+                return false;
+            }
+            "pl:reset_size" => {
+                let mut next = ctx.dock_layout().clone();
+                next.apply_pl_size(PL_MIN_WIDTH, PL_HEIGHT, ctx.dpi_scale());
+                ctx.set_dock_layout(next);
+                self.settings.pl_height = PL_HEIGHT;
+                self.mark_settings_dirty();
                 self.close_popup(ctx);
                 return false;
             }
@@ -1880,6 +2805,11 @@ impl AstoriaController {
                 self.close_popup(ctx);
                 return false;
             }
+            "pl:tab:search" => {
+                self.select_pl_tab(ClassicPlTab::Search);
+                self.close_popup(ctx);
+                return false;
+            }
             "pl:tab:playlists" => {
                 self.select_pl_tab(ClassicPlTab::Playlists);
                 self.close_popup(ctx);
@@ -1892,6 +2822,13 @@ impl AstoriaController {
             }
             "pl:tab:recent" => {
                 self.select_pl_tab(ClassicPlTab::Recent);
+                self.close_popup(ctx);
+                return false;
+            }
+            "pl:tab:radio" => {
+                if self.has_radio_tab() {
+                    self.select_pl_tab(ClassicPlTab::Radio);
+                }
                 self.close_popup(ctx);
                 return false;
             }
@@ -1908,7 +2845,42 @@ impl AstoriaController {
             _ => {}
         }
 
-        // Right-click Track Context Menu actions
+        // Right-click Playlist row (`LISTS` tab) menu actions
+        if id.starts_with("plitem:") {
+            let Some(ActivePopup::PlaylistItemMenu { id: pl_id, name }) = self.active_popup.clone()
+            else {
+                return false;
+            };
+            match id {
+                "plitem:play" => {
+                    self.active_source = ActiveSource::Spotify;
+                    self.stopped_by_user = false;
+                    self.paused_position_secs = None;
+                    self.spotify.play_context_uri(format!("spotify:playlist:{pl_id}"));
+                    self.flash(format!("PLAYING: {name}"));
+                    self.close_popup(ctx);
+                }
+                "plitem:open" => {
+                    self.breadcrumb = Some(name.clone());
+                    self.drill_playlist_id = Some(pl_id.clone());
+                    self.list_filter_text.clear();
+                    self.playlist_scroll = 0;
+                    self.playlist_selected = None;
+                    self.pending_slam_to_current = true;
+                    self.spotify.load_playlist_tracks(pl_id, name);
+                    self.close_popup(ctx);
+                }
+                "plitem:copy_link" => {
+                    ctx.set_clipboard_text(&format!("https://open.spotify.com/playlist/{pl_id}"));
+                    self.flash("COPIED PLAYLIST LINK");
+                    self.close_popup(ctx);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // Right-click Track Context Menu (and `[+]` Add-to-Playlist picker) actions
         if id.starts_with("trk:") {
             let Some(ActivePopup::TrackMenu {
                 track,
@@ -1942,7 +2914,27 @@ impl AstoriaController {
                 }
                 "trk:play_now" => {
                     if let Some(uri) = track.source.spotify_uri() {
-                        self.play_spotify_track(uri.to_string());
+                        if let Some(ref pid) = playlist_id {
+                            self.play_spotify_track_in_context(
+                                format!("spotify:playlist:{pid}"),
+                                uri.to_string(),
+                            );
+                        } else if self.active_tab == ClassicPlTab::Liked && self.breadcrumb.is_none()
+                        {
+                            if let Some(user) = self.sp_snap.owner_username.clone() {
+                                self.play_spotify_track_in_context(
+                                    format!("spotify:user:{user}:collection"),
+                                    uri.to_string(),
+                                );
+                            } else {
+                                self.play_spotify_track(uri.to_string());
+                            }
+                        } else if self.active_tab == ClassicPlTab::Radio && self.breadcrumb.is_none()
+                        {
+                            self.play_spotify_radio_from(uri.to_string());
+                        } else {
+                            self.play_spotify_track(uri.to_string());
+                        }
                     } else if let Some(path) = track.source.local_path() {
                         if let Some(idx) = self
                             .local_tracks
@@ -1957,7 +2949,7 @@ impl AstoriaController {
                 "trk:add_queue" => {
                     if let Some(uri) = track.source.spotify_uri() {
                         self.spotify.add_to_queue(uri.to_string());
-                        self.flash(format!("QUEUED: {}", track.title));
+                        self.flash(format!("+ QUEUED: {}", track.title));
                     }
                     self.close_popup(ctx);
                 }
@@ -1966,38 +2958,33 @@ impl AstoriaController {
                         let was_liked = self.sp_snap.liked_uris.contains(uri);
                         self.spotify.toggle_saved_track(uri.to_string());
                         self.flash(if was_liked {
-                            format!("UNLIKED: {}", track.title)
+                            format!("- REMOVED FROM LIKED: {}", track.title)
                         } else {
-                            format!("LIKED: {}", track.title)
+                            format!("+ SAVED TO LIKED: {}", track.title)
                         });
                     }
                     self.close_popup(ctx);
                 }
                 "trk:remove_pl" => {
                     if let (Some(pid), Some(uri)) = (playlist_id, track.source.spotify_uri()) {
+                        let pl_name = self.playlist_name_for_id(&pid);
                         self.spotify.remove_track_from_playlist(pid, uri.to_string());
-                        self.flash(format!("REMOVED: {}", track.title));
+                        self.flash(format!("- REMOVED FROM \"{pl_name}\": {}", track.title));
                     }
                     self.close_popup(ctx);
                 }
                 "trk:song_radio" => {
                     if let Some(uri) = track.source.spotify_uri() {
-                        self.breadcrumb = Some(format!("RADIO: {}", track.title));
-                        self.drill_playlist_id = None;
-                        self.playlist_scroll = 0;
-                        self.spotify
-                            .start_track_radio(uri.to_string(), track.title.clone());
+                        self.start_song_radio_for(uri.to_string(), track.title.clone(), false);
                     }
                     self.close_popup(ctx);
                 }
                 "trk:search_artist" => {
-                    self.search_text = track.artist.clone();
-                    self.submit_inline_search();
+                    self.submit_global_spotify_search(track.artist.clone());
                     self.close_popup(ctx);
                 }
                 "trk:search_album" => {
-                    self.search_text = format!("{} {}", track.artist, track.album);
-                    self.submit_inline_search();
+                    self.submit_global_spotify_search(format!("{} {}", track.artist, track.album));
                     self.close_popup(ctx);
                 }
                 "trk:show_lyrics" => {
@@ -2020,9 +3007,10 @@ impl AstoriaController {
                 other => {
                     if let Some(pid) = other.strip_prefix("trk:add_pl:") {
                         if let Some(uri) = track.source.spotify_uri() {
+                            let pl_name = self.playlist_name_for_id(pid);
                             self.spotify
                                 .add_track_to_playlist(pid.to_string(), uri.to_string());
-                            self.flash(format!("ADDED TO PLAYLIST: {}", track.title));
+                            self.flash(format!("+ ADDED TO \"{pl_name}\": {}", track.title));
                         }
                         self.close_popup(ctx);
                     }
@@ -2092,6 +3080,8 @@ impl NativeAppController for AstoriaController {
                 let _ = tx_exit.send(BgEvent::SmokeExit);
                 wake_exit.wake();
             });
+        } else {
+            self.spawn_update_check(true);
         }
     }
 
@@ -2124,8 +3114,10 @@ impl NativeAppController for AstoriaController {
             EngineAction::ToggleVis => {
                 self.vis_mode = match self.vis_mode {
                     ClassicVisMode::Spectrum => ClassicVisMode::Oscilloscope,
-                    ClassicVisMode::Oscilloscope => ClassicVisMode::Spectrum,
+                    ClassicVisMode::Oscilloscope => ClassicVisMode::Off,
+                    ClassicVisMode::Off => ClassicVisMode::Spectrum,
                 };
+                ctx.request_options_repaint();
             }
             EngineAction::ToggleTimeMode => {
                 self.settings.time_remaining = !self.settings.time_remaining;
@@ -2136,9 +3128,26 @@ impl NativeAppController for AstoriaController {
                 self.audio.set_mono(mono);
                 self.mark_settings_dirty();
                 self.flash(if mono { "MONO DOWNMIX" } else { "STEREO" });
+                ctx.request_options_repaint();
+            }
+            EngineAction::ClutterOptions => {
+                let next = !ctx.dock_layout().options.visible;
+                if next {
+                    self.cached_skins = discover_cached_skins();
+                }
+                ctx.set_options_visible(next);
+            }
+            EngineAction::ClutterAlwaysOnTop => {
+                self.settings.always_on_top = ctx.always_on_top();
+                self.mark_settings_dirty();
+                self.flash(if self.settings.always_on_top {
+                    "ALWAYS ON TOP: ON"
+                } else {
+                    "ALWAYS ON TOP: OFF"
+                });
+                ctx.request_options_repaint();
             }
             EngineAction::ClutterInfo => {
-                // Clutterbar I toggles the 4th dockable Synced Lyrics window
                 let next = !ctx.dock_layout().lyrics.visible;
                 ctx.set_lyrics_visible(next);
                 if next {
@@ -2157,20 +3166,64 @@ impl NativeAppController for AstoriaController {
                     ctx,
                 );
             }
-            EngineAction::WindowRightClick { screen_pos, .. } => {
-                self.open_popup(
-                    ActivePopup::MainMenu(MainSubmenu::Root),
-                    Some(Self::anchor_point(screen_pos)),
-                    ctx,
-                );
+            EngineAction::WindowRightClick {
+                window,
+                local_pos,
+                hit,
+                screen_pos,
+            } => {
+                let popup = match window {
+                    DockWindowId::Main => match hit {
+                        Some(ClassicHit::ToggleVis) => ActivePopup::VisMenu,
+                        Some(ClassicHit::ToggleTimeMode) => ActivePopup::ClockMenu,
+                        Some(
+                            ClassicHit::Prev
+                            | ClassicHit::Play
+                            | ClassicHit::Pause
+                            | ClassicHit::Stop
+                            | ClassicHit::Next
+                            | ClassicHit::Eject
+                            | ClassicHit::Shuffle
+                            | ClassicHit::Repeat,
+                        ) => ActivePopup::TransportMenu,
+                        _ => {
+                            let (lx, ly) = local_pos;
+                            let shaded = ctx.dock_layout().main.shaded;
+                            let in_marquee = if shaded {
+                                (75.0..=195.0).contains(&lx) && (0.0..=14.0).contains(&ly)
+                            } else {
+                                (111.0..=265.0).contains(&lx) && (22.0..=38.0).contains(&ly)
+                            };
+                            if in_marquee {
+                                ActivePopup::NowPlayingMenu
+                            } else {
+                                ActivePopup::MainMenu(MainSubmenu::Root)
+                            }
+                        }
+                    },
+                    DockWindowId::Eq => ActivePopup::EqMenu { presets_only: false },
+                    DockWindowId::Playlist => match hit {
+                        Some(ClassicHit::PlAdd) => ActivePopup::PlAddMenu,
+                        Some(ClassicHit::PlRem) => ActivePopup::PlRemMenu,
+                        Some(ClassicHit::PlSel) => ActivePopup::PlSelMenu,
+                        Some(ClassicHit::PlMisc) => ActivePopup::PlMiscMenu,
+                        Some(ClassicHit::PlListOpts) => ActivePopup::PlListOptsMenu,
+                        _ => ActivePopup::PlEmptyMenu,
+                    },
+                    DockWindowId::Lyrics => ActivePopup::LyricsMenu,
+                    DockWindowId::Options => ActivePopup::OptionsMenu,
+                };
+                self.open_popup(popup, Some(Self::anchor_point(screen_pos)), ctx);
             }
             EngineAction::ToggleEq => {
                 self.settings.classic_show_eq = ctx.dock_layout().eq.visible;
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::TogglePl => {
                 self.settings.classic_show_pl = ctx.dock_layout().playlist.visible;
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::ToggleLyrics => {
                 if ctx.dock_layout().lyrics.visible {
@@ -2179,6 +3232,13 @@ impl NativeAppController for AstoriaController {
                         self.spotify.load_lyrics(uri);
                     }
                 }
+                ctx.request_options_repaint();
+            }
+            EngineAction::ToggleOptions
+            | EngineAction::ToggleOptionsExpand
+            | EngineAction::ToggleOptionsShade
+            | EngineAction::CloseOptions => {
+                ctx.request_options_repaint();
             }
             EngineAction::ToggleShade
             | EngineAction::ToggleEqShade
@@ -2198,19 +3258,30 @@ impl NativeAppController for AstoriaController {
                 self.settings.eq_enabled = !self.settings.eq_enabled;
                 self.push_eq();
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::EqToggleAuto => {
-                let next = !self.sp_snap.autoplay_enabled;
-                self.settings.autoplay = next;
-                self.spotify.set_autoplay(next);
+                // Audio-domain specific: EQ [AUTO] toggles Auto-Level (Volume Normalization).
+                let next = !self.settings.normalize;
+                self.settings.normalize = next;
+                self.audio.set_normalize(next);
+                self.spotify.set_normalize(next);
                 self.mark_settings_dirty();
                 self.flash(if next {
-                    "SPOTIFY AUTOPLAY: ON"
+                    "AUTO-LEVEL (NORMALIZE): ON"
                 } else {
-                    "SPOTIFY AUTOPLAY: OFF"
+                    "AUTO-LEVEL (NORMALIZE): OFF"
                 });
+                ctx.request_options_repaint();
             }
-            EngineAction::EqPresets => self.cmd_cycle_eq_preset(),
+            EngineAction::EqPresets => {
+                let pos = ctx.last_click_screen_pos();
+                self.open_popup(
+                    ActivePopup::EqMenu { presets_only: true },
+                    Some(Self::anchor_point(pos)),
+                    ctx,
+                );
+            }
             EngineAction::EqPreamp(db) => {
                 self.settings.eq_preamp_db = db.clamp(-12.0, 12.0);
                 self.push_eq();
@@ -2218,80 +3289,41 @@ impl NativeAppController for AstoriaController {
             }
             EngineAction::EqBand { band, db } if band < 10 => {
                 self.settings.eq_bands_db[band] = db.clamp(-12.0, 12.0);
+                self.eq_preset_idx = detect_eq_preset_index(&self.settings.eq_bands_db);
                 self.push_eq();
                 self.mark_settings_dirty();
             }
             EngineAction::EqBand { .. } => {}
             EngineAction::PlaylistRowClick(idx) => {
+                // Single-click selects track rows (Winamp & Spotify Desktop parity);
+                // double-click (or Enter) plays the track. Playlists & action rows activate directly.
                 if let Some(target) = self.pl_row_targets.get(idx).cloned() {
                     match target {
-                        PlRowTarget::SpotifyTrack { track, .. } => {
-                            if let Some(uri) = track.source.spotify_uri() {
-                                self.play_spotify_track(uri.to_string());
-                            }
-                        }
-                        PlRowTarget::LocalTrack(li) => self.play_local_index(li),
-                        PlRowTarget::SpotifyPlaylist { id, name } => {
-                            self.breadcrumb = Some(name.clone());
-                            self.drill_playlist_id = Some(id.clone());
-                            self.playlist_scroll = 0;
-                            self.spotify.load_playlist_tracks(id, name);
-                        }
-                        PlRowTarget::StartDj => {
-                            self.active_source = ActiveSource::Spotify;
-                            self.stopped_by_user = false;
-                            self.paused_position_secs = None;
-                            self.spotify.start_dj();
-                        }
-                        PlRowTarget::DjNextVibe => {
-                            self.active_source = ActiveSource::Spotify;
-                            self.stopped_by_user = false;
-                            self.paused_position_secs = None;
-                            self.spotify.dj_switch_vibe();
-                            self.flash("AI DJ: SWITCHING VIBE...");
-                        }
-                        PlRowTarget::RefreshDevices => {
-                            self.spotify.load_devices();
-                            self.flash("REFRESHING CONNECT DEVICES...");
-                        }
-                        PlRowTarget::SpotifyDevice { id, name } => {
-                            self.active_source = ActiveSource::Spotify;
-                            self.spotify.transfer_playback(id);
-                            self.flash(format!("TRANSFERRING TO {name}"));
-                        }
-                        PlRowTarget::SignInSpotify => self.spotify.sign_in_oauth(),
-                        PlRowTarget::OpenSoloistSetup => {
-                            self.open_popup(
-                                ActivePopup::SoloistDialog {
-                                    api_key_input: String::new(),
-                                    input_focused: true,
-                                },
-                                None,
-                                ctx,
-                            );
-                        }
-                        PlRowTarget::OpenLocalFiles => {
-                            if let Some(files) = rfd::FileDialog::new()
-                                .add_filter("Audio Files", AUDIO_PICKER_EXTS)
-                                .pick_files()
-                            {
-                                self.add_local_paths(files, true);
-                            }
+                        PlRowTarget::SpotifyTrack { .. } | PlRowTarget::LocalTrack(_) => {
+                            self.playlist_selected = Some(idx);
                         }
                         PlRowTarget::InfoOnly => {}
+                        _ => self.activate_playlist_row(idx, ctx),
                     }
                 }
             }
+            EngineAction::PlaylistRowDoubleClick(idx) => {
+                self.activate_playlist_row(idx, ctx);
+            }
             EngineAction::PlaylistRowRightClick { index, screen_pos } => {
+                self.playlist_selected = Some(index);
                 if let Some(target) = self.pl_row_targets.get(index).cloned() {
                     match target {
-                        PlRowTarget::SpotifyTrack { track, playlist_id } => {
+                        PlRowTarget::SpotifyTrack {
+                            track, playlist_id, ..
+                        } => {
                             self.open_popup(
                                 ActivePopup::TrackMenu {
                                     track,
                                     playlist_id,
                                     adding_to_playlist: false,
                                     pl_scroll: 0,
+                                    from_plus_button: false,
                                 },
                                 Some(Self::anchor_point(screen_pos)),
                                 ctx,
@@ -2305,15 +3337,23 @@ impl NativeAppController for AstoriaController {
                                         playlist_id: None,
                                         adding_to_playlist: false,
                                         pl_scroll: 0,
+                                        from_plus_button: false,
                                     },
                                     Some(Self::anchor_point(screen_pos)),
                                     ctx,
                                 );
                             }
                         }
+                        PlRowTarget::SpotifyPlaylist { id, name } => {
+                            self.open_popup(
+                                ActivePopup::PlaylistItemMenu { id, name },
+                                Some(Self::anchor_point(screen_pos)),
+                                ctx,
+                            );
+                        }
                         _ => {
                             self.open_popup(
-                                ActivePopup::MainMenu(MainSubmenu::Root),
+                                ActivePopup::PlEmptyMenu,
                                 Some(Self::anchor_point(screen_pos)),
                                 ctx,
                             );
@@ -2331,7 +3371,9 @@ impl NativeAppController for AstoriaController {
             EngineAction::PlBreadcrumbBack => {
                 self.breadcrumb = None;
                 self.drill_playlist_id = None;
+                self.list_filter_text.clear();
                 self.playlist_scroll = 0;
+                self.playlist_selected = None;
             }
             EngineAction::PlBreadcrumbPlayAll => {
                 if let Some(ref pid) = self.drill_playlist_id {
@@ -2353,28 +3395,106 @@ impl NativeAppController for AstoriaController {
                 self.search_focused = focused;
             }
             EngineAction::PlSearchChar(ch) => {
-                if self.search_text.len() < 120 {
-                    self.search_text.push(ch);
+                if self.is_global_search_bar() {
+                    if self.global_search_text.len() < 120 {
+                        self.global_search_text.push(ch);
+                    }
+                } else if self.list_filter_text.len() < 120 {
+                    self.list_filter_text.push(ch);
+                    self.playlist_scroll = 0;
+                    self.playlist_selected = None;
                 }
             }
             EngineAction::PlSearchBackspace => {
-                self.search_text.pop();
+                if self.is_global_search_bar() {
+                    self.global_search_text.pop();
+                } else {
+                    self.list_filter_text.pop();
+                    self.playlist_scroll = 0;
+                    self.playlist_selected = None;
+                }
             }
             EngineAction::PlSearchPaste(text) => {
+                let target = if self.is_global_search_bar() {
+                    &mut self.global_search_text
+                } else {
+                    self.playlist_scroll = 0;
+                    self.playlist_selected = None;
+                    &mut self.list_filter_text
+                };
                 for ch in text.chars() {
-                    if !ch.is_control() && self.search_text.len() < 120 {
-                        self.search_text.push(ch);
+                    if !ch.is_control() && target.len() < 120 {
+                        target.push(ch);
                     }
                 }
             }
-            EngineAction::PlSearchSubmitted => self.submit_inline_search(),
+            EngineAction::PlSearchSubmitted => {
+                if self.is_global_search_bar() {
+                    let q = self.global_search_text.clone();
+                    self.submit_global_spotify_search(q);
+                } else {
+                    // Enter in live list filter unfocuses and highlights the top match
+                    self.search_focused = false;
+                    if !self.pl_row_targets.is_empty()
+                        && !matches!(self.pl_row_targets.first(), Some(PlRowTarget::InfoOnly))
+                    {
+                        self.playlist_selected = Some(0);
+                    }
+                }
+            }
+            EngineAction::PlSearchClear => {
+                self.list_filter_text.clear();
+                self.playlist_scroll = 0;
+                self.playlist_selected = None;
+                self.search_focused = false;
+            }
             EngineAction::PlAdd => {
+                // Spotify Desktop `(+)` ergonomics:
+                // - If Spotify now-playing is NOT liked: 1-click immediately Likes it.
+                // - If ALREADY liked: open quick Add-to-Playlist + Like toggle picker at cursor.
+                // - Otherwise: open PlAddMenu (local files / search).
                 let pos = ctx.last_click_screen_pos();
-                self.open_popup(ActivePopup::PlAddMenu, Some(Self::anchor_point(pos)), ctx);
+                if let Some(track) = self.now_playing_as_track() {
+                    let is_liked = track
+                        .source
+                        .spotify_uri()
+                        .is_some_and(|u| self.sp_snap.liked_uris.contains(u));
+                    if !is_liked {
+                        if let Some(uri) = track.source.spotify_uri() {
+                            self.spotify.toggle_saved_track(uri.to_string());
+                            self.flash(format!("+ SAVED TO LIKED: {}", track.title));
+                        }
+                    } else {
+                        self.open_popup(
+                            ActivePopup::TrackMenu {
+                                track,
+                                playlist_id: None,
+                                adding_to_playlist: true,
+                                pl_scroll: 0,
+                                from_plus_button: true,
+                            },
+                            Some(Self::anchor_point(pos)),
+                            ctx,
+                        );
+                    }
+                } else {
+                    self.open_popup(ActivePopup::PlAddMenu, Some(Self::anchor_point(pos)), ctx);
+                }
             }
             EngineAction::PlRem => {
+                // Symmetric 1-click Unlike on `[-]` when Now Playing is in Liked Songs;
+                // right-clicking `[-]` (or left-clicking when not liked) opens PlRemMenu.
                 let pos = ctx.last_click_screen_pos();
-                self.open_popup(ActivePopup::PlRemMenu, Some(Self::anchor_point(pos)), ctx);
+                if let Some(np) = self.sp_snap.now_playing.clone() {
+                    if self.sp_snap.liked_uris.contains(&np.uri) {
+                        self.spotify.toggle_saved_track(np.uri);
+                        self.flash(format!("- REMOVED FROM LIKED: {}", np.title));
+                    } else {
+                        self.open_popup(ActivePopup::PlRemMenu, Some(Self::anchor_point(pos)), ctx);
+                    }
+                } else {
+                    self.open_popup(ActivePopup::PlRemMenu, Some(Self::anchor_point(pos)), ctx);
+                }
             }
             EngineAction::PlSel => {
                 let pos = ctx.last_click_screen_pos();
@@ -2387,7 +3507,7 @@ impl NativeAppController for AstoriaController {
             EngineAction::PlListOpts => {
                 let pos = ctx.last_click_screen_pos();
                 self.open_popup(
-                    ActivePopup::MainMenu(MainSubmenu::Root),
+                    ActivePopup::PlListOptsMenu,
                     Some(Self::anchor_point(pos)),
                     ctx,
                 );
@@ -2418,101 +3538,84 @@ impl NativeAppController for AstoriaController {
             }
             EngineAction::DialogRightClickRow { .. } => {}
             EngineAction::DialogInputFocus(id) => {
-                match self.active_popup.as_mut() {
-                    Some(ActivePopup::SoloistDialog { input_focused, .. })
-                        if id == "soloist_key" =>
-                    {
-                        *input_focused = true;
-                    }
-                    Some(ActivePopup::MuseumDialog { input_focused, .. })
-                        if id == "museum_query" =>
-                    {
-                        *input_focused = true;
-                    }
-                    _ => {}
+                if id == "soloist_key" {
+                    self.options_state.soloist_key_focused = true;
+                    self.options_state.museum_query_focused = false;
+                } else if id == "museum_query" {
+                    self.options_state.museum_query_focused = true;
+                    self.options_state.soloist_key_focused = false;
                 }
-                ctx.request_popup_repaint();
+                ctx.request_options_repaint();
             }
             EngineAction::DialogInputChar { id, ch } => {
-                match self.active_popup.as_mut() {
-                    Some(ActivePopup::SoloistDialog { api_key_input, .. })
-                        if id == "soloist_key" && api_key_input.len() < 256 =>
-                    {
-                        api_key_input.push(ch);
-                    }
-                    Some(ActivePopup::MuseumDialog { query, .. })
-                        if id == "museum_query" && query.len() < 80 =>
-                    {
-                        query.push(ch);
-                    }
-                    _ => {}
+                if id == "soloist_key" && self.options_state.soloist_key_input.len() < 256 {
+                    self.options_state.soloist_key_input.push(ch);
+                } else if id == "museum_query" && self.options_state.museum_query.len() < 80 {
+                    self.options_state.museum_query.push(ch);
                 }
-                ctx.request_popup_repaint();
+                ctx.request_options_repaint();
             }
             EngineAction::DialogInputBackspace(id) => {
-                match self.active_popup.as_mut() {
-                    Some(ActivePopup::SoloistDialog { api_key_input, .. })
-                        if id == "soloist_key" =>
-                    {
-                        api_key_input.pop();
-                    }
-                    Some(ActivePopup::MuseumDialog { query, .. }) if id == "museum_query" => {
-                        query.pop();
-                    }
-                    _ => {}
+                if id == "soloist_key" {
+                    self.options_state.soloist_key_input.pop();
+                } else if id == "museum_query" {
+                    self.options_state.museum_query.pop();
                 }
-                ctx.request_popup_repaint();
+                ctx.request_options_repaint();
             }
             EngineAction::DialogInputPaste { id, text } => {
-                match self.active_popup.as_mut() {
-                    Some(ActivePopup::SoloistDialog { api_key_input, .. })
-                        if id == "soloist_key" =>
-                    {
-                        for ch in text.chars() {
-                            if !ch.is_control() && api_key_input.len() < 256 {
-                                api_key_input.push(ch);
-                            }
+                if id == "soloist_key" {
+                    for ch in text.chars() {
+                        if !ch.is_control() && self.options_state.soloist_key_input.len() < 256 {
+                            self.options_state.soloist_key_input.push(ch);
                         }
                     }
-                    Some(ActivePopup::MuseumDialog { query, .. }) if id == "museum_query" => {
-                        for ch in text.chars() {
-                            if !ch.is_control() && query.len() < 80 {
-                                query.push(ch);
-                            }
+                } else if id == "museum_query" {
+                    for ch in text.chars() {
+                        if !ch.is_control() && self.options_state.museum_query.len() < 80 {
+                            self.options_state.museum_query.push(ch);
                         }
                     }
-                    _ => {}
                 }
-                ctx.request_popup_repaint();
+                ctx.request_options_repaint();
             }
             EngineAction::DialogInputSubmit { submit_id, .. } => {
                 if self.handle_dialog_action(&submit_id, ctx) {
                     return true;
                 }
             }
-            EngineAction::DialogScroll { delta, .. } => {
-                match self.active_popup.as_mut() {
-                    Some(ActivePopup::MainMenu(MainSubmenu::Skins { scroll })) => {
-                        let max_sc = self.cached_skins.len().saturating_sub(8);
-                        *scroll = ((*scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
+            EngineAction::DialogScroll { id, delta } => {
+                if id.as_deref() == Some("opt_skins_list") {
+                    let max_sc = (self.cached_skins.len() + 1).saturating_sub(4);
+                    self.options_state.local_skins_scroll =
+                        ((self.options_state.local_skins_scroll as i32) + delta)
+                            .clamp(0, max_sc as i32) as usize;
+                    ctx.request_options_repaint();
+                } else if id.as_deref() == Some("opt_museum_list") {
+                    let max_sc = self.options_state.museum_results.len().saturating_sub(4);
+                    self.options_state.museum_scroll =
+                        ((self.options_state.museum_scroll as i32) + delta)
+                            .clamp(0, max_sc as i32) as usize;
+                    ctx.request_options_repaint();
+                } else {
+                    match self.active_popup.as_mut() {
+                        Some(ActivePopup::MainMenu(MainSubmenu::Skins { scroll })) => {
+                            let max_sc = self.cached_skins.len().saturating_sub(8);
+                            *scroll = ((*scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
+                        }
+                        Some(ActivePopup::TrackMenu {
+                            adding_to_playlist: true,
+                            pl_scroll,
+                            ..
+                        }) => {
+                            let max_sc = self.sp_snap.playlists.len().saturating_sub(8);
+                            *pl_scroll =
+                                ((*pl_scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
+                        }
+                        _ => {}
                     }
-                    Some(ActivePopup::TrackMenu {
-                        adding_to_playlist: true,
-                        pl_scroll,
-                        ..
-                    }) => {
-                        let max_sc = self.sp_snap.playlists.len().saturating_sub(8);
-                        *pl_scroll = ((*pl_scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
-                    }
-                    Some(ActivePopup::MuseumDialog {
-                        scroll, results, ..
-                    }) => {
-                        let max_sc = results.len().saturating_sub(8);
-                        *scroll = ((*scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
-                    }
-                    _ => {}
+                    ctx.request_popup_repaint();
                 }
-                ctx.request_popup_repaint();
             }
             EngineAction::DialogDismissed => self.close_popup(ctx),
             EngineAction::FilesDropped { paths, .. } => {
@@ -2539,6 +3642,7 @@ impl NativeAppController for AstoriaController {
             EngineAction::ScaleChanged(scale) => {
                 self.settings.scale_percent = scale;
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::PlHeightChanged(h) => {
                 self.settings.pl_height = h;
@@ -2551,13 +3655,19 @@ impl NativeAppController for AstoriaController {
             EngineAction::LyricsSizeChanged { .. } => {
                 self.mark_settings_dirty();
             }
+            EngineAction::OptionsSizeChanged { .. } => {
+                self.mark_settings_dirty();
+                ctx.request_options_repaint();
+            }
             EngineAction::AlwaysOnTopChanged(on_top) => {
                 self.settings.always_on_top = on_top;
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::ScaleQualityChanged(q) => {
                 self.settings.smooth_filter = q == ScaleQuality::Smooth;
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::MoveResizeModeChanged(m) => {
                 self.settings.resize_drag_mode = match m {
@@ -2565,6 +3675,7 @@ impl NativeAppController for AstoriaController {
                     MoveResizeMode::FastLive => ResizeDragMode::LiveFastPreview,
                 };
                 self.mark_settings_dirty();
+                ctx.request_options_repaint();
             }
             EngineAction::ModernModeChanged(_) => {}
             EngineAction::WindowCommand(_) | EngineAction::TaskbarCreated => {}
@@ -2572,13 +3683,26 @@ impl NativeAppController for AstoriaController {
                 if modifiers.ctrl && modifiers.shift && key == KeyCode::Char('r') {
                     return self.trigger_hotswap_reload();
                 }
-                if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('f') {
+                if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('p') {
+                    let next = !ctx.dock_layout().options.visible;
+                    if next {
+                        self.cached_skins = discover_cached_skins();
+                    }
+                    ctx.set_options_visible(next);
+                } else if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('k') {
+                    self.select_pl_tab(ClassicPlTab::Search);
+                } else if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('f') {
                     self.search_focused = true;
                 } else if modifiers.ctrl && !modifiers.alt && key == KeyCode::Char('a') {
                     let next = !self.settings.always_on_top;
                     self.settings.always_on_top = next;
                     ctx.set_always_on_top(next);
                     self.mark_settings_dirty();
+                    self.flash(if next {
+                        "ALWAYS ON TOP: ON"
+                    } else {
+                        "ALWAYS ON TOP: OFF"
+                    });
                 } else if modifiers.alt && key == KeyCode::Char('g') {
                     let next = !ctx.dock_layout().eq.visible;
                     ctx.set_eq_visible(next);
@@ -2600,22 +3724,23 @@ impl NativeAppController for AstoriaController {
                         }
                     }
                 } else if modifiers.alt && key == KeyCode::Char('s') {
-                    self.open_popup(
-                        ActivePopup::MuseumDialog {
-                            query: String::new(),
-                            input_focused: true,
-                            scroll: 0,
-                            loading: true,
-                            status: Some("Loading popular Winamp skins...".to_string()),
-                            results: Vec::new(),
-                        },
-                        None,
-                        ctx,
-                    );
-                    self.spawn_museum_search(String::new());
+                    self.options_state.skin_subtab = OptionsSkinSubtab::Museum;
+                    self.open_options_on_tab(OptionsTab::Skins, ctx);
+                    if self.options_state.museum_results.is_empty()
+                        && !self.options_state.museum_loading
+                    {
+                        let q = self.options_state.museum_query.clone();
+                        self.spawn_museum_search(q);
+                    }
                 } else if !modifiers.ctrl && !modifiers.alt {
                     match key {
+                        KeyCode::Enter => {
+                            if let Some(sel) = self.playlist_selected {
+                                self.activate_playlist_row(sel, ctx);
+                            }
+                        }
                         KeyCode::Space => self.cmd_pause(),
+                        KeyCode::Char('h') => self.cmd_toggle_like_now_playing(),
                         KeyCode::Char('/') => self.search_focused = true,
                         KeyCode::Char('z') => self.cmd_prev(),
                         KeyCode::Char('x') => self.cmd_play(),
@@ -2658,7 +3783,50 @@ impl NativeAppController for AstoriaController {
                 BgEvent::SpotifyUpdated => {
                     let prev_pos = self.sp_snap.position_secs;
                     let prev_state = self.sp_snap.play_state;
+                    let prev_np_track = self.now_playing_as_track();
+                    let prev_radio_len = self.sp_snap.radio_tracks.len();
+
                     self.sp_snap = self.spotify.snapshot();
+
+                    // Maintain local session previous-track history fallback when Soloist
+                    // queue_previous is unavailable, and slam scroll on track changes (Shuffle/Next/Prev).
+                    let new_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone());
+                    if new_uri != self.last_now_playing_uri {
+                        if let (Some(prev_trk), Some(ref cur_u)) = (prev_np_track, &new_uri) {
+                            if self
+                                .session_queue_prev
+                                .last()
+                                .is_some_and(|t| t.id == *cur_u)
+                            {
+                                // Stepped backwards in queue history
+                                self.session_queue_prev.pop();
+                            } else if prev_trk.id != *cur_u {
+                                self.session_queue_prev.push(prev_trk);
+                                if self.session_queue_prev.len() > 50 {
+                                    self.session_queue_prev.remove(0);
+                                }
+                            }
+                        }
+                        self.last_now_playing_uri = new_uri;
+                        self.pending_slam_to_current = true;
+                    }
+
+                    // Auto-start Radio playback when initiated from "Start Song Radio"
+                    if self.pending_autoplay_radio
+                        && prev_radio_len == 0
+                        && !self.sp_snap.radio_tracks.is_empty()
+                    {
+                        self.pending_autoplay_radio = false;
+                        if let Some(first_uri) = self
+                            .sp_snap
+                            .radio_tracks
+                            .first()
+                            .and_then(|t| t.source.spotify_uri())
+                            .map(str::to_string)
+                        {
+                            self.play_spotify_radio_from(first_uri);
+                        }
+                    }
 
                     if (self.sp_snap.position_secs - prev_pos).abs() > 0.01
                         || self.sp_snap.play_state != prev_state
@@ -2677,6 +3845,14 @@ impl NativeAppController for AstoriaController {
                     self.settings.repeat = self.sp_snap.repeat_context;
                     self.settings.repeat_track = self.sp_snap.repeat_track;
 
+                    // Surface verified server-confirmed Spotify mutation feedback (Likes/Playlists)
+                    if self.sp_snap.action_feedback_seq != self.last_sp_feedback_seq {
+                        self.last_sp_feedback_seq = self.sp_snap.action_feedback_seq;
+                        if let Some(msg) = self.sp_snap.action_feedback.clone() {
+                            self.flash(msg);
+                        }
+                    }
+
                     // Auto-load synced lyrics whenever Lyrics window is open and track URI changed
                     if ctx.dock_layout().lyrics.visible {
                         if let Some(uri) = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone())
@@ -2690,6 +3866,7 @@ impl NativeAppController for AstoriaController {
                         }
                     }
                     ctx.request_popup_repaint();
+                    ctx.request_options_repaint();
                 }
                 BgEvent::TaskbarCmd(cmd) => match cmd {
                     WinTaskbarCommand::ToggleLike => self.cmd_toggle_like_now_playing(),
@@ -2698,51 +3875,77 @@ impl NativeAppController for AstoriaController {
                     WinTaskbarCommand::Next => self.cmd_next(),
                 },
                 BgEvent::DefaultSkinReady(path) => {
-                    if !self.settings.prefer_builtin_skin && self.settings.active_skin_path.is_none()
+                    if !self.settings.prefer_builtin_skin
+                        && self.settings.active_skin_path.is_none()
                     {
                         self.apply_skin_from_path(&path, ctx);
                     }
                 }
                 BgEvent::MuseumSearchDone(res) => {
-                    if let Some(ActivePopup::MuseumDialog {
-                        loading,
-                        status,
-                        results,
-                        scroll,
-                        ..
-                    }) = self.active_popup.as_mut()
-                    {
-                        *loading = false;
-                        *scroll = 0;
-                        match res {
-                            Ok(list) => {
-                                *status = Some(format!("Found {} skins (click to install)", list.len()));
-                                *results = list;
-                            }
-                            Err(e) => {
-                                *status = Some(e);
-                            }
+                    self.options_state.museum_loading = false;
+                    self.options_state.museum_scroll = 0;
+                    match res {
+                        Ok(list) => {
+                            self.options_state.museum_status =
+                                Some(format!("Found {} skins (click to install)", list.len()));
+                            self.options_state.museum_results = list;
                         }
-                        ctx.request_popup_repaint();
+                        Err(e) => {
+                            self.options_state.museum_status = Some(e);
+                        }
                     }
+                    ctx.request_options_repaint();
                 }
                 BgEvent::MuseumDownloadDone(res) => match res {
                     Ok(path) => {
+                        self.options_state.museum_status = Some("Skin installed!".to_string());
                         self.apply_skin_from_path(&path, ctx);
                         self.close_popup(ctx);
+                        ctx.request_options_repaint();
                     }
                     Err(e) => {
-                        if let Some(ActivePopup::MuseumDialog { status, .. }) =
-                            self.active_popup.as_mut()
-                        {
-                            *status = Some(e);
-                            ctx.request_popup_repaint();
+                        self.options_state.museum_status = Some(e);
+                        ctx.request_options_repaint();
+                    }
+                },
+                BgEvent::UpdateCheckDone { silent, result } => {
+                    match result {
+                        Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                            if !silent {
+                                self.update_state = UpdateUiState::UpToDate(current.clone());
+                                self.flash(format!("ASTORIA v{current} IS UP TO DATE"));
+                            }
                         }
+                        Ok(UpdateCheckOutcome::Available(info)) => {
+                            let ver = info.version.clone();
+                            self.update_state = UpdateUiState::Available(info);
+                            self.flash(format!("UPDATE READY: ASTORIA v{ver} (CTRL+P TO UPDATE)"));
+                        }
+                        Err(e) => {
+                            if !silent {
+                                self.update_state = UpdateUiState::Error(e);
+                            }
+                        }
+                    }
+                    ctx.request_popup_repaint();
+                    ctx.request_options_repaint();
+                }
+                BgEvent::UpdateApplyDone(result) => match result {
+                    Ok(AppliedUpdate::SwappedPortable | AppliedUpdate::LaunchedInstaller) => {
+                        self.keep_soloist_on_exit = true;
+                        self.flush_settings_if_needed(true);
+                        win_taskbar::detach();
+                        self.spotify.shutdown_keep_soloist();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        self.flash(format!("! UPDATE FAILED: {e}"));
+                        self.update_state = UpdateUiState::Error(e);
+                        ctx.request_options_repaint();
                     }
                 },
                 BgEvent::SmokeExit => {
                     self.should_quit = true;
-                    // Post clean process exit via controller after cleanup
                     win_taskbar::detach();
                     self.spotify.shutdown();
                     std::process::exit(0);
@@ -2844,6 +4047,19 @@ impl Drop for AstoriaController {
     }
 }
 
+fn detect_eq_preset_index(bands: &[f32; 10]) -> usize {
+    for (idx, (_, preset)) in EQ_PRESETS.iter().enumerate() {
+        if bands
+            .iter()
+            .zip(preset.iter())
+            .all(|(a, b)| (a - b).abs() < 0.05)
+        {
+            return idx;
+        }
+    }
+    0
+}
+
 fn load_initial_skin(settings: &AppSettings) -> (WszSkin, bool) {
     if settings.prefer_builtin_skin {
         return (WszSkin::default_clean_room(), false);
@@ -2869,6 +4085,12 @@ fn build_initial_dock(settings: &AppSettings) -> DockLayout {
         saved.lyrics_height = saved
             .lyrics_height
             .clamp(LYRICS_MIN_HEIGHT, LYRICS_MAX_HEIGHT);
+        saved.options_width = saved
+            .options_width
+            .clamp(OPTIONS_MIN_WIDTH, OPTIONS_MAX_WIDTH);
+        saved.options_height = saved
+            .options_height
+            .clamp(OPTIONS_MIN_HEIGHT, OPTIONS_MAX_HEIGHT);
         saved.main.visible = true;
         return saved;
     }
@@ -2882,6 +4104,7 @@ fn build_initial_dock(settings: &AppSettings) -> DockLayout {
     dock.eq.visible = settings.classic_show_eq;
     dock.playlist.visible = settings.classic_show_pl;
     dock.lyrics.visible = false;
+    dock.options.visible = false;
     dock
 }
 
@@ -2924,12 +4147,22 @@ fn fmt_mmss(total_secs: u32) -> String {
 }
 
 fn main() {
+    updater::cleanup_previous_update_binary();
     settings::migrate_legacy_data_dirs();
     let cli = parse_cli_args();
     let settings = AppSettings::load();
-    let (initial_skin, need_default_fetch) = load_initial_skin(&settings);
+    let (initial_skin, need_default_fetch) = if let Some(ref skin_path) = cli.skin_path {
+        if let Ok(skin) = WszSkin::from_path(skin_path) {
+            (skin, false)
+        } else {
+            load_initial_skin(&settings)
+        }
+    } else {
+        load_initial_skin(&settings)
+    };
     let initial_skin_name = initial_skin.name.clone();
     let initial_dock = build_initial_dock(&settings);
+    let initial_always_on_top = settings.always_on_top;
     let scale_quality = if settings.smooth_filter {
         ScaleQuality::Smooth
     } else {
@@ -2941,12 +4174,13 @@ fn main() {
     };
 
     let controller = AstoriaController::new(cli, settings, initial_skin_name, need_default_fetch);
-    let _ = run_native_app(
+    let _ = run_native_app_with_options(
         initial_skin,
         initial_dock,
         scale_quality,
         move_mode,
         false,
+        initial_always_on_top,
         controller,
     );
 }
@@ -2954,6 +4188,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_menu_ctx<'a>(
+        settings: &'a AppSettings,
+        dock: &'a DockLayout,
+        spotify: &'a SpotifySnapshot,
+        update_state: &'a UpdateUiState,
+    ) -> MenuBuildContext<'a> {
+        MenuBuildContext {
+            settings,
+            dock,
+            spotify,
+            cached_skins: &[],
+            active_skin_name: "Astoria Slate",
+            scale_quality: ScaleQuality::Smooth,
+            move_resize_mode: MoveResizeMode::Ghost,
+            vis_mode: ClassicVisMode::Spectrum,
+            active_tab: ClassicPlTab::Queue,
+            eq_preset_idx: 0,
+            eq_preset_name: "FLAT",
+            is_playing: false,
+            has_local_tracks: false,
+            has_now_playing_spotify: false,
+            now_playing_liked: false,
+            has_active_filter: false,
+            has_radio: false,
+            drill_playlist_editable: false,
+            options_tab: OptionsTab::Display,
+            update_state,
+        }
+    }
 
     #[test]
     fn resolves_hotswap_exe_and_spotify_web_urls() {
@@ -2966,7 +4230,8 @@ mod tests {
         assert_eq!(fmt_mmss(0), "00:00");
         assert_eq!(fmt_mmss(185), "03:05");
 
-        let dir = std::env::temp_dir().join(format!("astoria_hotswap_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("astoria_hotswap_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let main_exe = dir.join("astoria.exe");
@@ -2978,37 +4243,61 @@ mod tests {
     }
 
     #[test]
-    fn builds_wsz_context_menus_without_titlebars_and_utility_dialogs_with_frames() {
+    fn builds_context_aware_menus_and_4_tab_options_drawer() {
         let settings = AppSettings::default();
         let dock = DockLayout::default();
         let spotify = SpotifySnapshot::default();
-        let mctx = MenuBuildContext {
-            settings: &settings,
-            dock: &dock,
-            spotify: &spotify,
-            cached_skins: &[],
-            active_skin_name: "Astoria Slate",
-            scale_quality: ScaleQuality::Smooth,
-            move_resize_mode: MoveResizeMode::Ghost,
-            vis_mode: ClassicVisMode::Spectrum,
-            active_tab: ClassicPlTab::Queue,
-            eq_preset_name: "FLAT",
-            has_local_tracks: false,
-            has_now_playing_spotify: false,
-        };
+        let update_state = UpdateUiState::Idle;
+        let mctx = test_menu_ctx(&settings, &dock, &spotify, &update_state);
 
         let root = build_popup_spec(&ActivePopup::MainMenu(MainSubmenu::Root), &mctx);
         assert!(root.borderless_menu);
         assert!(root.transient);
 
-        let soloist = build_popup_spec(
-            &ActivePopup::SoloistDialog {
-                api_key_input: String::new(),
-                input_focused: true,
-            },
-            &mctx,
+        let vis = build_popup_spec(&ActivePopup::VisMenu, &mctx);
+        assert!(vis.borderless_menu && vis.transient);
+
+        let eq = build_popup_spec(&ActivePopup::EqMenu { presets_only: false }, &mctx);
+        assert!(eq.borderless_menu && eq.transient);
+
+        let pl_empty = build_popup_spec(&ActivePopup::PlEmptyMenu, &mctx);
+        assert!(pl_empty.borderless_menu && pl_empty.transient);
+
+        let lyr = build_popup_spec(&ActivePopup::LyricsMenu, &mctx);
+        assert!(lyr.borderless_menu && lyr.transient);
+
+        let mut opt_state = OptionsWindowState::default();
+        for tab in [
+            OptionsTab::Display,
+            OptionsTab::Audio,
+            OptionsTab::Spotify,
+            OptionsTab::Skins,
+        ] {
+            opt_state.tab = tab;
+            let spec = build_options_window_spec(&opt_state, &mctx);
+            assert!(!spec.transient);
+            assert!(!spec.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn parses_cli_skin_audio_and_smoke_flags() {
+        let cli = parse_cli_args_from(vec![
+            "--exit-after-ms=1200".to_string(),
+            "--skin".to_string(),
+            "retro.wsz".to_string(),
+            "track01.flac".to_string(),
+            "track02.mp3".to_string(),
+        ]);
+        assert_eq!(cli.exit_after_ms, Some(1200));
+        assert_eq!(cli.skin_path, Some(PathBuf::from("retro.wsz")));
+        assert_eq!(
+            cli.audio_paths,
+            vec![PathBuf::from("track01.flac"), PathBuf::from("track02.mp3")]
         );
-        assert!(!soloist.borderless_menu);
-        assert!(!soloist.transient);
+
+        let pos = parse_cli_args_from(vec!["custom.wsz".to_string(), "song.ogg".to_string()]);
+        assert_eq!(pos.skin_path, Some(PathBuf::from("custom.wsz")));
+        assert_eq!(pos.audio_paths, vec![PathBuf::from("song.ogg")]);
     }
 }

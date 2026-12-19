@@ -2,6 +2,7 @@
 name = "astoria-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "astoria"
@@ -14,8 +15,10 @@ astoria-providers = { path = "../astoria-providers" }
 astoria-spotify = { path = "../astoria-spotify" }
 astoria-wsz = { path = "../astoria-wsz" }
 dirs = "6"
+open = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
