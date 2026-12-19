@@ -328,6 +328,74 @@ pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
     Some(secs.clamp(1, 15))
 }
 
+/// Extracts the personalized Spotify Radio playlist URI (`spotify:playlist:...`) from a
+/// `get_radio_for_track` (`/inspiredby-mix/v2/seed_to_playlist/...`) JSON payload.
+pub fn extract_radio_playlist_uri(raw: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    for key in ["mediaItems", "playlists", "items"] {
+        if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(u) = item.get("uri").and_then(|u| u.as_str()) {
+                    let trimmed = u.trim();
+                    if trimmed.starts_with("spotify:playlist:") {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(u) = val.get("uri").and_then(|u| u.as_str()) {
+        let trimmed = u.trim();
+        if trimmed.starts_with("spotify:playlist:") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts playable `spotify:track:` URIs and any pagination `next_page_url` from a
+/// `spclient::get_next_page` JSON payload (supporting both single-page and multi-page wrappers).
+pub fn extract_context_page_uris_and_next(raw: &[u8]) -> (Vec<String>, Option<String>) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return (Vec::new(), None);
+    };
+    let mut uris = Vec::new();
+    let mut next_url: Option<String> = None;
+
+    let mut collect_page = |page: &serde_json::Value| {
+        if let Some(tracks) = page.get("tracks").and_then(|v| v.as_array()) {
+            for tr in tracks {
+                if let Some(u) = tr.get("uri").and_then(|u| u.as_str()) {
+                    let trimmed = u.trim();
+                    if trimmed.starts_with("spotify:track:") {
+                        uris.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if next_url.is_none() {
+            if let Some(nu) = page
+                .get("next_page_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                next_url = Some(nu.to_string());
+            }
+        }
+    };
+
+    if let Some(pages) = val.get("pages").and_then(|v| v.as_array()) {
+        for page in pages {
+            collect_page(page);
+        }
+    } else {
+        collect_page(&val);
+    }
+
+    (uris, next_url)
+}
+
 /// Extracts deduplicated playable Spotify track URIs from a `get_radio_for_track` JSON payload.
 pub fn extract_radio_track_uris(raw: &[u8], exclude_uri: Option<&str>, limit: usize) -> Vec<String> {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {

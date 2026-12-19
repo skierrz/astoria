@@ -1557,3 +1557,170 @@ fn connect_context_track_playback_radio_list_and_official_dj_signals() {
     assert_eq!(ordered, vec!["dj-switch-set", "jump", "fade"]);
     assert_eq!(order_dj_signal_candidates(&[]), vec!["jump", "dj-next-set"]);
 }
+
+#[test]
+fn personalized_radio_playlist_steering_chips_tsv_cache_pagination_and_play_origin() {
+    use std::collections::HashMap;
+    use astoria_spotify::{
+        build_connect_context_play_cmd, build_connect_context_play_track_cmd,
+        build_connect_track_list_play_cmd, extract_context_page_uris_and_next,
+        extract_radio_playlist_uri, parse_radio_playlist_content, parse_track_meta_tsv,
+        prepend_seed_uri_dedup, serialize_track_meta_tsv, CachedTrackMeta, SpotifyRadioChip,
+    };
+    use librespot_protocol::playlist4_external::{
+        FormatListAttribute, Item as PlaylistItem, SelectedListContent,
+    };
+    use librespot_protocol::signal_model::Signal as PlaylistSignal;
+
+    // 1. Official PlayCommand includes required play_origin, options, and logging_params
+    let ctx_only = build_connect_context_play_cmd("spotify:user:alice:collection");
+    assert_eq!(ctx_only["play_origin"]["feature_identifier"], "astoria");
+    assert_eq!(ctx_only["play_origin"]["view_uri"], "spotify:user:alice:collection");
+    assert!(ctx_only["options"].is_object());
+    assert!(ctx_only["logging_params"]["command_id"].is_string());
+
+    let ctx_trk = build_connect_context_play_track_cmd(
+        "spotify:user:alice:collection",
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+    );
+    assert_eq!(ctx_trk["play_origin"]["feature_identifier"], "astoria");
+    assert!(ctx_trk["logging_params"]["command_initiated_time"].is_i64());
+
+    let trk_list = build_connect_track_list_play_cmd(
+        "spotify:playlist:37i9dQZF1E8ABC",
+        &["spotify:track:seed111".to_string()],
+        "spotify:track:seed111",
+    );
+    assert_eq!(trk_list["play_origin"]["view_uri"], "spotify:playlist:37i9dQZF1E8ABC");
+    assert!(trk_list["logging_params"]["command_id"].is_string());
+
+    // 2. extract_radio_playlist_uri parses real /inspiredby-mix/v2/seed_to_playlist payload
+    let seed_resp = br#"{
+        "total": 1,
+        "mediaItems": [{ "uri": "spotify:playlist:37i9dQZF1E87X2abcDEF12" }]
+    }"#;
+    assert_eq!(
+        extract_radio_playlist_uri(seed_resp).as_deref(),
+        Some("spotify:playlist:37i9dQZF1E87X2abcDEF12")
+    );
+    assert_eq!(extract_radio_playlist_uri(br#"{"mediaItems":[]}"#), None);
+
+    // 3. extract_context_page_uris_and_next parses unlimited collection pagination pages
+    let page_json = br#"{
+        "tracks": [
+            { "uri": "spotify:track:4cOdK2wGLETKBW3PvgPWqT" },
+            { "uri": "spotify:episode:ignored123" },
+            { "uri": "spotify:track:1111111111111111111111" }
+        ],
+        "next_page_url": "hm://context-resolve/v1/next?page=2"
+    }"#;
+    let (page_uris, next_url) = extract_context_page_uris_and_next(page_json);
+    assert_eq!(
+        page_uris,
+        vec![
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+            "spotify:track:1111111111111111111111".to_string()
+        ]
+    );
+    assert_eq!(next_url.as_deref(), Some("hm://context-resolve/v1/next?page=2"));
+
+    // 4. parse_radio_playlist_content decodes SelectedListContent steering signals & selected state
+    let mut slc = SelectedListContent::new();
+    slc.set_revision(vec![1, 2, 3, 4]);
+    {
+        let attrs = slc.attributes.mut_or_insert_default();
+        attrs.set_name("Never Gonna Give You Up Radio".to_string());
+        for (k, v) in [
+            ("session_control_display.displayName.unpersonalized_fresh", "Make it non-personalized"),
+            ("session_control_display.displayName.more_discovery", "More discovery tracks"),
+            ("session_control_display.displayName.bedroom_pop:nl_genre", "Lean into bedroom pop"),
+            ("session_control.selected_signals", "session_control_display$abc$more_discovery"),
+        ] {
+            let mut fa = FormatListAttribute::new();
+            fa.set_key(k.to_string());
+            fa.set_value(v.to_string());
+            attrs.format_attributes.push(fa);
+        }
+    }
+    {
+        let contents = slc.contents.mut_or_insert_default();
+        for u in ["spotify:track:r1", "spotify:track:r2"] {
+            let mut it = PlaylistItem::new();
+            it.set_uri(u.to_string());
+            contents.items.push(it);
+        }
+        for sig_id in [
+            "session_control_display$abc$unpersonalized_fresh",
+            "session_control_display$abc$more_discovery",
+            "session_control_display$abc$bedroom_pop:nl_genre",
+            "session-control-reset",
+        ] {
+            let mut s = PlaylistSignal::new();
+            s.identifier = sig_id.to_string();
+            contents.available_signals.push(s);
+        }
+    }
+    let parsed = parse_radio_playlist_content(&slc);
+    assert_eq!(parsed.title.as_deref(), Some("Never Gonna Give You Up Radio"));
+    assert_eq!(parsed.revision, vec![1, 2, 3, 4]);
+    assert_eq!(parsed.track_uris, vec!["spotify:track:r1", "spotify:track:r2"]);
+    assert!(parsed.has_reset);
+    assert_eq!(
+        parsed.chips,
+        vec![
+            SpotifyRadioChip {
+                signal_id: "session_control_display$abc$unpersonalized_fresh".to_string(),
+                label: "Make it non-personalized".to_string(),
+                selected: false,
+            },
+            SpotifyRadioChip {
+                signal_id: "session_control_display$abc$more_discovery".to_string(),
+                label: "More discovery tracks".to_string(),
+                selected: true,
+            },
+            SpotifyRadioChip {
+                signal_id: "session_control_display$abc$bedroom_pop:nl_genre".to_string(),
+                label: "Lean into bedroom pop".to_string(),
+                selected: false,
+            },
+        ]
+    );
+
+    // 5. Seed song is always prepended at #1 and deduplicated
+    let with_seed = prepend_seed_uri_dedup(
+        Some("spotify:track:seed"),
+        vec![
+            "spotify:track:r1".to_string(),
+            "spotify:track:seed".to_string(),
+            "spotify:track:r2".to_string(),
+            "spotify:track:r1".to_string(),
+        ],
+    );
+    assert_eq!(
+        with_seed,
+        vec![
+            "spotify:track:seed".to_string(),
+            "spotify:track:r1".to_string(),
+            "spotify:track:r2".to_string(),
+        ]
+    );
+
+    // 6. TSV metadata cache roundtrips UTF-8 and sanitizes embedded tabs/newlines
+    let mut cache_map = HashMap::new();
+    cache_map.insert(
+        "4cOdK2wGLETKBW3PvgPWqT".to_string(),
+        CachedTrackMeta {
+            title: "Track\tWith\nBreaks".to_string(),
+            artist: "Bj\u{00F6}rk".to_string(),
+            album: "Album\rName".to_string(),
+            duration_secs: 213,
+        },
+    );
+    let tsv = serialize_track_meta_tsv(&cache_map);
+    let parsed_cache = parse_track_meta_tsv(&tsv);
+    let got = parsed_cache.get("4cOdK2wGLETKBW3PvgPWqT").expect("cached entry");
+    assert_eq!(got.title, "Track With Breaks");
+    assert_eq!(got.artist, "Bj\u{00F6}rk");
+    assert_eq!(got.album, "Album Name");
+    assert_eq!(got.duration_secs, 213);
+}

@@ -171,6 +171,7 @@ dependencies = [
  "librespot-playback",
  "librespot-protocol",
  "open",
+ "protobuf",
  "reqwest",
  "serde",
  "serde_json",

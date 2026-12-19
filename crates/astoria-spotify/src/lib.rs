@@ -15,9 +15,9 @@ pub mod oauth;
 pub mod soloist;
 pub mod web_api;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,10 +39,16 @@ use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::{Mixer, MixerConfig, NoOpVolume};
 use librespot_playback::player::{Player, PlayerEvent};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
+use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
+use librespot_protocol::extension_kind::ExtensionKind;
+use librespot_protocol::metadata::Track as ProtoTrack;
 use librespot_protocol::playlist4_external::{
     op as playlist_op, source_info as playlist_source_info, Delta as PlaylistDelta,
-    Item as PlaylistItem, ListChanges as PlaylistListChanges, Op as PlaylistOp,
+    Item as PlaylistItem, ListChanges as PlaylistListChanges, ListSignals, Op as PlaylistOp,
+    SelectedListContent,
 };
+use librespot_protocol::signal_model::Signal as PlaylistSignal;
+use protobuf::Message as ProtoMessage;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -54,10 +60,10 @@ pub use soloist::{
     SoloistConfigInfo, SoloistQueueEntry, SoloistStatus, SoloistTrackMeta, SOLOIST_DOCS_URL,
 };
 pub use web_api::{
-    extract_radio_track_uris, extract_spotify_uris, parse_connect_cluster_json,
-    parse_connect_cluster_with_signals, parse_devices_json, parse_playlists_json,
-    parse_retry_after_secs, parse_search_tracks_json, parse_track_wrapper_page_json,
-    SpotifyDevice,
+    extract_context_page_uris_and_next, extract_radio_playlist_uri, extract_radio_track_uris,
+    extract_spotify_uris, parse_connect_cluster_json, parse_connect_cluster_with_signals,
+    parse_devices_json, parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
+    parse_track_wrapper_page_json, SpotifyDevice,
 };
 
 /// Canonical Spotify AI DJ ("DJ X") personalized playlist context URI.
@@ -83,12 +89,22 @@ const OAUTH_SCOPES: &[&str] = &[
     "user-top-read",
 ];
 
-const MAX_PLAYLIST_COUNT: usize = 80;
-const MAX_PLAYLIST_TRACKS: usize = 80;
-const MAX_LIKED_TRACKS: usize = 250;
-const MAX_SEARCH_TRACKS: usize = 25;
-const MAX_RECENT_TRACKS: usize = 25;
-const METADATA_CONCURRENCY: usize = 10;
+const MAX_SEARCH_TRACKS: usize = 50;
+const MAX_RECENT_TRACKS: usize = 50;
+const METADATA_CONCURRENCY: usize = 12;
+const EXT_META_BATCH_SIZE: usize = 200;
+const EXT_META_CONCURRENCY: usize = 6;
+const PROGRESSIVE_WAVE_SIZE: usize = EXT_META_BATCH_SIZE * EXT_META_CONCURRENCY;
+const CACHE_FLUSH_EVERY_NEW: usize = 5_000;
+
+/// Official Spotify Song Radio steering chip advertised in `SelectedListContent.available_signals`
+/// and labeled via `attributes.format_attributes["session_control_display.displayName.<suffix>"]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyRadioChip {
+    pub signal_id: String,
+    pub label: String,
+    pub selected: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotifyAuthState {
@@ -145,17 +161,29 @@ pub struct SpotifySnapshot {
     pub position_secs: f64,
     pub codec: String,
     pub bitrate_kbps: u32,
-    pub playlists: Vec<SpotifyPlaylistSummary>,
+    pub playlists: Arc<Vec<SpotifyPlaylistSummary>>,
     pub active_playlist_id: Option<String>,
     pub active_tracks_label: String,
-    pub active_tracks: Vec<Track>,
-    pub liked_tracks: Vec<Track>,
-    pub recent_tracks: Vec<Track>,
+    pub active_tracks: Arc<Vec<Track>>,
+    pub active_playlist_total_count: usize,
+    pub active_playlist_loading: bool,
+    pub liked_tracks: Arc<Vec<Track>>,
+    pub liked_total_count: usize,
+    pub liked_loading: bool,
+    pub recent_tracks: Arc<Vec<Track>>,
     pub search_query: String,
-    pub search_results: Vec<Track>,
+    pub search_results: Arc<Vec<Track>>,
     pub radio_label: Option<String>,
-    pub radio_tracks: Vec<Track>,
-    pub liked_uris: HashSet<String>,
+    pub radio_playlist_uri: Option<String>,
+    pub radio_seed_uri: Option<String>,
+    pub radio_revision: Vec<u8>,
+    pub radio_chips: Vec<SpotifyRadioChip>,
+    pub radio_has_reset: bool,
+    pub radio_tracks: Arc<Vec<Track>>,
+    pub liked_uris: Arc<HashSet<String>>,
+    /// Monotonic revision bumped whenever playlists, tracks, radio, or liked sets change
+    /// (unchanged on 200ms playback position ticks so UI caches stay hot).
+    pub library_rev: u64,
     pub busy_message: Option<String>,
     pub action_feedback_seq: u64,
     pub action_feedback: Option<String>,
@@ -202,17 +230,27 @@ impl Default for SpotifySnapshot {
             position_secs: 0.0,
             codec: "VORBIS".to_string(),
             bitrate_kbps: 320,
-            playlists: Vec::new(),
+            playlists: Arc::new(Vec::new()),
             active_playlist_id: None,
             active_tracks_label: "Library".to_string(),
-            active_tracks: Vec::new(),
-            liked_tracks: Vec::new(),
-            recent_tracks: Vec::new(),
+            active_tracks: Arc::new(Vec::new()),
+            active_playlist_total_count: 0,
+            active_playlist_loading: false,
+            liked_tracks: Arc::new(Vec::new()),
+            liked_total_count: 0,
+            liked_loading: false,
+            recent_tracks: Arc::new(Vec::new()),
             search_query: String::new(),
-            search_results: Vec::new(),
+            search_results: Arc::new(Vec::new()),
             radio_label: None,
-            radio_tracks: Vec::new(),
-            liked_uris: HashSet::new(),
+            radio_playlist_uri: None,
+            radio_seed_uri: None,
+            radio_revision: Vec::new(),
+            radio_chips: Vec::new(),
+            radio_has_reset: false,
+            radio_tracks: Arc::new(Vec::new()),
+            liked_uris: Arc::new(HashSet::new()),
+            library_rev: 0,
             busy_message: None,
             action_feedback_seq: 0,
             action_feedback: None,
@@ -292,6 +330,7 @@ enum SpotifyCmd {
     Search(String),
     LoadLyrics(String),
     StartTrackRadio { uri: String, title: String },
+    ApplyRadioSignal { signal_id: String },
     FetchAutoplayNext { context_uri: String, recent_uris: Vec<String> },
     SoloistDownload,
     SoloistSetBinaryPath(PathBuf),
@@ -767,8 +806,11 @@ impl SpotifyManager {
     pub fn load_playlist_tracks(&self, id: String, name: String) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
             s.active_playlist_id = None;
-            s.active_tracks.clear();
+            s.active_tracks = Arc::new(Vec::new());
+            s.active_playlist_total_count = 0;
+            s.active_playlist_loading = true;
             s.active_tracks_label = format!("Loading {name}...");
+            s.library_rev = s.library_rev.wrapping_add(1);
             s.busy_message = Some(format!("Loading {name}..."));
         });
         let _ = self.control.tx.send(SpotifyCmd::LoadPlaylistTracks { id, name });
@@ -776,6 +818,8 @@ impl SpotifyManager {
 
     pub fn load_liked_songs(&self) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
+            s.liked_loading = true;
+            s.library_rev = s.library_rev.wrapping_add(1);
             s.busy_message = Some("Loading Liked Songs...".to_string());
         });
         let _ = self.control.tx.send(SpotifyCmd::LoadLikedSongs);
@@ -793,7 +837,8 @@ impl SpotifyManager {
         if !trimmed.is_empty() {
             mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
                 s.search_query = trimmed.to_string();
-                s.search_results.clear();
+                s.search_results = Arc::new(Vec::new());
+                s.library_rev = s.library_rev.wrapping_add(1);
                 s.busy_message = Some(format!("Searching Spotify: {trimmed}..."));
             });
         }
@@ -832,16 +877,45 @@ impl SpotifyManager {
     pub fn start_track_radio(&self, uri: String, title: String) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
             s.radio_label = Some(format!("Radio: {title}"));
-            s.radio_tracks.clear();
+            s.radio_playlist_uri = None;
+            s.radio_seed_uri = Some(uri.clone());
+            s.radio_revision.clear();
+            s.radio_chips.clear();
+            s.radio_has_reset = false;
+            s.radio_tracks = Arc::new(Vec::new());
+            s.library_rev = s.library_rev.wrapping_add(1);
             s.busy_message = Some(format!("Starting Radio for {title}..."));
         });
         let _ = self.control.tx.send(SpotifyCmd::StartTrackRadio { uri, title });
     }
 
+    /// Sends an official Spotify Song Radio steering signal (e.g. `Make it non-personalized`,
+    /// `More discovery tracks`, genre leans, or `session-control-reset`) via
+    /// `POST /playlist/v2/playlist/{id}/signals`.
+    pub fn apply_radio_signal(&self, signal_id: String) {
+        let trimmed = signal_id.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
+            s.busy_message = Some("Steering Spotify Radio...".to_string());
+        });
+        let _ = self
+            .control
+            .tx
+            .send(SpotifyCmd::ApplyRadioSignal { signal_id: trimmed });
+    }
+
     pub fn clear_radio(&self) {
         mutate_snap(&self.snap, &self.update_tx, |s| {
             s.radio_label = None;
-            s.radio_tracks.clear();
+            s.radio_playlist_uri = None;
+            s.radio_seed_uri = None;
+            s.radio_revision.clear();
+            s.radio_chips.clear();
+            s.radio_has_reset = false;
+            s.radio_tracks = Arc::new(Vec::new());
+            s.library_rev = s.library_rev.wrapping_add(1);
         });
     }
 
@@ -1283,13 +1357,36 @@ pub fn build_playlist_remove_changes(
     build_playlist_delta_changes(base_revision, op, username, timestamp_ms)
 }
 
-fn build_connect_context_play_cmd(context_uri: &str) -> serde_json::Value {
+fn connect_play_origin(context_uri: &str) -> serde_json::Value {
+    serde_json::json!({
+        "feature_identifier": "astoria",
+        "feature_version": env!("CARGO_PKG_VERSION"),
+        "view_uri": context_uri
+    })
+}
+
+fn connect_logging_params() -> serde_json::Value {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    serde_json::json!({
+        "command_initiated_time": now_ms,
+        "command_id": format!("astoria-{now_ms}")
+    })
+}
+
+pub fn build_connect_context_play_cmd(context_uri: &str) -> serde_json::Value {
     serde_json::json!({
         "endpoint": "play",
         "context": {
             "uri": context_uri,
             "url": format!("context://{context_uri}")
-        }
+        },
+        "play_origin": connect_play_origin(context_uri),
+        "options": {},
+        "logging_params": connect_logging_params()
     })
 }
 
@@ -1303,11 +1400,13 @@ pub fn build_connect_context_play_track_cmd(
             "uri": context_uri,
             "url": format!("context://{context_uri}")
         },
+        "play_origin": connect_play_origin(context_uri),
         "options": {
             "skip_to": {
                 "track_uri": track_uri
             }
-        }
+        },
+        "logging_params": connect_logging_params()
     })
 }
 
@@ -1327,12 +1426,318 @@ pub fn build_connect_track_list_play_cmd(
             "url": format!("context://{context_uri}"),
             "pages": [{ "tracks": tracks }]
         },
+        "play_origin": connect_play_origin(context_uri),
         "options": {
             "skip_to": {
                 "track_uri": start_uri
             }
-        }
+        },
+        "logging_params": connect_logging_params()
     })
+}
+
+/// Compact metadata record persisted in `%LOCALAPPDATA%\astoria\spotify_cache\track_meta.tsv`
+/// so 100k-1M+ Liked Songs and large playlists open almost instantaneously on repeat launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedTrackMeta {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: u32,
+}
+
+impl CachedTrackMeta {
+    pub fn to_track(&self, track_id: &str) -> Track {
+        let uri = if track_id.starts_with("spotify:track:") {
+            track_id.to_string()
+        } else {
+            format!("spotify:track:{track_id}")
+        };
+        Track {
+            id: uri.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_secs: Some(self.duration_secs),
+            provider: ProviderId::Spotify,
+            source: TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri,
+            },
+        }
+    }
+}
+
+fn sanitize_tsv_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\t' | '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parses a compact TSV track metadata cache (`<base62_id>\t<dur_secs>\t<title>\t<artist>\t<album>`).
+pub fn parse_track_meta_tsv(raw: &str) -> HashMap<String, CachedTrackMeta> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(5, '\t');
+        let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(dur_str) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(title) = parts.next() else { continue };
+        let Some(artist) = parts.next() else { continue };
+        let album = parts.next().unwrap_or("");
+        let duration_secs = dur_str.parse::<u32>().unwrap_or(0);
+        map.insert(
+            id.to_string(),
+            CachedTrackMeta {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: album.to_string(),
+                duration_secs,
+            },
+        );
+    }
+    map
+}
+
+/// Serializes a track metadata cache map into compact TSV lines.
+pub fn serialize_track_meta_tsv(entries: &HashMap<String, CachedTrackMeta>) -> String {
+    let mut out = String::with_capacity(entries.len().saturating_mul(72));
+    for (id, meta) in entries {
+        if id.is_empty() {
+            continue;
+        }
+        out.push_str(id);
+        out.push('\t');
+        out.push_str(&meta.duration_secs.to_string());
+        out.push('\t');
+        out.push_str(&sanitize_tsv_field(&meta.title));
+        out.push('\t');
+        out.push_str(&sanitize_tsv_field(&meta.artist));
+        out.push('\t');
+        out.push_str(&sanitize_tsv_field(&meta.album));
+        out.push('\n');
+    }
+    out
+}
+
+struct TrackMetaCache {
+    loaded: bool,
+    dirty_count: usize,
+    entries: HashMap<String, CachedTrackMeta>,
+}
+
+impl TrackMetaCache {
+    fn new() -> Self {
+        Self {
+            loaded: false,
+            dirty_count: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn path() -> PathBuf {
+        cache_dir().join("track_meta.tsv")
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        if let Ok(raw) = std::fs::read_to_string(Self::path()) {
+            self.entries = parse_track_meta_tsv(&raw);
+        }
+    }
+
+    fn get_track(&self, uri: &str) -> Option<Track> {
+        let id = extract_spotify_track_id(uri)?;
+        self.entries.get(id).map(|m| m.to_track(id))
+    }
+
+    fn insert_tracks(&mut self, tracks: &[Track]) -> usize {
+        let mut added = 0usize;
+        for tr in tracks {
+            if let Some(id) = extract_spotify_track_id(&tr.id) {
+                let meta = CachedTrackMeta {
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    duration_secs: tr.duration_secs.unwrap_or(0),
+                };
+                if self.entries.get(id) != Some(&meta) {
+                    self.entries.insert(id.to_string(), meta);
+                    self.dirty_count += 1;
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    fn flush_to_disk(&mut self) {
+        if self.dirty_count == 0 {
+            return;
+        }
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        let serialized = serialize_track_meta_tsv(&self.entries);
+        if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            self.dirty_count = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.dirty_count = 0;
+        self.loaded = false;
+    }
+}
+
+/// Parsed fields from Spotify's personalized Song Radio `SelectedListContent` protobuf response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedRadioPlaylist {
+    pub title: Option<String>,
+    pub revision: Vec<u8>,
+    pub track_uris: Vec<String>,
+    pub chips: Vec<SpotifyRadioChip>,
+    pub has_reset: bool,
+}
+
+fn humanize_radio_signal_suffix(suffix: &str) -> String {
+    let base = suffix.split(':').next().unwrap_or(suffix).trim();
+    if base.eq_ignore_ascii_case("unpersonalized_fresh") {
+        return "Make it non-personalized".to_string();
+    }
+    if base.eq_ignore_ascii_case("more_discovery") {
+        return "More discovery tracks".to_string();
+    }
+    let words = base.replace('_', " ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Steer".to_string(),
+    }
+}
+
+/// Parses a personalized Spotify Song Radio `SelectedListContent` protobuf into its title,
+/// revision, track URIs, official steering chips (`available_signals` + `format_attributes`),
+/// and reset availability (`session-control-reset`).
+pub fn parse_radio_playlist_content(slc: &SelectedListContent) -> ParsedRadioPlaylist {
+    let title = slc
+        .attributes
+        .as_ref()
+        .map(|a| a.name().trim().to_string())
+        .filter(|s| !s.is_empty());
+    let revision = slc.revision().to_vec();
+
+    let mut track_uris = Vec::new();
+    if let Some(contents) = slc.contents.as_ref() {
+        for item in &contents.items {
+            let u = item.uri().trim();
+            if u.starts_with("spotify:track:") {
+                track_uris.push(u.to_string());
+            }
+        }
+    }
+
+    let mut format_attrs: HashMap<&str, &str> = HashMap::new();
+    if let Some(attrs) = slc.attributes.as_ref() {
+        for fa in &attrs.format_attributes {
+            let k = fa.key().trim();
+            if !k.is_empty() {
+                format_attrs.insert(k, fa.value().trim());
+            }
+        }
+    }
+
+    let mut selected_tokens: HashSet<String> = HashSet::new();
+    if let Some(raw_sel) = format_attrs.get("session_control.selected_signals") {
+        for part in raw_sel.split([',', '[', ']', '"', ';']) {
+            let tok = part.trim();
+            if !tok.is_empty() {
+                selected_tokens.insert(tok.to_string());
+                if let Some(suf) = tok.rsplit('$').next() {
+                    if !suf.is_empty() {
+                        selected_tokens.insert(suf.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chips = Vec::new();
+    let mut seen_signals = HashSet::new();
+    let mut has_reset = false;
+    if let Some(contents) = slc.contents.as_ref() {
+        for sig in &contents.available_signals {
+            let id = sig.identifier.trim();
+            if id.is_empty() || !seen_signals.insert(id.to_string()) {
+                continue;
+            }
+            if id == "session-control-reset" {
+                has_reset = true;
+                continue;
+            }
+            let suffix = id.rsplit('$').next().unwrap_or(id);
+            let display_key = format!("session_control_display.displayName.{suffix}");
+            let display_label = format_attrs
+                .get(display_key.as_str())
+                .copied()
+                .filter(|s| !s.is_empty());
+            if id.starts_with("session_control_display$") || display_label.is_some() {
+                let label = display_label
+                    .map(str::to_string)
+                    .unwrap_or_else(|| humanize_radio_signal_suffix(suffix));
+                let selected = selected_tokens.contains(id) || selected_tokens.contains(suffix);
+                chips.push(SpotifyRadioChip {
+                    signal_id: id.to_string(),
+                    label,
+                    selected,
+                });
+            }
+        }
+    }
+
+    ParsedRadioPlaylist {
+        title,
+        revision,
+        track_uris,
+        chips,
+        has_reset,
+    }
+}
+
+/// Prepends `seed_uri` as `#1` and deduplicates all subsequent `spotify:track:` URIs in order.
+pub fn prepend_seed_uri_dedup(seed_uri: Option<&str>, track_uris: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(track_uris.len() + 1);
+    let mut out = Vec::with_capacity(track_uris.len() + 1);
+    if let Some(seed) = seed_uri.map(str::trim).filter(|u| u.starts_with("spotify:track:")) {
+        if seen.insert(seed.to_string()) {
+            out.push(seed.to_string());
+        }
+    }
+    for u in track_uris {
+        let trimmed = u.trim();
+        if trimmed.starts_with("spotify:track:") && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Orders Spotify Connect `player_state.signals` candidates for AI DJ vibe switching.
@@ -1488,17 +1893,44 @@ impl LiveSpotify {
         target_device_id: &str,
         command: serde_json::Value,
     ) -> Result<(), String> {
-        let ep = format!(
-            "/connect-state/v1/player/command/from/{}/to/{}",
-            self.local_device_id, target_device_id
-        );
         let body = serde_json::json!({ "command": command }).to_string();
-        self.session
+        // When Spirc is disabled (Official Soloist owns the Connect device), `local_device_id` is
+        // not registered in Connect; send from `target_device_id` first and fall back if needed.
+        let (first_from, second_from) =
+            if self.spirc.is_none() && self.local_device_id != target_device_id {
+                (target_device_id, Some(self.local_device_id.as_str()))
+            } else if self.local_device_id != target_device_id {
+                (self.local_device_id.as_str(), Some(target_device_id))
+            } else {
+                (target_device_id, None)
+            };
+
+        let ep1 = format!(
+            "/connect-state/v1/player/command/from/{first_from}/to/{target_device_id}"
+        );
+        match self
+            .session
             .spclient()
-            .request_as_json(&Method::POST, &ep, None, Some(&body))
+            .request_as_json(&Method::POST, &ep1, None, Some(&body))
             .await
-            .map(|_| ())
-            .map_err(|e| format!("Connect command failed: {e}"))
+        {
+            Ok(_) => Ok(()),
+            Err(err1) => {
+                if let Some(alt_from) = second_from {
+                    let ep2 = format!(
+                        "/connect-state/v1/player/command/from/{alt_from}/to/{target_device_id}"
+                    );
+                    self.session
+                        .spclient()
+                        .request_as_json(&Method::POST, &ep2, None, Some(&body))
+                        .await
+                        .map(|_| ())
+                        .map_err(|e2| format!("Connect command failed: {e2} (initial: {err1})"))
+                } else {
+                    Err(format!("Connect command failed: {err1}"))
+                }
+            }
+        }
     }
 
     async fn shutdown(self) {
@@ -1901,29 +2333,376 @@ async fn resolve_track_uris_concurrent(
     indexed.into_iter().map(|(_, tr)| tr).collect()
 }
 
+/// Fetches up to 200 tracks in a single native `spclient` extended-metadata `TRACK_V4` RPC.
+async fn fetch_track_v4_batch(session: &Session, uris: &[String]) -> HashMap<String, Track> {
+    let mut out = HashMap::with_capacity(uris.len());
+    if uris.is_empty() {
+        return out;
+    }
+
+    let mut req = BatchedEntityRequest::new();
+    for uri in uris {
+        if !uri.starts_with("spotify:track:") {
+            continue;
+        }
+        let mut q = ExtensionQuery::new();
+        q.extension_kind = ExtensionKind::TRACK_V4.into();
+        let mut er = EntityRequest::new();
+        er.entity_uri = uri.clone();
+        er.query.push(q);
+        req.entity_request.push(er);
+    }
+    if req.entity_request.is_empty() {
+        return out;
+    }
+
+    let Ok(resp) = session.spclient().get_extended_metadata(req).await else {
+        return out;
+    };
+
+    for arr in resp.extended_metadata {
+        for ext in arr.extension_data {
+            let Some(any) = ext.extension_data.into_option() else {
+                continue;
+            };
+            if any.value.is_empty() {
+                continue;
+            }
+            let Ok(pt) = ProtoTrack::parse_from_bytes(&any.value) else {
+                continue;
+            };
+            let uri = if ext.entity_uri.starts_with("spotify:track:") {
+                ext.entity_uri
+            } else if let Ok(id) = SpotifyId::from_raw(pt.gid()) {
+                match id.to_base62() {
+                    Ok(b62) => format!("spotify:track:{b62}"),
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            let title = {
+                let raw = pt.name().trim();
+                if raw.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    raw.to_string()
+                }
+            };
+            let artist = pt
+                .artist
+                .iter()
+                .map(|a| a.name().trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let album = pt
+                .album
+                .as_ref()
+                .map(|a| a.name().trim().to_string())
+                .unwrap_or_default();
+            let duration_secs = Some((pt.duration().max(0) / 1000) as u32);
+            let tr = Track {
+                id: uri.clone(),
+                title,
+                artist,
+                album,
+                duration_secs,
+                provider: ProviderId::Spotify,
+                source: TrackSource::RemoteUri {
+                    provider: ProviderId::Spotify,
+                    uri: uri.clone(),
+                },
+            };
+            out.insert(uri, tr);
+        }
+    }
+    out
+}
+
+/// Resolves an ordered slice of track URIs via the persistent TSV cache + concurrent 200-track
+/// `TRACK_V4` extended metadata RPCs (with single-track `MetaTrack::get` fallback for small sets).
+async fn resolve_track_uris_batched(
+    session: &Session,
+    meta_cache: &Arc<Mutex<TrackMetaCache>>,
+    uris: &[String],
+) -> Vec<Track> {
+    if uris.is_empty() {
+        return Vec::new();
+    }
+
+    let mut slots: Vec<Option<Track>> = vec![None; uris.len()];
+    let mut missing_uris: Vec<String> = Vec::new();
+    let mut missing_seen: HashSet<String> = HashSet::new();
+
+    if let Ok(mut cache) = meta_cache.lock() {
+        cache.ensure_loaded();
+        for (i, u) in uris.iter().enumerate() {
+            if let Some(tr) = cache.get_track(u) {
+                slots[i] = Some(tr);
+            } else if missing_seen.insert(u.clone()) {
+                missing_uris.push(u.clone());
+            }
+        }
+    } else {
+        for u in uris {
+            if missing_seen.insert(u.clone()) {
+                missing_uris.push(u.clone());
+            }
+        }
+    }
+
+    if !missing_uris.is_empty() {
+        let mut fetched_map: HashMap<String, Track> = HashMap::with_capacity(missing_uris.len());
+        let sem = Arc::new(Semaphore::new(EXT_META_CONCURRENCY));
+        let mut set = JoinSet::new();
+
+        for chunk in missing_uris.chunks(EXT_META_BATCH_SIZE) {
+            let sess = session.clone();
+            let batch = chunk.to_vec();
+            let permit_sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok()?;
+                Some(fetch_track_v4_batch(&sess, &batch).await)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(map)) = res {
+                fetched_map.extend(map);
+            }
+        }
+
+        // Small-batch fallback for any stragglers that TRACK_V4 didn't return (e.g. relinked tracks).
+        let stragglers: Vec<String> = missing_uris
+            .iter()
+            .filter(|u| !fetched_map.contains_key(*u))
+            .take(25)
+            .cloned()
+            .collect();
+        if !stragglers.is_empty() {
+            for tr in resolve_track_uris_concurrent(session, &stragglers, stragglers.len()).await {
+                fetched_map.insert(tr.id.clone(), tr);
+            }
+        }
+
+        let newly_fetched: Vec<Track> = fetched_map.values().cloned().collect();
+        if !newly_fetched.is_empty() {
+            if let Ok(mut cache) = meta_cache.lock() {
+                cache.insert_tracks(&newly_fetched);
+                cache.flush_to_disk();
+            }
+        }
+
+        for (i, u) in uris.iter().enumerate() {
+            if slots[i].is_none() {
+                if let Some(tr) = fetched_map.get(u) {
+                    slots[i] = Some(tr.clone());
+                }
+            }
+        }
+    }
+
+    slots.into_iter().flatten().collect()
+}
+
+/// Progressively resolves arbitrarily large track lists (10k - 1M+) in exact Spotify order:
+/// - Warm cache: publishes the entire list in a single instant wave (~15-30 ms).
+/// - Cold/partial cache: resolves the first 200 missing tracks first (~105 ms), publishes
+///   immediately so the top of the list is playable right away, then streams waves of 1,200
+///   tracks concurrently until 100% resolved, flushing the TSV cache periodically.
+async fn stream_resolve_tracks<FIsCurrent, FOnWave>(
+    session: &Session,
+    meta_cache: &Arc<Mutex<TrackMetaCache>>,
+    uris: &[String],
+    is_current: FIsCurrent,
+    mut on_wave: FOnWave,
+) where
+    FIsCurrent: Fn() -> bool,
+    FOnWave: FnMut(Arc<Vec<Track>>, bool),
+{
+    if !is_current() {
+        return;
+    }
+    if uris.is_empty() {
+        on_wave(Arc::new(Vec::new()), true);
+        return;
+    }
+
+    let mut slots: Vec<Option<Track>> = vec![None; uris.len()];
+    let mut missing_order: Vec<String> = Vec::new();
+    let mut missing_seen: HashSet<String> = HashSet::new();
+    let mut cached_hits = 0usize;
+
+    if let Ok(mut cache) = meta_cache.lock() {
+        cache.ensure_loaded();
+        for (i, u) in uris.iter().enumerate() {
+            if let Some(tr) = cache.get_track(u) {
+                slots[i] = Some(tr);
+                cached_hits += 1;
+            } else if missing_seen.insert(u.clone()) {
+                missing_order.push(u.clone());
+            }
+        }
+    } else {
+        for u in uris {
+            if missing_seen.insert(u.clone()) {
+                missing_order.push(u.clone());
+            }
+        }
+    }
+
+    // Warm cache fast path: zero RPCs, publish all tracks in one shot.
+    if missing_order.is_empty() {
+        let tracks: Vec<Track> = slots.into_iter().flatten().collect();
+        on_wave(Arc::new(tracks), true);
+        return;
+    }
+
+    // If the leading page is already cached, publish cached tracks immediately while fetching the rest.
+    if cached_hits >= EXT_META_BATCH_SIZE || slots.first().is_some_and(Option::is_some) {
+        let initial: Vec<Track> = slots.iter().filter_map(|t| t.clone()).collect();
+        if !initial.is_empty() {
+            on_wave(Arc::new(initial), false);
+        }
+    }
+
+    let mut cursor = 0usize;
+    let mut new_since_flush = 0usize;
+
+    while cursor < missing_order.len() {
+        if !is_current() {
+            break;
+        }
+        // First wave is 1 fast 200-track RPC (~105 ms) for instant first paint; subsequent waves
+        // fire 6 concurrent 200-track RPCs (1,200 tracks/wave).
+        let wave_len = if cursor == 0 {
+            EXT_META_BATCH_SIZE
+        } else {
+            PROGRESSIVE_WAVE_SIZE
+        };
+        let end = (cursor + wave_len).min(missing_order.len());
+        let wave_slice = &missing_order[cursor..end];
+        cursor = end;
+
+        let sem = Arc::new(Semaphore::new(EXT_META_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for chunk in wave_slice.chunks(EXT_META_BATCH_SIZE) {
+            let sess = session.clone();
+            let batch = chunk.to_vec();
+            let permit_sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok()?;
+                Some(fetch_track_v4_batch(&sess, &batch).await)
+            });
+        }
+
+        let mut fetched_map: HashMap<String, Track> = HashMap::with_capacity(wave_slice.len());
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(map)) = res {
+                fetched_map.extend(map);
+            }
+        }
+
+        if !is_current() {
+            if !fetched_map.is_empty() {
+                if let Ok(mut cache) = meta_cache.lock() {
+                    let newly: Vec<Track> = fetched_map.values().cloned().collect();
+                    cache.insert_tracks(&newly);
+                    cache.flush_to_disk();
+                }
+            }
+            return;
+        }
+
+        if !fetched_map.is_empty() {
+            for (i, u) in uris.iter().enumerate() {
+                if slots[i].is_none() {
+                    if let Some(tr) = fetched_map.get(u) {
+                        slots[i] = Some(tr.clone());
+                    }
+                }
+            }
+            if let Ok(mut cache) = meta_cache.lock() {
+                let newly: Vec<Track> = fetched_map.values().cloned().collect();
+                new_since_flush += cache.insert_tracks(&newly);
+                if new_since_flush >= CACHE_FLUSH_EVERY_NEW {
+                    cache.flush_to_disk();
+                    new_since_flush = 0;
+                }
+            }
+        }
+
+        let done = cursor >= missing_order.len();
+        let snapshot_tracks: Vec<Track> = slots.iter().filter_map(|t| t.clone()).collect();
+        on_wave(Arc::new(snapshot_tracks), done);
+    }
+
+    if let Ok(mut cache) = meta_cache.lock() {
+        cache.flush_to_disk();
+    }
+}
+
 async fn refresh_playlists_into(
     session: Session,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
 ) {
-    let bytes = match session
-        .spclient()
-        .get_rootlist(0, Some(MAX_PLAYLIST_COUNT))
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            mutate_snap_if_connected(&snap, &update_tx, |s| {
-                s.busy_message = Some(format!("Playlists load failed: {e}"));
-            });
-            return;
-        }
-    };
+    const ROOTLIST_PAGE: usize = 300;
+    const MAX_ROOTLIST_PAGES: usize = 64; // up to 19,200 playlists safely bounded
 
-    let uris = extract_spotify_uris(&bytes, "playlist", MAX_PLAYLIST_COUNT);
+    let mut uris: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut offset = 0usize;
+
+    for _ in 0..MAX_ROOTLIST_PAGES {
+        let bytes = match session
+            .spclient()
+            .get_rootlist(offset, Some(ROOTLIST_PAGE))
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                if uris.is_empty() {
+                    mutate_snap_if_connected(&snap, &update_tx, |s| {
+                        s.busy_message = Some(format!("Playlists load failed: {e}"));
+                    });
+                    return;
+                }
+                break;
+            }
+        };
+
+        if let Ok(slc) = SelectedListContent::parse_from_bytes(&bytes) {
+            let items = slc
+                .contents
+                .as_ref()
+                .map(|c| c.items.as_slice())
+                .unwrap_or(&[]);
+            for item in items {
+                let u = item.uri().trim();
+                if u.starts_with("spotify:playlist:") && seen.insert(u.to_string()) {
+                    uris.push(u.to_string());
+                }
+            }
+            let truncated = slc.contents.as_ref().map(|c| c.truncated()).unwrap_or(false);
+            if !truncated || items.is_empty() {
+                break;
+            }
+            offset = offset.saturating_add(items.len());
+        } else {
+            for u in extract_spotify_uris(&bytes, "playlist", 2_000) {
+                if seen.insert(u.clone()) {
+                    uris.push(u);
+                }
+            }
+            break;
+        }
+    }
+
     if uris.is_empty() {
         mutate_snap_if_connected(&snap, &update_tx, |s| {
-            s.playlists.clear();
+            s.playlists = Arc::new(Vec::new());
+            s.library_rev = s.library_rev.wrapping_add(1);
             if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
                 s.busy_message = None;
             }
@@ -1940,13 +2719,56 @@ async fn refresh_playlists_into(
         let cur_user = current_user.clone();
         set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok()?;
+            let clean_id = normalize_playlist_id(&uri)?;
+            // Header-only playlist metadata query (`length=0` skips downloading thousands of track items).
+            let ep = format!(
+                "/playlist/v2/playlist/{clean_id}?decorate=revision,attributes,length,owner,capabilities&from=0&length=0"
+            );
+            if let Ok(bytes) = sess.spclient().request(&Method::GET, &ep, None, None).await {
+                if let Ok(slc) = SelectedListContent::parse_from_bytes(&bytes) {
+                    let owner = {
+                        let raw = slc.owner_username().trim();
+                        if raw.is_empty() {
+                            "Spotify".to_string()
+                        } else {
+                            raw.to_string()
+                        }
+                    };
+                    let name = slc
+                        .attributes
+                        .as_ref()
+                        .map(|a| a.name().trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Untitled Playlist".to_string());
+                    let collaborative = slc
+                        .attributes
+                        .as_ref()
+                        .map(|a| a.collaborative())
+                        .unwrap_or(false);
+                    let can_edit_cap = slc
+                        .capabilities
+                        .as_ref()
+                        .map(|c| c.can_edit_items())
+                        .unwrap_or(false);
+                    let can_edit = can_edit_cap
+                        || collaborative
+                        || owner.eq_ignore_ascii_case(&cur_user);
+                    return Some((
+                        idx,
+                        SpotifyPlaylistSummary {
+                            id: clean_id,
+                            name,
+                            owner,
+                            track_count: slc.length().max(0) as u32,
+                            collaborative,
+                            can_edit,
+                        },
+                    ));
+                }
+            }
+            // Fallback to MetaPlaylist if header-only endpoint returned unexpected format.
             let sp_uri = SpotifyUri::from_uri(&uri).ok()?;
             let pl = MetaPlaylist::get(&sess, &sp_uri).await.ok()?;
-            let id = pl.id.to_id().ok().unwrap_or_else(|| {
-                uri.strip_prefix("spotify:playlist:")
-                    .unwrap_or(&uri)
-                    .to_string()
-            });
             let owner = match &pl.id {
                 SpotifyUri::Playlist { user: Some(u), .. } if !u.trim().is_empty() => u.clone(),
                 _ => "Spotify".to_string(),
@@ -1966,7 +2788,7 @@ async fn refresh_playlists_into(
             Some((
                 idx,
                 SpotifyPlaylistSummary {
-                    id,
+                    id: clean_id,
                     name,
                     owner,
                     track_count: pl.length.max(0) as u32,
@@ -1987,11 +2809,122 @@ async fn refresh_playlists_into(
     let playlists: Vec<SpotifyPlaylistSummary> = resolved.into_iter().map(|(_, p)| p).collect();
 
     mutate_snap_if_connected(&snap, &update_tx, |s| {
-        s.playlists = playlists;
+        s.playlists = Arc::new(playlists);
+        s.library_rev = s.library_rev.wrapping_add(1);
         if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
             s.busy_message = None;
         }
     });
+}
+
+async fn load_playlist_tracks_into(
+    session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    playlist_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    id: String,
+    name: String,
+) {
+    const PL_PAGE_SIZE: usize = 300;
+    let is_current = || playlist_gen.load(Ordering::Acquire) == my_gen;
+
+    let full_uri = if id.starts_with("spotify:") {
+        id.clone()
+    } else {
+        format!("spotify:playlist:{id}")
+    };
+    let Some(clean_pl_id) = normalize_playlist_id(&full_uri) else {
+        if is_current() {
+            mutate_snap(&snap, &update_tx, |s| {
+                s.active_playlist_loading = false;
+                s.busy_message = Some("Invalid Spotify playlist URI.".to_string());
+            });
+        }
+        return;
+    };
+
+    let mut uris: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    let mut load_err: Option<String> = None;
+
+    loop {
+        if !is_current() {
+            return;
+        }
+        let ep = format!(
+            "/playlist/v2/playlist/{clean_pl_id}?decorate=revision,attributes,length,owner,capabilities&from={offset}&length={PL_PAGE_SIZE}"
+        );
+        match session.spclient().request(&Method::GET, &ep, None, None).await {
+            Ok(bytes) => match SelectedListContent::parse_from_bytes(&bytes) {
+                Ok(slc) => {
+                    let items = slc
+                        .contents
+                        .as_ref()
+                        .map(|c| c.items.as_slice())
+                        .unwrap_or(&[]);
+                    for item in items {
+                        let u = item.uri().trim();
+                        if u.starts_with("spotify:track:") {
+                            uris.push(u.to_string());
+                        }
+                    }
+                    let truncated = slc.contents.as_ref().map(|c| c.truncated()).unwrap_or(false);
+                    if !truncated || items.is_empty() {
+                        break;
+                    }
+                    offset = offset.saturating_add(items.len());
+                }
+                Err(e) => {
+                    load_err = Some(format!("Playlist parse failed: {e}"));
+                    break;
+                }
+            },
+            Err(e) => {
+                load_err = Some(format!("Playlist load failed: {e}"));
+                break;
+            }
+        }
+    }
+
+    if !is_current() {
+        return;
+    }
+
+    if uris.is_empty() {
+        if let Some(err) = load_err {
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
+                s.active_playlist_loading = false;
+                s.busy_message = Some(err);
+            });
+            return;
+        }
+    }
+
+    let total_count = uris.len();
+    mutate_snap_if_connected(&snap, &update_tx, |s| {
+        s.active_playlist_id = Some(clean_pl_id.clone());
+        s.active_tracks_label = name.clone();
+        s.active_playlist_total_count = total_count;
+        s.active_playlist_loading = total_count > 0;
+        s.library_rev = s.library_rev.wrapping_add(1);
+    });
+
+    stream_resolve_tracks(&session, &meta_cache, &uris, is_current, |tracks, done| {
+        mutate_snap_if_connected(&snap, &update_tx, |s| {
+            s.active_playlist_id = Some(clean_pl_id.clone());
+            s.active_tracks_label = name.clone();
+            s.active_tracks = tracks;
+            s.active_playlist_total_count = total_count.max(s.active_tracks.len());
+            s.active_playlist_loading = !done;
+            s.library_rev = s.library_rev.wrapping_add(1);
+            if done && s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                s.busy_message = None;
+            }
+        });
+    })
+    .await;
 }
 
 async fn refresh_devices_into(
@@ -2104,29 +3037,165 @@ async fn resolve_autoplay_uris(
 
 async fn load_liked_tracks_into(
     session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    liked_gen: Arc<AtomicU64>,
+    my_gen: u64,
+) {
+    let is_current = || liked_gen.load(Ordering::Acquire) == my_gen;
+    let user = session.username();
+    let col_uri = format!("spotify:user:{user}:collection");
+
+    let ctx = match session.spclient().get_context(&col_uri).await {
+        Ok(c) => c,
+        Err(e) => {
+            if is_current() {
+                mutate_snap_if_connected(&snap, &update_tx, |s| {
+                    s.liked_loading = false;
+                    s.busy_message = Some(format!("Liked Songs failed: {e}"));
+                });
+            }
+            return;
+        }
+    };
+
+    if !is_current() {
+        return;
+    }
+
+    let mut uris: Vec<String> = Vec::new();
+    let mut all_liked: HashSet<String> = HashSet::new();
+    let mut pending_urls: VecDeque<String> = VecDeque::new();
+    let mut visited_urls: HashSet<String> = HashSet::new();
+
+    for page in &ctx.pages {
+        for tr in &page.tracks {
+            let u = tr.uri().trim();
+            if u.starts_with("spotify:track:") && all_liked.insert(u.to_string()) {
+                uris.push(u.to_string());
+            }
+        }
+        if page.tracks.is_empty() {
+            let pu = page.page_url().trim();
+            if !pu.is_empty() && visited_urls.insert(pu.to_string()) {
+                pending_urls.push_back(pu.to_string());
+            }
+        }
+        let nu = page.next_page_url().trim();
+        if !nu.is_empty() && visited_urls.insert(nu.to_string()) {
+            pending_urls.push_back(nu.to_string());
+        }
+    }
+
+    // Follow any paginated context pages without artificial caps (supports 100k - 1M+ liked songs).
+    while let Some(next_url) = pending_urls.pop_front() {
+        if !is_current() {
+            return;
+        }
+        if let Ok(bytes) = session.spclient().get_next_page(&next_url).await {
+            let (page_uris, maybe_next) = extract_context_page_uris_and_next(&bytes);
+            for u in page_uris {
+                if all_liked.insert(u.clone()) {
+                    uris.push(u);
+                }
+            }
+            if let Some(nu) = maybe_next {
+                if visited_urls.insert(nu.clone()) {
+                    pending_urls.push_back(nu);
+                }
+            }
+        }
+    }
+
+    if !is_current() {
+        return;
+    }
+
+    let total_count = uris.len();
+    let liked_set_arc = Arc::new(all_liked);
+
+    // Publish full liked URI membership immediately so Like/Unlike hearts are 100% accurate at once.
+    mutate_snap_if_connected(&snap, &update_tx, |s| {
+        s.liked_uris = Arc::clone(&liked_set_arc);
+        s.liked_total_count = total_count;
+        s.liked_loading = total_count > 0;
+        s.library_rev = s.library_rev.wrapping_add(1);
+        if total_count == 0 {
+            s.liked_tracks = Arc::new(Vec::new());
+            if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                s.busy_message = None;
+            }
+        }
+    });
+
+    if total_count == 0 {
+        return;
+    }
+
+    stream_resolve_tracks(&session, &meta_cache, &uris, is_current, |tracks, done| {
+        mutate_snap_if_connected(&snap, &update_tx, |s| {
+            s.liked_tracks = tracks;
+            s.liked_total_count = total_count.max(s.liked_tracks.len());
+            s.liked_loading = !done;
+            s.library_rev = s.library_rev.wrapping_add(1);
+            if done && s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                s.busy_message = None;
+            }
+        });
+    })
+    .await;
+}
+
+async fn load_recently_played_into(
+    session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
 ) {
     let user = session.username();
-    let col_uri = format!("spotify:user:{user}:collection");
-    match session.spclient().get_context(&col_uri).await {
-        Ok(ctx) => {
-            let mut uris = Vec::new();
-            let mut all_liked = HashSet::new();
-            for page in &ctx.pages {
-                for tr in &page.tracks {
-                    let u = tr.uri();
-                    if u.starts_with("spotify:track:") && all_liked.insert(u.to_string()) {
-                        if uris.len() < MAX_LIKED_TRACKS {
-                            uris.push(u.to_string());
+    let ep = format!(
+        "/recently-played/v3/user/{user}/recently-played?limit={MAX_RECENT_TRACKS}&filter=default,collection-new-episodes"
+    );
+    match session.spclient().request(&Method::GET, &ep, None, None).await {
+        Ok(bytes) => {
+            let mut track_uris = extract_spotify_uris(&bytes, "track", MAX_RECENT_TRACKS);
+            let mut seen: HashSet<String> = track_uris.iter().cloned().collect();
+
+            if track_uris.len() < MAX_RECENT_TRACKS {
+                let mut ctx_uris = extract_spotify_uris(&bytes, "playlist", 4);
+                ctx_uris.extend(extract_spotify_uris(&bytes, "album", 4));
+                ctx_uris.extend(extract_spotify_uris(&bytes, "artist", 3));
+
+                for ctx_uri in ctx_uris.into_iter().take(5) {
+                    if track_uris.len() >= MAX_RECENT_TRACKS {
+                        break;
+                    }
+                    if let Ok(ctx) = session.spclient().get_context(&ctx_uri).await {
+                        let mut added_from_ctx = 0usize;
+                        for page in &ctx.pages {
+                            for tr in &page.tracks {
+                                let u = tr.uri();
+                                if u.starts_with("spotify:track:") && seen.insert(u.to_string()) {
+                                    track_uris.push(u.to_string());
+                                    added_from_ctx += 1;
+                                    if added_from_ctx >= 5 || track_uris.len() >= MAX_RECENT_TRACKS {
+                                        break;
+                                    }
+                                }
+                            }
+                            if added_from_ctx >= 5 || track_uris.len() >= MAX_RECENT_TRACKS {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            let tracks = resolve_track_uris_concurrent(&session, &uris, MAX_LIKED_TRACKS).await;
+
+            let tracks = resolve_track_uris_batched(&session, &meta_cache, &track_uris).await;
             mutate_snap_if_connected(&snap, &update_tx, |s| {
-                s.liked_tracks = tracks;
-                s.liked_uris = all_liked;
+                s.recent_tracks = Arc::new(tracks);
+                s.library_rev = s.library_rev.wrapping_add(1);
                 if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
                     s.busy_message = None;
                 }
@@ -2134,7 +3203,303 @@ async fn load_liked_tracks_into(
         }
         Err(e) => {
             mutate_snap_if_connected(&snap, &update_tx, |s| {
-                s.busy_message = Some(format!("Liked Songs failed: {e}"));
+                s.busy_message = Some(format!("Recently Played failed: {e}"));
+            });
+        }
+    }
+}
+
+async fn search_tracks_into(
+    session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    search_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    query: String,
+) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let encoded = encode_query_component(trimmed);
+    let ctx_uri = format!("spotify:search:{encoded}");
+    match session.spclient().get_context(&ctx_uri).await {
+        Ok(ctx) => {
+            if search_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let mut uris = Vec::new();
+            let mut seen = HashSet::new();
+            for page in &ctx.pages {
+                for tr in &page.tracks {
+                    let u = tr.uri();
+                    if u.starts_with("spotify:track:") && seen.insert(u.to_string()) {
+                        uris.push(u.to_string());
+                        if uris.len() >= MAX_SEARCH_TRACKS {
+                            break;
+                        }
+                    }
+                }
+                if uris.len() >= MAX_SEARCH_TRACKS {
+                    break;
+                }
+            }
+            let tracks = resolve_track_uris_batched(&session, &meta_cache, &uris).await;
+            if search_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
+                s.search_query = trimmed.to_string();
+                s.search_results = Arc::new(tracks);
+                s.library_rev = s.library_rev.wrapping_add(1);
+                if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                    s.busy_message = None;
+                }
+            });
+        }
+        Err(e) => {
+            if search_gen.load(Ordering::Acquire) == my_gen {
+                mutate_snap_if_connected(&snap, &update_tx, |s| {
+                    s.busy_message = Some(format!("Search failed: {e}"));
+                });
+            }
+        }
+    }
+}
+
+async fn fetch_radio_playlist_slc(
+    session: &Session,
+    clean_pl_id: &str,
+) -> Result<SelectedListContent, String> {
+    let ep = format!(
+        "/playlist/v2/playlist/{clean_pl_id}?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=100"
+    );
+    let bytes = session
+        .spclient()
+        .request(&Method::GET, &ep, None, None)
+        .await
+        .map_err(|e| format!("radio playlist fetch failed: {e}"))?;
+    SelectedListContent::parse_from_bytes(&bytes)
+        .map_err(|e| format!("radio playlist decode failed: {e}"))
+}
+
+async fn start_track_radio_into(
+    session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    radio_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    uri: String,
+    title: String,
+) {
+    let is_current = || radio_gen.load(Ordering::Acquire) == my_gen;
+    let Ok(seed_uri) = SpotifyUri::from_uri(&uri) else {
+        if is_current() {
+            mutate_snap(&snap, &update_tx, |s| {
+                s.busy_message = Some("Invalid track URI for Radio.".to_string());
+            });
+        }
+        return;
+    };
+
+    let mut radio_playlist_uri: Option<String> = None;
+    let mut parsed: Option<ParsedRadioPlaylist> = None;
+    let mut fallback_uris: Vec<String> = Vec::new();
+
+    if let Ok(bytes) = session.spclient().get_radio_for_track(&seed_uri).await {
+        if let Some(pl_uri) = extract_radio_playlist_uri(&bytes) {
+            if let Some(clean_pl_id) = normalize_playlist_id(&pl_uri) {
+                if let Ok(slc) = fetch_radio_playlist_slc(&session, &clean_pl_id).await {
+                    let p = parse_radio_playlist_content(&slc);
+                    if !p.track_uris.is_empty() {
+                        radio_playlist_uri = Some(pl_uri);
+                        parsed = Some(p);
+                    }
+                }
+            }
+        }
+        if parsed.is_none() {
+            fallback_uris = extract_radio_track_uris(&bytes, Some(&uri), 50);
+        }
+    }
+
+    if !is_current() {
+        return;
+    }
+
+    if parsed.is_none() && fallback_uris.is_empty() {
+        if let Ok(ap) = resolve_autoplay_uris(&session, &uri, vec![uri.clone()], 50).await {
+            fallback_uris = ap;
+        }
+    }
+
+    if !is_current() {
+        return;
+    }
+
+    let (label, raw_uris, revision, chips, has_reset) = if let Some(p) = parsed {
+        let lbl = p.title.unwrap_or_else(|| format!("{title} Radio"));
+        (lbl, p.track_uris, p.revision, p.chips, p.has_reset)
+    } else {
+        (
+            format!("{title} Radio"),
+            fallback_uris,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+    };
+
+    // Always place the seed song at #1 (deduplicated), followed by Spotify's personalized Radio tracks.
+    let ordered_uris = prepend_seed_uri_dedup(Some(&uri), raw_uris);
+    let tracks = resolve_track_uris_batched(&session, &meta_cache, &ordered_uris).await;
+
+    if !is_current() {
+        return;
+    }
+
+    mutate_snap_if_connected(&snap, &update_tx, |s| {
+        if tracks.is_empty() {
+            s.busy_message = Some("No Radio recommendations returned.".to_string());
+        } else {
+            s.radio_label = Some(label);
+            s.radio_playlist_uri = radio_playlist_uri;
+            s.radio_seed_uri = Some(uri);
+            s.radio_revision = revision;
+            s.radio_chips = chips;
+            s.radio_has_reset = has_reset;
+            s.radio_tracks = Arc::new(tracks);
+            s.library_rev = s.library_rev.wrapping_add(1);
+            if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                s.busy_message = None;
+            }
+        }
+    });
+}
+
+async fn apply_radio_signal_into(
+    session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
+    snap: Arc<Mutex<SpotifySnapshot>>,
+    update_tx: watch::Sender<u64>,
+    radio_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    signal_id: String,
+) {
+    let is_current = || radio_gen.load(Ordering::Acquire) == my_gen;
+    let (pl_uri_opt, seed_uri_opt, base_rev, chips) = snap
+        .lock()
+        .ok()
+        .map(|s| {
+            (
+                s.radio_playlist_uri.clone(),
+                s.radio_seed_uri.clone(),
+                s.radio_revision.clone(),
+                s.radio_chips.clone(),
+            )
+        })
+        .unwrap_or_default();
+
+    let Some(pl_uri) = pl_uri_opt else {
+        mutate_snap_if_connected(&snap, &update_tx, |s| {
+            s.busy_message = Some("Radio steering unavailable for this session.".to_string());
+        });
+        return;
+    };
+    let Some(clean_pl_id) = normalize_playlist_id(&pl_uri) else {
+        return;
+    };
+
+    // Clicking an already-selected steering chip toggles back to default via session-control-reset.
+    let clicked_chip = chips.iter().find(|c| c.signal_id == signal_id).cloned();
+    let effective_signal = if signal_id == "session-control-reset"
+        || clicked_chip.as_ref().is_some_and(|c| c.selected)
+    {
+        "session-control-reset".to_string()
+    } else {
+        signal_id.clone()
+    };
+    let feedback_text = if effective_signal == "session-control-reset" {
+        "RADIO: RESET TO DEFAULT".to_string()
+    } else if let Some(ref chip) = clicked_chip {
+        format!("RADIO: {}", chip.label.to_ascii_uppercase())
+    } else {
+        "RADIO UPDATED".to_string()
+    };
+
+    let mut sig = PlaylistSignal::new();
+    sig.identifier = effective_signal.clone();
+    let mut req = ListSignals::new();
+    if !base_rev.is_empty() {
+        req.set_base_revision(base_rev);
+    }
+    req.emitted_signals.push(sig);
+
+    let ep = format!("/playlist/v2/playlist/{clean_pl_id}/signals");
+    let slc_res = match session
+        .spclient()
+        .request_with_protobuf(&Method::POST, &ep, None, &req)
+        .await
+    {
+        Ok(bytes) => match SelectedListContent::parse_from_bytes(&bytes) {
+            Ok(slc) => {
+                let has_items = slc
+                    .contents
+                    .as_ref()
+                    .map(|c| !c.items.is_empty())
+                    .unwrap_or(false);
+                if has_items {
+                    Ok(slc)
+                } else {
+                    fetch_radio_playlist_slc(&session, &clean_pl_id).await
+                }
+            }
+            Err(_) => fetch_radio_playlist_slc(&session, &clean_pl_id).await,
+        },
+        Err(e) => Err(format!("Radio steering failed: {e}")),
+    };
+
+    if !is_current() {
+        return;
+    }
+
+    match slc_res {
+        Ok(slc) => {
+            let parsed = parse_radio_playlist_content(&slc);
+            let ordered_uris = prepend_seed_uri_dedup(seed_uri_opt.as_deref(), parsed.track_uris);
+            let tracks = resolve_track_uris_batched(&session, &meta_cache, &ordered_uris).await;
+            if !is_current() {
+                return;
+            }
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
+                if let Some(title) = parsed.title {
+                    s.radio_label = Some(title);
+                }
+                if !parsed.revision.is_empty() {
+                    s.radio_revision = parsed.revision;
+                }
+                if !parsed.chips.is_empty() || effective_signal == "session-control-reset" {
+                    s.radio_chips = parsed.chips;
+                }
+                s.radio_has_reset = parsed.has_reset;
+                if !tracks.is_empty() {
+                    s.radio_tracks = Arc::new(tracks);
+                }
+                s.library_rev = s.library_rev.wrapping_add(1);
+                s.action_feedback = Some(feedback_text);
+                s.action_feedback_seq = s.action_feedback_seq.wrapping_add(1);
+                if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
+                    s.busy_message = None;
+                }
+            });
+        }
+        Err(e) => {
+            mutate_snap_if_connected(&snap, &update_tx, |s| {
+                s.busy_message = Some(e.clone());
+                s.action_feedback = Some(format!("! {e}"));
+                s.action_feedback_seq = s.action_feedback_seq.wrapping_add(1);
             });
         }
     }
@@ -2142,16 +3507,26 @@ async fn load_liked_tracks_into(
 
 fn spawn_initial_library_refresh(
     session: Session,
+    meta_cache: Arc<Mutex<TrackMetaCache>>,
     snap: Arc<Mutex<SpotifySnapshot>>,
     update_tx: watch::Sender<u64>,
+    liked_gen: Arc<AtomicU64>,
 ) {
+    let my_liked_gen = liked_gen.fetch_add(1, Ordering::AcqRel) + 1;
     tokio::spawn(async move {
         let s1 = session.clone();
         let s2 = session.clone();
         let s3 = session;
         tokio::join!(
             refresh_playlists_into(s1, Arc::clone(&snap), update_tx.clone()),
-            load_liked_tracks_into(s2, Arc::clone(&snap), update_tx.clone()),
+            load_liked_tracks_into(
+                s2,
+                meta_cache,
+                Arc::clone(&snap),
+                update_tx.clone(),
+                liked_gen,
+                my_liked_gen,
+            ),
             refresh_devices_into(s3, snap, update_tx),
         );
     });
@@ -2502,6 +3877,11 @@ async fn run_spotify_worker_loop(
     let mut volume_pct: u8 = (initial_volume.clamp(0.0, 1.0) * 100.0).round() as u8;
     let pos_tracker = Arc::new(Mutex::new(PositionTracker::new()));
     let play_notify = Arc::new(Notify::new());
+    let meta_cache = Arc::new(Mutex::new(TrackMetaCache::new()));
+    let liked_gen = Arc::new(AtomicU64::new(0));
+    let playlist_gen = Arc::new(AtomicU64::new(0));
+    let search_gen = Arc::new(AtomicU64::new(0));
+    let radio_gen = Arc::new(AtomicU64::new(0));
 
     let (oauth_done_tx, mut oauth_done_rx) =
         mpsc::unbounded_channel::<(u64, Result<oauth::OAuthTokenResult, OAuthError>)>();
@@ -2671,6 +4051,15 @@ async fn run_spotify_worker_loop(
                             if newly_logged_in {
                                 if let Some(ref sol) = soloist.running {
                                     sol.send(soloist::SoloistWsCmd::GetQueue);
+                                }
+                                // Discover Soloist's live Connect device ID immediately so the very
+                                // first context play (Liked Songs, Playlist, Radio) routes directly.
+                                if let Some(l) = live.as_ref() {
+                                    tokio::spawn(refresh_devices_into(
+                                        l.session.clone(),
+                                        Arc::clone(&snap),
+                                        update_tx.clone(),
+                                    ));
                                 }
                             }
                             let (codec, kbps) = soloist::quality_tier_to_soloist_telemetry(active_tier);
@@ -3081,8 +4470,10 @@ async fn run_spotify_worker_loop(
                                 *live = Some(l);
                                 spawn_initial_library_refresh(
                                     sess,
+                                    Arc::clone(&meta_cache),
                                     Arc::clone(&snap),
                                     update_tx.clone(),
+                                    Arc::clone(&liked_gen),
                                 );
                                 if soloist_owns_connect
                                     && soloist.running.is_none()
@@ -3178,8 +4569,10 @@ async fn run_spotify_worker_loop(
                                         *live = Some(l);
                                         spawn_initial_library_refresh(
                                             sess,
+                                            Arc::clone(&meta_cache),
                                             Arc::clone(&snap),
                                             update_tx.clone(),
+                                            Arc::clone(&liked_gen),
                                         );
                                         if soloist_owns_connect
                                             && soloist.running.is_none()
@@ -3290,6 +4683,13 @@ async fn run_spotify_worker_loop(
                             old.shutdown().await;
                         }
                         let _ = std::fs::remove_dir_all(cache_dir());
+                        if let Ok(mut c) = meta_cache.lock() {
+                            c.clear();
+                        }
+                        liked_gen.fetch_add(1, Ordering::AcqRel);
+                        playlist_gen.fetch_add(1, Ordering::AcqRel);
+                        search_gen.fetch_add(1, Ordering::AcqRel);
+                        radio_gen.fetch_add(1, Ordering::AcqRel);
                         if let Ok(mut p) = pos_tracker.lock() {
                             p.set(false, 0.0);
                         }
@@ -3311,14 +4711,11 @@ async fn run_spotify_worker_loop(
                     SpotifyCmd::PlayUri(uri) => {
                         if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
                             if let Some(l) = live.as_ref() {
-                                let cmd = serde_json::json!({
-                                    "endpoint": "play",
-                                    "context": {
-                                        "uri": uri,
-                                        "url": format!("context://{uri}"),
-                                        "pages": [{ "tracks": [{ "uri": uri }] }]
-                                    }
-                                });
+                                let cmd = build_connect_track_list_play_cmd(
+                                    &uri,
+                                    std::slice::from_ref(&uri),
+                                    &uri,
+                                );
                                 match l.send_connect_command(&ext_id, cmd).await {
                                     Ok(()) => {
                                         let is_track = uri.starts_with("spotify:track:");
@@ -3552,10 +4949,25 @@ async fn run_spotify_worker_loop(
                                 }
                             })
                         };
+                        let needs_soloist_discovery = using_soloist
+                            && snap
+                                .lock()
+                                .map(|s| {
+                                    !s.devices
+                                        .iter()
+                                        .any(|d| d.name.eq_ignore_ascii_case("Astoria"))
+                                })
+                                .unwrap_or(true);
                         let mut target_connect_id = live
                             .as_ref()
                             .and_then(|l| l.active_external_device())
-                            .or_else(|| pick_target(&snap));
+                            .or_else(|| {
+                                if needs_soloist_discovery {
+                                    None
+                                } else {
+                                    pick_target(&snap)
+                                }
+                            });
                         if target_connect_id.is_none() {
                             if let Some(l) = live.as_ref() {
                                 refresh_devices_into(
@@ -3663,10 +5075,25 @@ async fn run_spotify_worker_loop(
                                 }
                             })
                         };
+                        let needs_soloist_discovery = using_soloist
+                            && snap
+                                .lock()
+                                .map(|s| {
+                                    !s.devices
+                                        .iter()
+                                        .any(|d| d.name.eq_ignore_ascii_case("Astoria"))
+                                })
+                                .unwrap_or(true);
                         let mut target_connect_id = live
                             .as_ref()
                             .and_then(|l| l.active_external_device())
-                            .or_else(|| pick_target(&snap));
+                            .or_else(|| {
+                                if needs_soloist_discovery {
+                                    None
+                                } else {
+                                    pick_target(&snap)
+                                }
+                            });
                         if target_connect_id.is_none() {
                             if let Some(l) = live.as_ref() {
                                 refresh_devices_into(
@@ -4513,84 +5940,106 @@ async fn run_spotify_worker_loop(
                         // Optimistic update for instant heart toggle feedback
                         mutate_snap(&snap, &update_tx, |s| {
                             if is_removed {
-                                s.liked_uris.remove(&trimmed);
+                                Arc::make_mut(&mut s.liked_uris).remove(&trimmed);
                             } else {
-                                s.liked_uris.insert(trimmed.clone());
+                                Arc::make_mut(&mut s.liked_uris).insert(trimmed.clone());
                             }
+                            s.library_rev = s.library_rev.wrapping_add(1);
                         });
 
-                        match persist_liked_track(&l.session, &trimmed, is_removed).await {
-                            Ok(_) => {
-                                let added_track = if !is_removed {
-                                    resolve_track_uris_concurrent(
-                                        &l.session,
-                                        std::slice::from_ref(&trimmed),
-                                        1,
-                                    )
-                                    .await
-                                    .into_iter()
-                                    .next()
-                                } else {
-                                    None
-                                };
-                                mutate_snap_if_connected(&snap, &update_tx, |s| {
-                                    if is_removed {
-                                        s.liked_uris.remove(&trimmed);
-                                        s.liked_tracks.retain(|t| t.id != trimmed);
-                                        if s.active_playlist_id.is_none()
-                                            && s.active_tracks_label == "Liked Songs"
-                                        {
-                                            s.active_tracks.retain(|t| t.id != trimmed);
-                                        }
-                                        s.action_feedback =
-                                            Some("- REMOVED FROM LIKED SONGS".to_string());
-                                        s.action_feedback_seq =
-                                            s.action_feedback_seq.wrapping_add(1);
+                        let sess_like = l.session.clone();
+                        let cache_like = Arc::clone(&meta_cache);
+                        let snap_like = Arc::clone(&snap);
+                        let tx_like = update_tx.clone();
+                        tokio::spawn(async move {
+                            match persist_liked_track(&sess_like, &trimmed, is_removed).await {
+                                Ok(_) => {
+                                    let added_track = if !is_removed {
+                                        resolve_track_uris_batched(
+                                            &sess_like,
+                                            &cache_like,
+                                            std::slice::from_ref(&trimmed),
+                                        )
+                                        .await
+                                        .into_iter()
+                                        .next()
                                     } else {
-                                        s.liked_uris.insert(trimmed.clone());
-                                        let added_title = added_track
-                                            .as_ref()
-                                            .map(|t| t.title.clone());
-                                        if let Some(tr) = added_track {
-                                            if !s.liked_tracks.iter().any(|t| t.id == tr.id) {
-                                                s.liked_tracks.insert(0, tr.clone());
+                                        None
+                                    };
+                                    mutate_snap_if_connected(&snap_like, &tx_like, |s| {
+                                        if is_removed {
+                                            Arc::make_mut(&mut s.liked_uris).remove(&trimmed);
+                                            let lt = Arc::make_mut(&mut s.liked_tracks);
+                                            let before = lt.len();
+                                            lt.retain(|t| t.id != trimmed);
+                                            if lt.len() < before {
+                                                s.liked_total_count =
+                                                    s.liked_total_count.saturating_sub(before - lt.len());
                                             }
                                             if s.active_playlist_id.is_none()
                                                 && s.active_tracks_label == "Liked Songs"
-                                                && !s.active_tracks.iter().any(|t| t.id == tr.id)
                                             {
-                                                s.active_tracks.insert(0, tr);
+                                                Arc::make_mut(&mut s.active_tracks)
+                                                    .retain(|t| t.id != trimmed);
                                             }
+                                            s.library_rev = s.library_rev.wrapping_add(1);
+                                            s.action_feedback =
+                                                Some("- REMOVED FROM LIKED SONGS".to_string());
+                                            s.action_feedback_seq =
+                                                s.action_feedback_seq.wrapping_add(1);
+                                        } else {
+                                            Arc::make_mut(&mut s.liked_uris).insert(trimmed.clone());
+                                            let added_title =
+                                                added_track.as_ref().map(|t| t.title.clone());
+                                            if let Some(tr) = added_track {
+                                                let lt = Arc::make_mut(&mut s.liked_tracks);
+                                                if !lt.iter().any(|t| t.id == tr.id) {
+                                                    lt.insert(0, tr.clone());
+                                                    s.liked_total_count =
+                                                        s.liked_total_count.saturating_add(1);
+                                                }
+                                                if s.active_playlist_id.is_none()
+                                                    && s.active_tracks_label == "Liked Songs"
+                                                {
+                                                    let at = Arc::make_mut(&mut s.active_tracks);
+                                                    if !at.iter().any(|t| t.id == tr.id) {
+                                                        at.insert(0, tr);
+                                                    }
+                                                }
+                                            }
+                                            s.library_rev = s.library_rev.wrapping_add(1);
+                                            s.action_feedback = Some(match added_title {
+                                                Some(title) => format!("+ SAVED TO LIKED: {title}"),
+                                                None => "+ SAVED TO LIKED SONGS".to_string(),
+                                            });
+                                            s.action_feedback_seq =
+                                                s.action_feedback_seq.wrapping_add(1);
                                         }
-                                        s.action_feedback = Some(match added_title {
-                                            Some(title) => format!("+ SAVED TO LIKED: {title}"),
-                                            None => "+ SAVED TO LIKED SONGS".to_string(),
-                                        });
+                                        if s.soloist_status != SoloistStatus::NeedsPairing
+                                            && !s.audio_key_blocked
+                                        {
+                                            s.busy_message = None;
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    mutate_snap(&snap_like, &tx_like, |s| {
+                                        if was_present {
+                                            Arc::make_mut(&mut s.liked_uris).insert(trimmed.clone());
+                                        } else {
+                                            Arc::make_mut(&mut s.liked_uris).remove(&trimmed);
+                                        }
+                                        s.library_rev = s.library_rev.wrapping_add(1);
+                                        s.busy_message =
+                                            Some(format!("Liked Songs update failed: {e}"));
+                                        s.action_feedback =
+                                            Some(format!("! LIKED SONGS FAILED: {e}"));
                                         s.action_feedback_seq =
                                             s.action_feedback_seq.wrapping_add(1);
-                                    }
-                                    if s.soloist_status != SoloistStatus::NeedsPairing
-                                        && !s.audio_key_blocked
-                                    {
-                                        s.busy_message = None;
-                                    }
-                                });
+                                    });
+                                }
                             }
-                            Err(e) => {
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    if was_present {
-                                        s.liked_uris.insert(trimmed.clone());
-                                    } else {
-                                        s.liked_uris.remove(&trimmed);
-                                    }
-                                    s.busy_message = Some(format!("Liked Songs update failed: {e}"));
-                                    s.action_feedback =
-                                        Some(format!("! LIKED SONGS FAILED: {e}"));
-                                    s.action_feedback_seq =
-                                        s.action_feedback_seq.wrapping_add(1);
-                                });
-                            }
-                        }
+                        });
                     }
                     SpotifyCmd::AddTrackToPlaylist {
                         ref playlist_id,
@@ -4689,10 +6138,10 @@ async fn run_spotify_worker_loop(
                                     })
                                     .unwrap_or(false);
                                 let added_track = if !is_remove && viewing_pl {
-                                    resolve_track_uris_concurrent(
+                                    resolve_track_uris_batched(
                                         &l.session,
+                                        &meta_cache,
                                         std::slice::from_ref(&trimmed_track),
-                                        1,
                                     )
                                     .await
                                     .into_iter()
@@ -4702,8 +6151,9 @@ async fn run_spotify_worker_loop(
                                 };
                                 mutate_snap_if_connected(&snap, &update_tx, |s| {
                                     let mut pl_name = "PLAYLIST".to_string();
-                                    if let Some(pl) =
-                                        s.playlists.iter_mut().find(|p| p.id == clean_pl_id)
+                                    if let Some(pl) = Arc::make_mut(&mut s.playlists)
+                                        .iter_mut()
+                                        .find(|p| p.id == clean_pl_id)
                                     {
                                         pl_name = pl.name.clone();
                                         if is_remove {
@@ -4715,12 +6165,20 @@ async fn run_spotify_worker_loop(
                                     if s.active_playlist_id.as_deref()
                                         == Some(clean_pl_id.as_str())
                                     {
+                                        let at = Arc::make_mut(&mut s.active_tracks);
                                         if is_remove {
-                                            s.active_tracks.retain(|t| t.id != trimmed_track);
+                                            let before = at.len();
+                                            at.retain(|t| t.id != trimmed_track);
+                                            s.active_playlist_total_count = s
+                                                .active_playlist_total_count
+                                                .saturating_sub(before.saturating_sub(at.len()));
                                         } else if let Some(tr) = added_track {
-                                            s.active_tracks.push(tr);
+                                            at.push(tr);
+                                            s.active_playlist_total_count =
+                                                s.active_playlist_total_count.saturating_add(1);
                                         }
                                     }
+                                    s.library_rev = s.library_rev.wrapping_add(1);
                                     s.action_feedback = Some(if is_remove {
                                         format!("- REMOVED FROM \"{pl_name}\"")
                                     } else {
@@ -4751,7 +6209,11 @@ async fn run_spotify_worker_loop(
                             mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Refreshing Connect devices...".to_string());
                             });
-                            refresh_devices_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
+                            tokio::spawn(refresh_devices_into(
+                                l.session.clone(),
+                                Arc::clone(&snap),
+                                update_tx.clone(),
+                            ));
                         }
                     }
                     SpotifyCmd::TransferPlayback(device_id) => {
@@ -4820,68 +6282,52 @@ async fn run_spotify_worker_loop(
                             mutate_snap(&snap, &update_tx, |s| {
                                 s.busy_message = Some("Loading playlists...".to_string());
                             });
-                            refresh_playlists_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
+                            tokio::spawn(refresh_playlists_into(
+                                l.session.clone(),
+                                Arc::clone(&snap),
+                                update_tx.clone(),
+                            ));
                         }
                     }
                     SpotifyCmd::LoadPlaylistTracks { id, name } => {
                         let Some(l) = live.as_ref() else { continue };
+                        let my_gen = playlist_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         mutate_snap(&snap, &update_tx, |s| {
                             s.active_playlist_id = None;
-                            s.active_tracks.clear();
+                            s.active_tracks = Arc::new(Vec::new());
+                            s.active_playlist_total_count = 0;
+                            s.active_playlist_loading = true;
                             s.active_tracks_label = format!("Loading {name}...");
+                            s.library_rev = s.library_rev.wrapping_add(1);
                             s.busy_message = Some(format!("Loading {name}..."));
                         });
-                        let full_uri = if id.starts_with("spotify:") {
-                            id.clone()
-                        } else {
-                            format!("spotify:playlist:{id}")
-                        };
-                        let clean_pl_id =
-                            normalize_playlist_id(&full_uri).unwrap_or_else(|| id.clone());
-                        let Ok(sp_uri) = SpotifyUri::from_uri(&full_uri) else {
-                            mutate_snap(&snap, &update_tx, |s| {
-                                s.busy_message = Some("Invalid Spotify playlist URI.".to_string());
-                            });
-                            continue;
-                        };
-                        match MetaPlaylist::get(&l.session, &sp_uri).await {
-                            Ok(pl) => {
-                                let uris: Vec<String> = pl
-                                    .tracks()
-                                    .filter_map(|u| match u {
-                                        SpotifyUri::Track { .. } => {
-                                            u.to_id().ok().map(|id| format!("spotify:track:{id}"))
-                                        }
-                                        _ => None,
-                                    })
-                                    .take(MAX_PLAYLIST_TRACKS)
-                                    .collect();
-                                let tracks = resolve_track_uris_concurrent(
-                                    &l.session,
-                                    &uris,
-                                    MAX_PLAYLIST_TRACKS,
-                                )
-                                .await;
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.active_playlist_id = Some(clean_pl_id);
-                                    s.active_tracks_label = name;
-                                    s.active_tracks = tracks;
-                                    s.busy_message = None;
-                                });
-                            }
-                            Err(e) => {
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.busy_message = Some(format!("Playlist load failed: {e}"));
-                                });
-                            }
-                        }
+                        tokio::spawn(load_playlist_tracks_into(
+                            l.session.clone(),
+                            Arc::clone(&meta_cache),
+                            Arc::clone(&snap),
+                            update_tx.clone(),
+                            Arc::clone(&playlist_gen),
+                            my_gen,
+                            id,
+                            name,
+                        ));
                     }
                     SpotifyCmd::LoadLikedSongs => {
                         if let Some(l) = live.as_ref() {
+                            let my_gen = liked_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             mutate_snap(&snap, &update_tx, |s| {
+                                s.liked_loading = true;
+                                s.library_rev = s.library_rev.wrapping_add(1);
                                 s.busy_message = Some("Loading Liked Songs...".to_string());
                             });
-                            load_liked_tracks_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
+                            tokio::spawn(load_liked_tracks_into(
+                                l.session.clone(),
+                                Arc::clone(&meta_cache),
+                                Arc::clone(&snap),
+                                update_tx.clone(),
+                                Arc::clone(&liked_gen),
+                                my_gen,
+                            ));
                         }
                     }
                     SpotifyCmd::LoadRecentlyPlayed => {
@@ -4889,122 +6335,35 @@ async fn run_spotify_worker_loop(
                         mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some("Loading Recently Played...".to_string());
                         });
-                        let user = l.session.username();
-                        let ep = format!(
-                            "/recently-played/v3/user/{user}/recently-played?limit=25&filter=default,collection-new-episodes"
-                        );
-                        match l.session.spclient().request(&Method::GET, &ep, None, None).await {
-                            Ok(bytes) => {
-                                let mut track_uris =
-                                    extract_spotify_uris(&bytes, "track", MAX_RECENT_TRACKS);
-                                let mut seen: HashSet<String> =
-                                    track_uris.iter().cloned().collect();
-
-                                if track_uris.len() < MAX_RECENT_TRACKS {
-                                    let mut ctx_uris = extract_spotify_uris(&bytes, "playlist", 4);
-                                    ctx_uris.extend(extract_spotify_uris(&bytes, "album", 4));
-                                    ctx_uris.extend(extract_spotify_uris(&bytes, "artist", 3));
-
-                                    for ctx_uri in ctx_uris.into_iter().take(5) {
-                                        if track_uris.len() >= MAX_RECENT_TRACKS {
-                                            break;
-                                        }
-                                        if let Ok(ctx) = l.session.spclient().get_context(&ctx_uri).await {
-                                            let mut added_from_ctx = 0usize;
-                                            for page in &ctx.pages {
-                                                for tr in &page.tracks {
-                                                    let u = tr.uri();
-                                                    if u.starts_with("spotify:track:")
-                                                        && seen.insert(u.to_string())
-                                                    {
-                                                        track_uris.push(u.to_string());
-                                                        added_from_ctx += 1;
-                                                        if added_from_ctx >= 5
-                                                            || track_uris.len() >= MAX_RECENT_TRACKS
-                                                        {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if added_from_ctx >= 5
-                                                    || track_uris.len() >= MAX_RECENT_TRACKS
-                                                {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let tracks = resolve_track_uris_concurrent(
-                                    &l.session,
-                                    &track_uris,
-                                    MAX_RECENT_TRACKS,
-                                )
-                                .await;
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.recent_tracks = tracks;
-                                    s.busy_message = None;
-                                });
-                            }
-                            Err(e) => {
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.busy_message = Some(format!("Recently Played failed: {e}"));
-                                });
-                            }
-                        }
+                        tokio::spawn(load_recently_played_into(
+                            l.session.clone(),
+                            Arc::clone(&meta_cache),
+                            Arc::clone(&snap),
+                            update_tx.clone(),
+                        ));
                     }
                     SpotifyCmd::Search(query) => {
                         let Some(l) = live.as_ref() else { continue };
-                        let trimmed = query.trim();
+                        let trimmed = query.trim().to_string();
                         if trimmed.is_empty() {
                             continue;
                         }
+                        let my_gen = search_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         mutate_snap(&snap, &update_tx, |s| {
-                            s.search_query = trimmed.to_string();
-                            s.search_results.clear();
+                            s.search_query = trimmed.clone();
+                            s.search_results = Arc::new(Vec::new());
+                            s.library_rev = s.library_rev.wrapping_add(1);
                             s.busy_message = Some(format!("Searching Spotify: {trimmed}..."));
                         });
-                        let encoded = encode_query_component(trimmed);
-                        let ctx_uri = format!("spotify:search:{encoded}");
-                        match l.session.spclient().get_context(&ctx_uri).await {
-                            Ok(ctx) => {
-                                let mut uris = Vec::new();
-                                let mut seen = HashSet::new();
-                                for page in &ctx.pages {
-                                    for tr in &page.tracks {
-                                        let u = tr.uri();
-                                        if u.starts_with("spotify:track:")
-                                            && seen.insert(u.to_string())
-                                        {
-                                            uris.push(u.to_string());
-                                            if uris.len() >= MAX_SEARCH_TRACKS {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if uris.len() >= MAX_SEARCH_TRACKS {
-                                        break;
-                                    }
-                                }
-                                let tracks = resolve_track_uris_concurrent(
-                                    &l.session,
-                                    &uris,
-                                    MAX_SEARCH_TRACKS,
-                                )
-                                .await;
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.search_query = trimmed.to_string();
-                                    s.search_results = tracks;
-                                    s.busy_message = None;
-                                });
-                            }
-                            Err(e) => {
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.busy_message = Some(format!("Search failed: {e}"));
-                                });
-                            }
-                        }
+                        tokio::spawn(search_tracks_into(
+                            l.session.clone(),
+                            Arc::clone(&meta_cache),
+                            Arc::clone(&snap),
+                            update_tx.clone(),
+                            Arc::clone(&search_gen),
+                            my_gen,
+                            trimmed,
+                        ));
                     }
                     SpotifyCmd::LoadLyrics(track_uri) => {
                         let Some(l) = live.as_ref() else {
@@ -5043,78 +6402,88 @@ async fn run_spotify_worker_loop(
                             });
                             continue;
                         };
-                        match l.session.spclient().get_lyrics(&spotify_id).await {
-                            Ok(bytes) => match parse_spotify_lyrics_json(&bytes) {
-                                Ok((synced, lines)) => {
-                                    mutate_snap_if_connected(&snap, &update_tx, |s| {
-                                        s.lyrics = SpotifyLyrics {
-                                            track_uri: track_uri.clone(),
-                                            lines,
-                                            synced,
-                                            loading: false,
-                                            error: None,
-                                        };
-                                    });
-                                }
-                                Err(e) => {
-                                    mutate_snap_if_connected(&snap, &update_tx, |s| {
+                        let sess_lyr = l.session.clone();
+                        let snap_lyr = Arc::clone(&snap);
+                        let tx_lyr = update_tx.clone();
+                        tokio::spawn(async move {
+                            match sess_lyr.spclient().get_lyrics(&spotify_id).await {
+                                Ok(bytes) => match parse_spotify_lyrics_json(&bytes) {
+                                    Ok((synced, lines)) => {
+                                        mutate_snap_if_connected(&snap_lyr, &tx_lyr, |s| {
+                                            s.lyrics = SpotifyLyrics {
+                                                track_uri: track_uri.clone(),
+                                                lines,
+                                                synced,
+                                                loading: false,
+                                                error: None,
+                                            };
+                                        });
+                                    }
+                                    Err(e) => {
+                                        mutate_snap_if_connected(&snap_lyr, &tx_lyr, |s| {
+                                            s.lyrics = SpotifyLyrics {
+                                                track_uri: track_uri.clone(),
+                                                lines: Vec::new(),
+                                                synced: false,
+                                                loading: false,
+                                                error: Some(e),
+                                            };
+                                        });
+                                    }
+                                },
+                                Err(_) => {
+                                    mutate_snap_if_connected(&snap_lyr, &tx_lyr, |s| {
                                         s.lyrics = SpotifyLyrics {
                                             track_uri: track_uri.clone(),
                                             lines: Vec::new(),
                                             synced: false,
                                             loading: false,
-                                            error: Some(e),
+                                            error: Some(
+                                                "No lyrics found for this track.".to_string(),
+                                            ),
                                         };
                                     });
                                 }
-                            },
-                            Err(_) => {
-                                mutate_snap_if_connected(&snap, &update_tx, |s| {
-                                    s.lyrics = SpotifyLyrics {
-                                        track_uri: track_uri.clone(),
-                                        lines: Vec::new(),
-                                        synced: false,
-                                        loading: false,
-                                        error: Some("No lyrics found for this track.".to_string()),
-                                    };
-                                });
                             }
-                        }
+                        });
                     }
                     SpotifyCmd::StartTrackRadio { uri, title } => {
                         let Some(l) = live.as_ref() else { continue };
+                        let my_gen = radio_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         mutate_snap(&snap, &update_tx, |s| {
                             s.radio_label = Some(format!("Radio: {title}"));
-                            s.radio_tracks.clear();
+                            s.radio_playlist_uri = None;
+                            s.radio_seed_uri = Some(uri.clone());
+                            s.radio_revision.clear();
+                            s.radio_chips.clear();
+                            s.radio_has_reset = false;
+                            s.radio_tracks = Arc::new(Vec::new());
+                            s.library_rev = s.library_rev.wrapping_add(1);
                             s.busy_message = Some(format!("Starting Radio for {title}..."));
                         });
-                        let Ok(seed_uri) = SpotifyUri::from_uri(&uri) else {
-                            mutate_snap(&snap, &update_tx, |s| {
-                                s.busy_message = Some("Invalid track URI for Radio.".to_string());
-                            });
-                            continue;
-                        };
-                        let mut uris = match l.session.spclient().get_radio_for_track(&seed_uri).await {
-                            Ok(bytes) => extract_radio_track_uris(&bytes, Some(&uri), 25),
-                            Err(_) => Vec::new(),
-                        };
-                        if uris.is_empty() {
-                            if let Ok(ap) =
-                                resolve_autoplay_uris(&l.session, &uri, vec![uri.clone()], 25).await
-                            {
-                                uris = ap;
-                            }
-                        }
-                        let tracks = resolve_track_uris_concurrent(&l.session, &uris, 25).await;
-                        mutate_snap(&snap, &update_tx, |s| {
-                            if tracks.is_empty() {
-                                s.busy_message = Some("No Radio recommendations returned.".to_string());
-                            } else {
-                                s.radio_label = Some(format!("Radio: {title}"));
-                                s.radio_tracks = tracks;
-                                s.busy_message = None;
-                            }
-                        });
+                        tokio::spawn(start_track_radio_into(
+                            l.session.clone(),
+                            Arc::clone(&meta_cache),
+                            Arc::clone(&snap),
+                            update_tx.clone(),
+                            Arc::clone(&radio_gen),
+                            my_gen,
+                            uri,
+                            title,
+                        ));
+                    }
+                    SpotifyCmd::ApplyRadioSignal { signal_id } => {
+                        let Some(l) = live.as_ref() else { continue };
+                        let my_gen = radio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        tokio::spawn(apply_radio_signal_into(
+                            l.session.clone(),
+                            Arc::clone(&meta_cache),
+                            Arc::clone(&snap),
+                            update_tx.clone(),
+                            Arc::clone(&radio_gen),
+                            my_gen,
+                            signal_id,
+                        ));
                     }
                     SpotifyCmd::FetchAutoplayNext {
                         context_uri,
@@ -5128,23 +6497,31 @@ async fn run_spotify_worker_loop(
                         mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some("Loading Spotify Autoplay...".to_string());
                         });
-                        match resolve_autoplay_uris(&l.session, &context_uri, recent_uris, 20).await
-                        {
-                            Ok(uris) => {
-                                let tracks =
-                                    resolve_track_uris_concurrent(&l.session, &uris, 20).await;
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.autoplay_tracks = tracks;
-                                    s.autoplay_seq = s.autoplay_seq.wrapping_add(1);
-                                    s.busy_message = None;
-                                });
+                        let sess_ap = l.session.clone();
+                        let cache_ap = Arc::clone(&meta_cache);
+                        let snap_ap = Arc::clone(&snap);
+                        let tx_ap = update_tx.clone();
+                        tokio::spawn(async move {
+                            match resolve_autoplay_uris(&sess_ap, &context_uri, recent_uris, 20)
+                                .await
+                            {
+                                Ok(uris) => {
+                                    let tracks =
+                                        resolve_track_uris_batched(&sess_ap, &cache_ap, &uris)
+                                            .await;
+                                    mutate_snap(&snap_ap, &tx_ap, |s| {
+                                        s.autoplay_tracks = tracks;
+                                        s.autoplay_seq = s.autoplay_seq.wrapping_add(1);
+                                        s.busy_message = None;
+                                    });
+                                }
+                                Err(e) => {
+                                    mutate_snap(&snap_ap, &tx_ap, |s| {
+                                        s.busy_message = Some(format!("Autoplay: {e}"));
+                                    });
+                                }
                             }
-                            Err(e) => {
-                                mutate_snap(&snap, &update_tx, |s| {
-                                    s.busy_message = Some(format!("Autoplay: {e}"));
-                                });
-                            }
-                        }
+                        });
                     }
                     SpotifyCmd::SoloistDownload => {
                         if soloist.downloading {
