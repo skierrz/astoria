@@ -2,6 +2,7 @@
 name = "astoria-youtube"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 astoria-audio = { path = "../astoria-audio" }
