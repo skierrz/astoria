@@ -24,11 +24,11 @@ Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) 
   - Supports standard Winamp 2.x `.wsz` skins. Fetches `base-2.91.wsz` into local app data on first launch (with built-in `Astoria Slate` offline fallback), supports drag-and-drop `.wsz` loading, and includes an Archive.org Winamp Skin Museum browser inside **Preferences (`Ctrl+P`) -> `SKINS`**.
   - Context-aware `.wsz`-sampled right-click menus for each window and control region.
 - **Spotify Premium (`crates/astoria-spotify`):**
-  - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs, Recently Played, global Spotify catalog Search (`FIND` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic Song Radio tab (`RAD`), Likes and playlist add/remove writes with confirmation feedback, Shuffle and Repeat controls (reflecting active Smart Shuffle state from Spotify), Spotify Connect device switching, AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
+  - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs (batched metadata loading with local disk cache and virtualized scrolling for large libraries), Recently Played, global Spotify catalog Search (`SEARCH` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic personalized Song Radio (`RADIO`, seed track first, with Spotify steering pills), Likes and playlist add/remove writes with confirmation feedback, Shuffle and Repeat controls (reflecting active Smart Shuffle state from Spotify), Spotify Connect device switching, AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
   - Four streaming quality tiers (`Highest`, `High`, `Medium`, `Data Saver`, defaulting to `Highest`): under Official Soloist these select 24-bit/44.1 kHz FLAC / `320k` / `160k` / `96k`; under `librespot` they map to `320k` / `160k` / `96k` / `96k`.
   - Supports **Official Spotify Soloist** (24-bit/44.1 kHz Lossless FLAC playback using your personal Soloist API key and the official `soloist.exe` binary, downloadable in-app from **Preferences -> `SPOTIFY`**) as well as built-in `librespot` playback (`320 kbps` Ogg Vorbis) and Connect receiver support.
 - **Local Audio & DSP (`crates/astoria-audio`):**
-  - Plays FLAC (`.flac`), MP3 (`.mp3`), Ogg Vorbis (`.ogg`, `.oga`), WAV (`.wav`), M4A (`.m4a`, including AAC and ALAC), AAC (`.aac`), and AIFF (`.aif`, `.aiff`) files and folders via drag-and-drop, file picker (`L`), or command-line arguments.
+  - Plays FLAC (`.flac`), MP3 (`.mp3`), Ogg Vorbis (`.ogg`, `.oga`), WAV (`.wav`), M4A (`.m4a`, including AAC and ALAC), AAC (`.aac`), ALAC (`.alac`), and AIFF (`.aif`, `.aiff`) files via drag-and-drop, file picker (`L`), menus, or command-line arguments (and folders via drag-and-drop, menus, or command-line arguments).
   - 10-band biquad Equalizer (`EQ`), balance, and mono downmix for local files and `librespot` playback; Auto-Level volume normalization (`EQ AUTO` / ReplayGain) across local, `librespot`, and Soloist playback; 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback); Windows Taskbar hover transport buttons (`ITaskbarList3`); and OS media keys (`souvlaki`).
 
 ## Everyday Controls
@@ -41,7 +41,8 @@ Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) 
 | Shuffle / Repeat | `S` / `R` |
 | Like / Unlike Now Playing | `H`, Playlist `ADD` / `REM` (`+` / `-` on some skins), or Windows taskbar Like button |
 | Play Track in Playlist | Double-click row or press `Enter` (single-click selects) |
-| Global Spotify Search | `Ctrl+K` (`FIND` tab) |
+| Scroll Playlist Fast | Drag scrollbar thumb, scroll wheel, or press `PageUp` / `PageDown` / `Home` / `End` |
+| Global Spotify Search | `Ctrl+K` (`SEARCH` tab) |
 | Filter Current Playlist View | `Ctrl+F` or `/` |
 | Open Preferences (`DISPLAY` / `AUDIO` / `SPOTIFY` / `SKINS`) | `Ctrl+P` or Clutterbar `O` |
 | Pin Always on Top | `Ctrl+A` or Clutterbar `A` |
