@@ -14,32 +14,32 @@ Prebuilt Windows binaries are published on [GitHub Releases](https://github.com/
 
 ### Updating
 
-Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) -> `DISPLAY` -> `CHECK FOR UPDATES`** (and **Main Menu -> `Options` -> `Check for Updates...`**). Every update download is verified against `SHA256SUMS.txt` over GitHub HTTPS before replacing the portable binary or running the installer. Settings, cached `.wsz` skins, and account credentials remain in `%LOCALAPPDATA%\astoria\`.
+Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) -> `DISPLAY` -> `CHECK FOR UPDATES`** (and **Main Menu -> `Options` -> `Check for Updates...`**). Every update download is verified against `SHA256SUMS.txt` over GitHub HTTPS before replacing the portable binary or running the installer. Settings (`%APPDATA%\astoria\`) and cached `.wsz` skins and account data (`%LOCALAPPDATA%\astoria\`) are preserved across updates.
 
 ## Features
 
 - **Native Winamp Classic Interface (`crates/astoria-engine`, `crates/astoria-wsz`):**
   - Five independently dockable Winamp windows (`Main`, `EQ`, `Playlist`, `Lyrics`, `Options`) with Winamp 2.91 magnetic docking (`Main` drags the docked cluster; hold `Shift` while dragging `Main` to detach or disable snapping; non-Main windows detach individually).
-  - Per-window `[=]` WindowShade and `[X]` close controls, `REGION.TXT` shaped window cutouts, `25x29px` tiled Playlist and Lyrics resizing, Clutterbar `A` Always-on-Top pinning (`Ctrl+A`), and `50%` to `300%` granular scaling with Smooth (linear) or Crisp (nearest-neighbor) filtering.
+  - Per-window `[=]` WindowShade and `[X]` close controls, `REGION.TXT` shaped window cutouts on `Main` and `EQ`, `25x29px` tiled resizing on `Playlist`, `Lyrics`, and `Options`, Clutterbar `A` Always-on-Top pinning (`Ctrl+A`), and `50%` to `300%` granular scaling with Smooth (linear) or Crisp (nearest-neighbor) filtering.
   - Supports standard Winamp 2.x `.wsz` skins. Fetches `base-2.91.wsz` into local app data on first launch (with built-in `Astoria Slate` offline fallback), supports drag-and-drop `.wsz` loading, and includes an Archive.org Winamp Skin Museum browser inside **Preferences (`Ctrl+P`) -> `SKINS`**.
   - Context-aware `.wsz`-sampled right-click menus for each window and control region.
 - **Spotify Premium (`crates/astoria-spotify`):**
   - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs, Recently Played, global Spotify catalog Search (`FIND` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic Song Radio tab (`RAD`), Likes and playlist add/remove writes with confirmation feedback, Shuffle / Smart Shuffle and Repeat controls, Autoplay, Spotify Connect device switching, AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
-  - Supports **Official Spotify Soloist** (24-bit/44.1 kHz Lossless FLAC playback with a user-supplied Soloist binary and personal API key configured in **Preferences -> `SPOTIFY`**) as well as built-in `librespot` playback (`320 kbps` Ogg Vorbis) and Connect receiver support.
+  - Four streaming quality tiers (`Highest`, `High`, `Medium`, `Data Saver`, defaulting to `Highest`): under Official Soloist these select 24-bit/44.1 kHz FLAC / `320k` / `160k` / `96k`; under `librespot` they map to `320k` / `160k` / `96k`.
+  - Supports **Official Spotify Soloist** (24-bit/44.1 kHz Lossless FLAC playback using your personal Soloist API key and the official `soloist.exe` binary, downloadable in-app from **Preferences -> `SPOTIFY`**) as well as built-in `librespot` playback (`320 kbps` Ogg Vorbis) and Connect receiver support.
 - **Local Audio & DSP (`crates/astoria-audio`):**
-  - Plays `flac`, `mp3`, `ogg`, `oga`, `wav`, `m4a`, `aac`, `alac`, `aif`, and `aiff` files and folders via drag-and-drop, file picker (`L`), or command-line arguments.
-  - Four streaming quality tiers (`Highest`, `High`, `Medium`, `Data Saver`), defaulting to `Highest`.
-  - 10-band biquad Equalizer (`EQ`), Auto-Level volume normalization (`EQ AUTO` / ReplayGain), balance, mono downmix, 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback), Windows Taskbar hover transport buttons (`ITaskbarList3`), and OS media keys (`souvlaki`).
+  - Plays FLAC (`.flac`), MP3 (`.mp3`), Ogg Vorbis (`.ogg`, `.oga`), WAV (`.wav`), M4A (`.m4a`, including AAC and ALAC), AAC (`.aac`), and AIFF (`.aif`, `.aiff`) files and folders via drag-and-drop, file picker (`L`), or command-line arguments.
+  - 10-band biquad Equalizer (`EQ`), balance, and mono downmix for local files and `librespot` playback; Auto-Level volume normalization (`EQ AUTO` / ReplayGain) across local, `librespot`, and Soloist playback; 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback); Windows Taskbar hover transport buttons (`ITaskbarList3`); and OS media keys (`souvlaki`).
 
 ## Everyday Controls
 
 | Action | Shortcut / Interaction |
 | --- | --- |
-| Play / Pause | `Space` or `C` |
+| Pause / Resume | `Space` or `C` |
 | Previous / Play / Stop / Next | `Z` / `X` / `V` / `B` |
 | Volume Up / Down | `Up` / `Down` or scroll wheel on Main |
 | Shuffle / Repeat | `S` / `R` |
-| Like / Unlike Now Playing | `H`, Playlist `[+]` / `[-]`, or Taskbar heart |
+| Like / Unlike Now Playing | `H`, Playlist `ADD` / `REM` (`+` / `-` on some skins), or Windows taskbar Like button |
 | Play Track in Playlist | Double-click row or press `Enter` (single-click selects) |
 | Global Spotify Search | `Ctrl+K` (`FIND` tab) |
 | Filter Current Playlist View | `Ctrl+F` or `/` |
@@ -51,15 +51,15 @@ Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) 
 | Reload UI (Keep Soloist Audio) | `Ctrl+Shift+R` |
 | Detach Main / Disable Snap | Hold `Shift` while dragging |
 | Toggle WindowShade | Double-click any window titlebar or click `[=]` |
-| Context Menus | Right-click Main, Vis, Clock, Transport, EQ, Playlist rows, or Lyrics |
+| Context Menus | Right-click Main, Now Playing, Vis, Clock, Transport, EQ, Playlist rows/buttons, Lyrics, or Options |
 
 ## Spotify Soloist Lossless Setup
 
 Spotify Premium accounts with access to the official Spotify Soloist headless engine can enable 24-bit/44.1 kHz Lossless FLAC playback:
 
 1. Open **Preferences (`Ctrl+P`) -> `SPOTIFY`**.
-2. Click **`DOWNLOAD`** (or **`LOCATE EXE`** if you already have `soloist.exe`) and paste your personal Soloist API key into the key field, then click **`SAVE`**.
-3. Click **`START`** and select **`Astoria`** in your Spotify Connect devices when prompted to pair.
+2. Click **`DOWNLOAD`** (or **`LOCATE EXE`** if you already have `soloist.exe`), paste your personal Soloist API key into the key field, and click **`SAVE`**.
+3. Soloist starts automatically once both the binary and API key are configured (click **`START`** if stopped). Select **`Astoria`** in your Spotify Connect devices when prompted to pair.
 
 API keys and tokens are stored locally in `%LOCALAPPDATA%\astoria\` and are never committed or transmitted anywhere outside Spotify.
 
