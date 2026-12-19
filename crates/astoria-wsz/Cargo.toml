@@ -2,7 +2,9 @@
 name = "astoria-wsz"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
