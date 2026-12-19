@@ -42,9 +42,9 @@ use astoria_spotify::{
     active_lyric_line_index, SpotifyAuthState, SpotifyManager, SpotifySnapshot,
 };
 use astoria_wsz::{
-    playlist_visible_rows_for, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState,
-    ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, WszSkin,
-    LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH,
+    playlist_visible_rows_for_state, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRadioChip,
+    ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode,
+    WszSkin, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH,
     OPTIONS_MAX_HEIGHT, OPTIONS_MAX_WIDTH, OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH, PL_HEIGHT,
     PL_MAX_HEIGHT, PL_MIN_HEIGHT, PL_MIN_WIDTH,
 };
@@ -161,6 +161,30 @@ enum BgEvent {
     SmokeExit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlViewCacheKey {
+    connected: bool,
+    active_source: ActiveSource,
+    active_tab: ClassicPlTab,
+    breadcrumb: Option<String>,
+    drill_playlist_id: Option<String>,
+    filter_low: String,
+    library_rev: u64,
+    local_rev: u64,
+    queue_sig: (usize, usize, Option<String>),
+}
+
+#[derive(Debug, Default)]
+struct PlViewCache {
+    key: Option<PlViewCacheKey>,
+    /// `None` = direct 1:1 indexing (zero extra allocation even for 1M+ tracks).
+    /// `Some(indices)` = filtered row indices matching the active list filter.
+    filtered_indices: Option<Vec<usize>>,
+    total_rows: usize,
+    total_secs: u32,
+    is_placeholder: bool,
+}
+
 struct AstoriaController {
     audio: AudioEngine,
     spotify: SpotifyManager,
@@ -178,6 +202,7 @@ struct AstoriaController {
 
     active_source: ActiveSource,
     local_tracks: Vec<Track>,
+    local_rev: u64,
     local_index: Option<usize>,
     last_local_finished_seq: u64,
     last_sp_finished_seq: u64,
@@ -203,7 +228,8 @@ struct AstoriaController {
     pending_autoplay_radio: bool,
     last_now_playing_uri: Option<String>,
     session_queue_prev: Vec<Track>,
-    pl_row_targets: Vec<PlRowTarget>,
+    radio_chip_scroll: usize,
+    pl_view_cache: PlViewCache,
     auto_loaded_liked: bool,
     auto_loaded_recent: bool,
 
@@ -300,6 +326,7 @@ impl AstoriaController {
             need_default_skin_fetch,
             active_source: ActiveSource::Spotify,
             local_tracks: Vec::new(),
+            local_rev: 0,
             local_index: None,
             last_local_finished_seq: 0,
             last_sp_finished_seq: 0,
@@ -321,7 +348,8 @@ impl AstoriaController {
             pending_autoplay_radio: false,
             last_now_playing_uri: None,
             session_queue_prev: Vec::new(),
-            pl_row_targets: Vec::new(),
+            radio_chip_scroll: 0,
+            pl_view_cache: PlViewCache::default(),
             auto_loaded_liked: false,
             auto_loaded_recent: false,
             lyrics_scroll: 0,
@@ -656,6 +684,9 @@ impl AstoriaController {
                 self.play_local_index(idx);
             }
         }
+        if added_first.is_some() {
+            self.local_rev = self.local_rev.wrapping_add(1);
+        }
     }
 
     fn play_spotify_track(&mut self, uri: String) {
@@ -695,7 +726,16 @@ impl AstoriaController {
         if self.audio.snapshot().state == PlayState::Playing {
             self.audio.stop();
         }
-        let ctx_uri = format!("spotify:station:track:{}", start_uri.trim_start_matches("spotify:track:"));
+        let ctx_uri = self
+            .sp_snap
+            .radio_playlist_uri
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "spotify:station:track:{}",
+                    start_uri.trim_start_matches("spotify:track:")
+                )
+            });
         self.spotify.play_track_list(ctx_uri, uris, start_uri);
     }
 
@@ -706,13 +746,14 @@ impl AstoriaController {
         self.list_filter_text.clear();
         self.playlist_scroll = 0;
         self.playlist_selected = None;
+        self.radio_chip_scroll = 0;
         self.pending_slam_to_current = true;
         self.pending_autoplay_radio = autoplay;
         self.spotify.start_track_radio(uri, title);
     }
 
     fn activate_playlist_row(&mut self, idx: usize, ctx: &mut EngineContext) {
-        let Some(target) = self.pl_row_targets.get(idx).cloned() else {
+        let Some(target) = self.resolve_pl_row_target(idx) else {
             return;
         };
         self.playlist_selected = Some(idx);
@@ -1125,492 +1166,783 @@ impl AstoriaController {
         }
     }
 
-    fn build_playlist_rows(&mut self) -> Vec<ClassicTrackRow> {
-        self.pl_row_targets.clear();
-        let mut rows = Vec::new();
-        let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
-        let cur_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.as_str());
-        let filter_low = if self.is_global_search_bar() {
+    fn has_visible_radio_chips(&self) -> bool {
+        self.breadcrumb.is_none()
+            && self.active_tab == ClassicPlTab::Radio
+            && !self.sp_snap.radio_chips.is_empty()
+    }
+
+    fn build_radio_chip_entries(&self) -> (Vec<ClassicRadioChip>, Vec<String>) {
+        if self.sp_snap.radio_chips.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut chips = Vec::with_capacity(self.sp_snap.radio_chips.len() + 1);
+        let mut signals = Vec::with_capacity(self.sp_snap.radio_chips.len() + 1);
+        let mut any_selected = false;
+        for c in &self.sp_snap.radio_chips {
+            if c.selected {
+                any_selected = true;
+            }
+            chips.push(ClassicRadioChip {
+                label: c.label.clone(),
+                selected: c.selected,
+            });
+            signals.push(c.signal_id.clone());
+        }
+        if any_selected && self.sp_snap.radio_has_reset {
+            chips.push(ClassicRadioChip {
+                label: "Reset".to_string(),
+                selected: false,
+            });
+            signals.push("session-control-reset".to_string());
+        }
+        (chips, signals)
+    }
+
+    fn pl_active_filter_low(&self) -> String {
+        if self.is_global_search_bar() {
             String::new()
         } else {
             self.list_filter_text.trim().to_ascii_lowercase()
-        };
+        }
+    }
 
-        let push_spotify_track = |rows: &mut Vec<ClassicTrackRow>,
-                                  targets: &mut Vec<PlRowTarget>,
-                                  trk: &Track,
-                                  is_cur: bool,
-                                  playlist_id: Option<String>,
-                                  context_uri: Option<String>,
-                                  is_radio: bool,
-                                  liked_uris: &std::collections::HashSet<String>,
-                                  filter_low: &str| {
-            let liked_mark = trk
-                .source
-                .spotify_uri()
-                .is_some_and(|u| liked_uris.contains(u));
-            let label = if liked_mark {
-                format!("* {} - {}", trk.artist, trk.title)
-            } else {
-                format!("{} - {}", trk.artist, trk.title)
-            };
-            if !filter_low.is_empty()
-                && !label.to_ascii_lowercase().contains(filter_low)
-                && !trk.album.to_ascii_lowercase().contains(filter_low)
-            {
-                return;
+    fn queue_prev_slice(&self) -> &[Track] {
+        if !self.sp_snap.queue_previous.is_empty() {
+            &self.sp_snap.queue_previous
+        } else {
+            &self.session_queue_prev
+        }
+    }
+
+    fn queue_spotify_len(&self) -> usize {
+        let prev = self.queue_prev_slice().len();
+        let np = usize::from(self.sp_snap.now_playing.is_some());
+        prev + np + self.sp_snap.queue_upcoming.len()
+    }
+
+    fn queue_spotify_track_at(&self, raw_idx: usize) -> Option<(Track, bool)> {
+        let prev = self.queue_prev_slice();
+        if raw_idx < prev.len() {
+            return Some((prev[raw_idx].clone(), false));
+        }
+        let rem = raw_idx - prev.len();
+        if let Some(np) = self.now_playing_as_track() {
+            if rem == 0 {
+                return Some((np, true));
             }
-            rows.push(ClassicTrackRow {
-                label,
-                duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
-                is_current: is_cur,
-            });
-            targets.push(PlRowTarget::SpotifyTrack {
-                track: trk.clone(),
-                playlist_id,
-                context_uri,
-                is_radio,
-            });
+            return self
+                .sp_snap
+                .queue_upcoming
+                .get(rem - 1)
+                .cloned()
+                .map(|t| (t, false));
+        }
+        self.sp_snap
+            .queue_upcoming
+            .get(rem)
+            .cloned()
+            .map(|t| (t, false))
+    }
+
+    fn track_matches_filter(trk: &Track, filter_low: &str) -> bool {
+        if filter_low.is_empty() {
+            return true;
+        }
+        if trk.title.to_ascii_lowercase().contains(filter_low)
+            || trk.artist.to_ascii_lowercase().contains(filter_low)
+            || trk.album.to_ascii_lowercase().contains(filter_low)
+        {
+            return true;
+        }
+        format!("{} - {}", trk.artist, trk.title)
+            .to_ascii_lowercase()
+            .contains(filter_low)
+    }
+
+    fn format_spotify_track_row(&self, trk: &Track, is_cur: bool) -> ClassicTrackRow {
+        let liked_mark = trk
+            .source
+            .spotify_uri()
+            .is_some_and(|u| self.sp_snap.liked_uris.contains(u));
+        let label = if liked_mark {
+            format!("* {} - {}", trk.artist, trk.title)
+        } else {
+            format!("{} - {}", trk.artist, trk.title)
+        };
+        ClassicTrackRow {
+            label,
+            duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
+            is_current: is_cur,
+        }
+    }
+
+    fn current_view_key(&self) -> PlViewCacheKey {
+        let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
+        let queue_sig = if self.breadcrumb.is_none() && self.active_tab == ClassicPlTab::Queue {
+            (
+                self.queue_prev_slice().len(),
+                self.sp_snap.queue_upcoming.len(),
+                self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone()),
+            )
+        } else {
+            (0, 0, None)
+        };
+        PlViewCacheKey {
+            connected,
+            active_source: self.active_source,
+            active_tab: self.active_tab,
+            breadcrumb: self.breadcrumb.clone(),
+            drill_playlist_id: self.drill_playlist_id.clone(),
+            filter_low: self.pl_active_filter_low(),
+            library_rev: self.sp_snap.library_rev,
+            local_rev: self.local_rev,
+            queue_sig,
+        }
+    }
+
+    /// Recomputes the lightweight Playlist view index (`total_rows`, `total_secs`, and optional
+    /// filtered row indices) ONLY when the active tab, filter, or library revision changes.
+    /// For unfiltered 100k - 1M+ track lists, `filtered_indices` stays `None` (0 extra allocation).
+    fn ensure_pl_view_cache(&mut self) {
+        let key = self.current_view_key();
+        if self.pl_view_cache.key.as_ref() == Some(&key) {
+            return;
+        }
+        let connected = key.connected;
+        let filter_low = &key.filter_low;
+
+        let index_tracks = |tracks: &[Track], filter_low: &str| -> (Option<Vec<usize>>, usize, u32, bool) {
+            if filter_low.is_empty() {
+                let total_secs = tracks
+                    .iter()
+                    .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs.unwrap_or(0)));
+                let empty = tracks.is_empty();
+                (None, if empty { 1 } else { tracks.len() }, total_secs, empty)
+            } else {
+                let mut indices = Vec::new();
+                let mut total_secs = 0u32;
+                for (i, trk) in tracks.iter().enumerate() {
+                    if Self::track_matches_filter(trk, filter_low) {
+                        indices.push(i);
+                        total_secs = total_secs.saturating_add(trk.duration_secs.unwrap_or(0));
+                    }
+                }
+                let empty = indices.is_empty();
+                let count = if empty { 1 } else { indices.len() };
+                (Some(indices), count, total_secs, empty)
+            }
         };
 
+        let (filtered_indices, total_rows, total_secs, is_placeholder) =
+            if self.breadcrumb.is_some() {
+                index_tracks(&self.sp_snap.active_tracks, filter_low)
+            } else {
+                match self.active_tab {
+                    ClassicPlTab::Queue => {
+                        if self.active_source == ActiveSource::Local && !self.local_tracks.is_empty() {
+                            index_tracks(&self.local_tracks, filter_low)
+                        } else if !connected {
+                            (None, 3, 0, false)
+                        } else {
+                            let qlen = self.queue_spotify_len();
+                            if filter_low.is_empty() {
+                                let mut total_secs = 0u32;
+                                for i in 0..qlen {
+                                    if let Some((trk, _)) = self.queue_spotify_track_at(i) {
+                                        total_secs = total_secs
+                                            .saturating_add(trk.duration_secs.unwrap_or(0));
+                                    }
+                                }
+                                let empty = qlen == 0;
+                                (None, if empty { 1 } else { qlen }, total_secs, empty)
+                            } else {
+                                let mut indices = Vec::new();
+                                let mut total_secs = 0u32;
+                                for i in 0..qlen {
+                                    if let Some((trk, _)) = self.queue_spotify_track_at(i) {
+                                        if Self::track_matches_filter(&trk, filter_low) {
+                                            indices.push(i);
+                                            total_secs = total_secs
+                                                .saturating_add(trk.duration_secs.unwrap_or(0));
+                                        }
+                                    }
+                                }
+                                let empty = indices.is_empty();
+                                let count = if empty { 1 } else { indices.len() };
+                                (Some(indices), count, total_secs, empty)
+                            }
+                        }
+                    }
+                    ClassicPlTab::Search => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else {
+                            index_tracks(&self.sp_snap.search_results, "")
+                        }
+                    }
+                    ClassicPlTab::Playlists => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else if filter_low.is_empty() {
+                            let empty = self.sp_snap.playlists.is_empty();
+                            (None, if empty { 1 } else { self.sp_snap.playlists.len() }, 0, empty)
+                        } else {
+                            let indices: Vec<usize> = self
+                                .sp_snap
+                                .playlists
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, pl)| {
+                                    pl.name.to_ascii_lowercase().contains(filter_low)
+                                        || pl.owner.to_ascii_lowercase().contains(filter_low)
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            let empty = indices.is_empty();
+                            let count = if empty { 1 } else { indices.len() };
+                            (Some(indices), count, 0, empty)
+                        }
+                    }
+                    ClassicPlTab::Liked => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else {
+                            index_tracks(&self.sp_snap.liked_tracks, filter_low)
+                        }
+                    }
+                    ClassicPlTab::Recent => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else {
+                            index_tracks(&self.sp_snap.recent_tracks, filter_low)
+                        }
+                    }
+                    ClassicPlTab::Radio => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else {
+                            index_tracks(&self.sp_snap.radio_tracks, filter_low)
+                        }
+                    }
+                    ClassicPlTab::Dj => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else {
+                            let count = if self.sp_snap.now_playing.is_some() { 3 } else { 2 };
+                            (None, count, 0, false)
+                        }
+                    }
+                    ClassicPlTab::Devices => {
+                        if !connected {
+                            (None, 1, 0, false)
+                        } else if filter_low.is_empty() {
+                            (None, 1 + self.sp_snap.devices.len(), 0, false)
+                        } else {
+                            let mut indices = vec![0usize];
+                            for (i, dev) in self.sp_snap.devices.iter().enumerate() {
+                                if dev.name.to_ascii_lowercase().contains(filter_low) {
+                                    indices.push(i + 1);
+                                }
+                            }
+                            let count = indices.len();
+                            (Some(indices), count, 0, false)
+                        }
+                    }
+                }
+            };
+
+        self.pl_view_cache = PlViewCache {
+            key: Some(key),
+            filtered_indices,
+            total_rows,
+            total_secs,
+            is_placeholder,
+        };
+    }
+
+    #[inline]
+    fn raw_index_for_logical(&self, logical_idx: usize) -> Option<usize> {
+        if self.pl_view_cache.is_placeholder {
+            return None;
+        }
+        match &self.pl_view_cache.filtered_indices {
+            Some(indices) => indices.get(logical_idx).copied(),
+            None => (logical_idx < self.pl_view_cache.total_rows).then_some(logical_idx),
+        }
+    }
+
+    fn placeholder_row_message(&self) -> String {
+        let filter = self.list_filter_text.trim();
         if self.breadcrumb.is_some() {
-            let ctx_uri = self
-                .drill_playlist_id
-                .as_ref()
-                .map(|pid| format!("spotify:playlist:{pid}"));
-            for trk in &self.sp_snap.active_tracks {
-                let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                push_spotify_track(
-                    &mut rows,
-                    &mut self.pl_row_targets,
-                    trk,
-                    is_cur,
-                    self.drill_playlist_id.clone(),
-                    ctx_uri.clone(),
-                    false,
-                    &self.sp_snap.liked_uris,
-                    &filter_low,
+            if !filter.is_empty() {
+                return format!("NO MATCHES FOR \"{filter}\"");
+            }
+            if self.sp_snap.active_playlist_loading && self.sp_snap.active_playlist_total_count > 0 {
+                return format!(
+                    "LOADING PLAYLIST ({} TRACKS)...",
+                    self.sp_snap.active_playlist_total_count
                 );
             }
-            if rows.is_empty() {
-                let msg = if !filter_low.is_empty() {
-                    format!("NO MATCHES FOR \"{}\"", self.list_filter_text.trim())
+            return self
+                .sp_snap
+                .busy_message
+                .clone()
+                .unwrap_or_else(|| "NO TRACKS FOUND".to_string());
+        }
+        match self.active_tab {
+            ClassicPlTab::Queue => {
+                if !filter.is_empty() {
+                    format!("NO QUEUE MATCHES FOR \"{filter}\"")
+                } else {
+                    "QUEUE EMPTY - PICK A PLAYLIST OR USE SEARCH TAB".to_string()
+                }
+            }
+            ClassicPlTab::Search => {
+                if let Some(ref busy) = self.sp_snap.busy_message {
+                    busy.clone()
+                } else if !self.sp_snap.search_query.is_empty() {
+                    format!("NO SPOTIFY RESULTS FOR \"{}\"", self.sp_snap.search_query)
+                } else {
+                    "TYPE BELOW + ENTER OR GO TO SEARCH SPOTIFY".to_string()
+                }
+            }
+            ClassicPlTab::Playlists => {
+                if !filter.is_empty() {
+                    format!("NO PLAYLISTS MATCH \"{filter}\"")
                 } else {
                     self.sp_snap
                         .busy_message
                         .clone()
-                        .unwrap_or_else(|| "NO TRACKS FOUND".to_string())
-                };
-                rows.push(ClassicTrackRow {
-                    label: msg,
+                        .unwrap_or_else(|| "LOADING PLAYLISTS...".to_string())
+                }
+            }
+            ClassicPlTab::Liked => {
+                if !filter.is_empty() {
+                    format!("NO LIKED MATCHES FOR \"{filter}\"")
+                } else if self.sp_snap.liked_loading && self.sp_snap.liked_total_count > 0 {
+                    format!("LOADING LIKED SONGS ({})...", self.sp_snap.liked_total_count)
+                } else if self.sp_snap.liked_loading {
+                    "LOADING LIKED SONGS...".to_string()
+                } else {
+                    self.sp_snap
+                        .busy_message
+                        .clone()
+                        .unwrap_or_else(|| "NO LIKED SONGS FOUND".to_string())
+                }
+            }
+            ClassicPlTab::Recent => {
+                if !filter.is_empty() {
+                    format!("NO RECENT MATCHES FOR \"{filter}\"")
+                } else {
+                    self.sp_snap
+                        .busy_message
+                        .clone()
+                        .unwrap_or_else(|| "LOADING RECENTLY PLAYED...".to_string())
+                }
+            }
+            ClassicPlTab::Radio => {
+                if !filter.is_empty() {
+                    format!("NO RADIO MATCHES FOR \"{filter}\"")
+                } else {
+                    self.sp_snap
+                        .busy_message
+                        .clone()
+                        .or_else(|| self.sp_snap.radio_label.clone())
+                        .unwrap_or_else(|| "LOADING SONG RADIO...".to_string())
+                }
+            }
+            ClassicPlTab::Dj | ClassicPlTab::Devices => "READY".to_string(),
+        }
+    }
+
+    /// Builds ONLY the visible window (`start..start+count`) in O(visible_rows) time so
+    /// scrolling across 100k - 1M+ tracks stays locked at 60 fps with negligible CPU.
+    fn build_pl_window_rows(&self, start: usize, count: usize) -> Vec<ClassicTrackRow> {
+        let total = self.pl_view_cache.total_rows;
+        if total == 0 || count == 0 || start >= total {
+            return Vec::new();
+        }
+        if self.pl_view_cache.is_placeholder {
+            if start == 0 {
+                return vec![ClassicTrackRow {
+                    label: self.placeholder_row_message(),
                     duration_text: String::new(),
                     is_current: false,
-                });
-                self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                }];
             }
-            return rows;
+            return Vec::new();
+        }
+
+        let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
+        let cur_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.as_str());
+        let end = (start + count).min(total);
+        let mut out = Vec::with_capacity(end - start);
+
+        for logical_idx in start..end {
+            let Some(raw_idx) = self.raw_index_for_logical(logical_idx) else {
+                break;
+            };
+            if self.breadcrumb.is_some() {
+                if let Some(trk) = self.sp_snap.active_tracks.get(raw_idx) {
+                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                    out.push(self.format_spotify_track_row(trk, is_cur));
+                }
+                continue;
+            }
+            match self.active_tab {
+                ClassicPlTab::Queue => {
+                    if self.active_source == ActiveSource::Local && !self.local_tracks.is_empty() {
+                        if let Some(trk) = self.local_tracks.get(raw_idx) {
+                            out.push(ClassicTrackRow {
+                                label: format!("{} - {}", trk.artist, trk.title),
+                                duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
+                                is_current: self.local_index == Some(raw_idx),
+                            });
+                        }
+                    } else if !connected {
+                        let (lbl, dur, cur) = match raw_idx {
+                            0 => ("SIGN IN TO SPOTIFY PREMIUM", "CLICK", true),
+                            1 => ("SETUP OFFICIAL SOLOIST (LOSSLESS FLAC)", "24-BIT", false),
+                            _ => ("OPEN LOCAL AUDIO FILES (FLAC/MP3/WAV)", "LOCAL", false),
+                        };
+                        out.push(ClassicTrackRow {
+                            label: lbl.to_string(),
+                            duration_text: dur.to_string(),
+                            is_current: cur,
+                        });
+                    } else if let Some((trk, is_cur)) = self.queue_spotify_track_at(raw_idx) {
+                        out.push(self.format_spotify_track_row(&trk, is_cur));
+                    }
+                }
+                ClassicPlTab::Search => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY TO SEARCH CATALOG".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if let Some(trk) = self.sp_snap.search_results.get(raw_idx) {
+                        let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                        out.push(self.format_spotify_track_row(trk, is_cur));
+                    }
+                }
+                ClassicPlTab::Playlists => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY TO VIEW PLAYLISTS".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if let Some(pl) = self.sp_snap.playlists.get(raw_idx) {
+                        out.push(ClassicTrackRow {
+                            label: pl.name.clone(),
+                            duration_text: format!("{} TRK", pl.track_count),
+                            is_current: self
+                                .sp_snap
+                                .context_uri
+                                .as_deref()
+                                .is_some_and(|c| c.ends_with(&pl.id)),
+                        });
+                    }
+                }
+                ClassicPlTab::Liked => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY FIRST".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if let Some(trk) = self.sp_snap.liked_tracks.get(raw_idx) {
+                        let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                        out.push(self.format_spotify_track_row(trk, is_cur));
+                    }
+                }
+                ClassicPlTab::Recent => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY FIRST".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if let Some(trk) = self.sp_snap.recent_tracks.get(raw_idx) {
+                        let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                        out.push(self.format_spotify_track_row(trk, is_cur));
+                    }
+                }
+                ClassicPlTab::Radio => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY FOR SONG RADIO".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if let Some(trk) = self.sp_snap.radio_tracks.get(raw_idx) {
+                        let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
+                        out.push(self.format_spotify_track_row(trk, is_cur));
+                    }
+                }
+                ClassicPlTab::Dj => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY FOR AI DJ (DJ X)".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else {
+                        match raw_idx {
+                            0 => out.push(ClassicTrackRow {
+                                label: if self.sp_snap.is_dj_active {
+                                    "SPOTIFY AI DJ (DJ X) - ACTIVE"
+                                } else {
+                                    "START SPOTIFY AI DJ (DJ X)"
+                                }
+                                .to_string(),
+                                duration_text: "PLAY".to_string(),
+                                is_current: self.sp_snap.is_dj_active,
+                            }),
+                            1 => out.push(ClassicTrackRow {
+                                label: "SWITCH VIBE / NEXT DJ MIX".to_string(),
+                                duration_text: "NEXT".to_string(),
+                                is_current: false,
+                            }),
+                            _ => {
+                                if let Some(ref np) = self.sp_snap.now_playing {
+                                    out.push(ClassicTrackRow {
+                                        label: format!("NOW: {} - {}", np.artist, np.title),
+                                        duration_text: fmt_mmss(np.duration_secs.round() as u32),
+                                        is_current: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ClassicPlTab::Devices => {
+                    if !connected {
+                        out.push(ClassicTrackRow {
+                            label: "SIGN IN TO SPOTIFY FOR CONNECT DEVICES".to_string(),
+                            duration_text: "CLICK".to_string(),
+                            is_current: true,
+                        });
+                    } else if raw_idx == 0 {
+                        out.push(ClassicTrackRow {
+                            label: "[REFRESH SPOTIFY CONNECT DEVICES]".to_string(),
+                            duration_text: "SYNC".to_string(),
+                            is_current: false,
+                        });
+                    } else if let Some(dev) = self.sp_snap.devices.get(raw_idx - 1) {
+                        out.push(ClassicTrackRow {
+                            label: format!("{}{}", if dev.is_active { "* " } else { "" }, dev.name),
+                            duration_text: dev.device_type.to_ascii_uppercase(),
+                            is_current: dev.is_active,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves a clicked/right-clicked logical playlist row in O(1) without materializing a
+    /// full `Vec<PlRowTarget>` for 100k - 1M+ entries.
+    fn resolve_pl_row_target(&self, logical_idx: usize) -> Option<PlRowTarget> {
+        if self.pl_view_cache.is_placeholder {
+            return (logical_idx == 0).then_some(PlRowTarget::InfoOnly);
+        }
+        let raw_idx = self.raw_index_for_logical(logical_idx)?;
+        let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
+
+        if self.breadcrumb.is_some() {
+            let trk = self.sp_snap.active_tracks.get(raw_idx)?.clone();
+            let ctx_uri = self
+                .drill_playlist_id
+                .as_ref()
+                .map(|pid| format!("spotify:playlist:{pid}"));
+            return Some(PlRowTarget::SpotifyTrack {
+                track: trk,
+                playlist_id: self.drill_playlist_id.clone(),
+                context_uri: ctx_uri,
+                is_radio: false,
+            });
         }
 
         match self.active_tab {
             ClassicPlTab::Queue => {
                 if self.active_source == ActiveSource::Local && !self.local_tracks.is_empty() {
-                    for (i, trk) in self.local_tracks.iter().enumerate() {
-                        let label = format!("{} - {}", trk.artist, trk.title);
-                        if !filter_low.is_empty()
-                            && !label.to_ascii_lowercase().contains(&filter_low)
-                        {
-                            continue;
-                        }
-                        rows.push(ClassicTrackRow {
-                            label,
-                            duration_text: trk.duration_secs.map(fmt_mmss).unwrap_or_default(),
-                            is_current: self.local_index == Some(i),
-                        });
-                        self.pl_row_targets.push(PlRowTarget::LocalTrack(i));
+                    (raw_idx < self.local_tracks.len()).then_some(PlRowTarget::LocalTrack(raw_idx))
+                } else if !connected {
+                    match raw_idx {
+                        0 => Some(PlRowTarget::SignInSpotify),
+                        1 => Some(PlRowTarget::OpenSoloistSetup),
+                        2 => Some(PlRowTarget::OpenLocalFiles),
+                        _ => None,
                     }
-                    if rows.is_empty() && !filter_low.is_empty() {
-                        rows.push(ClassicTrackRow {
-                            label: format!("NO MATCHES FOR \"{}\"", self.list_filter_text.trim()),
-                            duration_text: String::new(),
-                            is_current: false,
-                        });
-                        self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                    }
-                    return rows;
-                }
-                if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY PREMIUM".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    rows.push(ClassicTrackRow {
-                        label: "SETUP OFFICIAL SOLOIST (LOSSLESS FLAC)".to_string(),
-                        duration_text: "24-BIT".to_string(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::OpenSoloistSetup);
-                    rows.push(ClassicTrackRow {
-                        label: "OPEN LOCAL AUDIO FILES (FLAC/MP3/WAV)".to_string(),
-                        duration_text: "LOCAL".to_string(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::OpenLocalFiles);
-                    return rows;
-                }
-                // Preserve previous queue tracks in-place before current & upcoming so advancing
-                // keeps #1, #2, ... intact and allows scrolling back through played songs.
-                let prev_list: &[Track] = if !self.sp_snap.queue_previous.is_empty() {
-                    &self.sp_snap.queue_previous
                 } else {
-                    &self.session_queue_prev
-                };
-                for trk in prev_list {
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        false,
-                        None,
-                        None,
-                        false,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                if let Some(np_trk) = self.now_playing_as_track() {
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        &np_trk,
-                        true,
-                        None,
-                        None,
-                        false,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                for trk in &self.sp_snap.queue_upcoming {
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        false,
-                        None,
-                        None,
-                        false,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                if rows.is_empty() {
-                    let msg = if !filter_low.is_empty() {
-                        format!("NO QUEUE MATCHES FOR \"{}\"", self.list_filter_text.trim())
-                    } else {
-                        "QUEUE EMPTY - PICK A PLAYLIST OR USE FIND TAB".to_string()
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                    let (track, _) = self.queue_spotify_track_at(raw_idx)?;
+                    Some(PlRowTarget::SpotifyTrack {
+                        track,
+                        playlist_id: None,
+                        context_uri: None,
+                        is_radio: false,
+                    })
                 }
             }
             ClassicPlTab::Search => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY TO SEARCH CATALOG".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                for trk in &self.sp_snap.search_results {
-                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        is_cur,
-                        None,
-                        None,
-                        false,
-                        &self.sp_snap.liked_uris,
-                        "",
-                    );
-                }
-                if rows.is_empty() {
-                    let msg = if let Some(ref busy) = self.sp_snap.busy_message {
-                        busy.clone()
-                    } else if !self.sp_snap.search_query.is_empty() {
-                        format!("NO SPOTIFY RESULTS FOR \"{}\"", self.sp_snap.search_query)
-                    } else {
-                        "TYPE BELOW + ENTER OR GO TO SEARCH SPOTIFY".to_string()
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                }
+                let track = self.sp_snap.search_results.get(raw_idx)?.clone();
+                Some(PlRowTarget::SpotifyTrack {
+                    track,
+                    playlist_id: None,
+                    context_uri: None,
+                    is_radio: false,
+                })
             }
             ClassicPlTab::Playlists => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY TO VIEW PLAYLISTS".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                for pl in &self.sp_snap.playlists {
-                    if !filter_low.is_empty()
-                        && !pl.name.to_ascii_lowercase().contains(&filter_low)
-                        && !pl.owner.to_ascii_lowercase().contains(&filter_low)
-                    {
-                        continue;
-                    }
-                    rows.push(ClassicTrackRow {
-                        label: pl.name.clone(),
-                        duration_text: format!("{} TRK", pl.track_count),
-                        is_current: self
-                            .sp_snap
-                            .context_uri
-                            .as_deref()
-                            .is_some_and(|c| c.ends_with(&pl.id)),
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SpotifyPlaylist {
-                        id: pl.id.clone(),
-                        name: pl.name.clone(),
-                    });
-                }
-                if rows.is_empty() {
-                    let msg = if !filter_low.is_empty() {
-                        format!("NO PLAYLISTS MATCH \"{}\"", self.list_filter_text.trim())
-                    } else {
-                        self.sp_snap
-                            .busy_message
-                            .clone()
-                            .unwrap_or_else(|| "LOADING PLAYLISTS...".to_string())
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                }
+                let pl = self.sp_snap.playlists.get(raw_idx)?;
+                Some(PlRowTarget::SpotifyPlaylist {
+                    id: pl.id.clone(),
+                    name: pl.name.clone(),
+                })
             }
             ClassicPlTab::Liked => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY FIRST".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                let collection_ctx = self
+                let track = self.sp_snap.liked_tracks.get(raw_idx)?.clone();
+                let ctx_uri = self
                     .sp_snap
                     .owner_username
                     .as_ref()
                     .map(|u| format!("spotify:user:{u}:collection"));
-                for trk in &self.sp_snap.liked_tracks {
-                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        is_cur,
-                        None,
-                        collection_ctx.clone(),
-                        false,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                if rows.is_empty() {
-                    let msg = if !filter_low.is_empty() {
-                        format!("NO LIKED MATCHES FOR \"{}\"", self.list_filter_text.trim())
-                    } else {
-                        self.sp_snap
-                            .busy_message
-                            .clone()
-                            .unwrap_or_else(|| "LOADING LIKED SONGS...".to_string())
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                }
+                Some(PlRowTarget::SpotifyTrack {
+                    track,
+                    playlist_id: None,
+                    context_uri: ctx_uri,
+                    is_radio: false,
+                })
             }
             ClassicPlTab::Recent => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY FIRST".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                for trk in &self.sp_snap.recent_tracks {
-                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        is_cur,
-                        None,
-                        None,
-                        false,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                if rows.is_empty() {
-                    let msg = if !filter_low.is_empty() {
-                        format!("NO RECENT MATCHES FOR \"{}\"", self.list_filter_text.trim())
-                    } else {
-                        self.sp_snap
-                            .busy_message
-                            .clone()
-                            .unwrap_or_else(|| "LOADING RECENTLY PLAYED...".to_string())
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                }
+                let track = self.sp_snap.recent_tracks.get(raw_idx)?.clone();
+                Some(PlRowTarget::SpotifyTrack {
+                    track,
+                    playlist_id: None,
+                    context_uri: None,
+                    is_radio: false,
+                })
             }
             ClassicPlTab::Radio => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY FOR SONG RADIO".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                for trk in &self.sp_snap.radio_tracks {
-                    let is_cur = cur_sp_uri.is_some() && trk.source.spotify_uri() == cur_sp_uri;
-                    push_spotify_track(
-                        &mut rows,
-                        &mut self.pl_row_targets,
-                        trk,
-                        is_cur,
-                        None,
-                        None,
-                        true,
-                        &self.sp_snap.liked_uris,
-                        &filter_low,
-                    );
-                }
-                if rows.is_empty() {
-                    let msg = if !filter_low.is_empty() {
-                        format!("NO RADIO MATCHES FOR \"{}\"", self.list_filter_text.trim())
-                    } else {
-                        self.sp_snap
-                            .busy_message
-                            .clone()
-                            .or_else(|| self.sp_snap.radio_label.clone())
-                            .unwrap_or_else(|| "LOADING SONG RADIO...".to_string())
-                    };
-                    rows.push(ClassicTrackRow {
-                        label: msg,
-                        duration_text: String::new(),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
-                }
+                let track = self.sp_snap.radio_tracks.get(raw_idx)?.clone();
+                Some(PlRowTarget::SpotifyTrack {
+                    track,
+                    playlist_id: None,
+                    context_uri: self.sp_snap.radio_playlist_uri.clone(),
+                    is_radio: true,
+                })
             }
             ClassicPlTab::Dj => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY FOR AI DJ (DJ X)".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                rows.push(ClassicTrackRow {
-                    label: if self.sp_snap.is_dj_active {
-                        "SPOTIFY AI DJ (DJ X) - ACTIVE"
-                    } else {
-                        "START SPOTIFY AI DJ (DJ X)"
-                    }
-                    .to_string(),
-                    duration_text: "PLAY".to_string(),
-                    is_current: self.sp_snap.is_dj_active,
-                });
-                self.pl_row_targets.push(PlRowTarget::StartDj);
-                rows.push(ClassicTrackRow {
-                    label: "SWITCH VIBE / NEXT DJ MIX".to_string(),
-                    duration_text: "NEXT".to_string(),
-                    is_current: false,
-                });
-                self.pl_row_targets.push(PlRowTarget::DjNextVibe);
-                if let Some(ref np) = self.sp_snap.now_playing {
-                    rows.push(ClassicTrackRow {
-                        label: format!("NOW: {} - {}", np.artist, np.title),
-                        duration_text: fmt_mmss(np.duration_secs.round() as u32),
-                        is_current: false,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::InfoOnly);
+                match raw_idx {
+                    0 => Some(PlRowTarget::StartDj),
+                    1 => Some(PlRowTarget::DjNextVibe),
+                    _ => Some(PlRowTarget::InfoOnly),
                 }
             }
             ClassicPlTab::Devices => {
                 if !connected {
-                    rows.push(ClassicTrackRow {
-                        label: "SIGN IN TO SPOTIFY FOR CONNECT DEVICES".to_string(),
-                        duration_text: "CLICK".to_string(),
-                        is_current: true,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SignInSpotify);
-                    return rows;
+                    return (raw_idx == 0).then_some(PlRowTarget::SignInSpotify);
                 }
-                rows.push(ClassicTrackRow {
-                    label: "[REFRESH SPOTIFY CONNECT DEVICES]".to_string(),
-                    duration_text: "SYNC".to_string(),
-                    is_current: false,
-                });
-                self.pl_row_targets.push(PlRowTarget::RefreshDevices);
-                for dev in &self.sp_snap.devices {
-                    if !filter_low.is_empty()
-                        && !dev.name.to_ascii_lowercase().contains(&filter_low)
-                    {
-                        continue;
-                    }
-                    rows.push(ClassicTrackRow {
-                        label: format!(
-                            "{}{}",
-                            if dev.is_active { "* " } else { "" },
-                            dev.name
-                        ),
-                        duration_text: dev.device_type.to_ascii_uppercase(),
-                        is_current: dev.is_active,
-                    });
-                    self.pl_row_targets.push(PlRowTarget::SpotifyDevice {
+                if raw_idx == 0 {
+                    Some(PlRowTarget::RefreshDevices)
+                } else {
+                    let dev = self.sp_snap.devices.get(raw_idx - 1)?;
+                    Some(PlRowTarget::SpotifyDevice {
                         id: dev.id.clone(),
                         name: dev.name.clone(),
-                    });
+                    })
                 }
             }
         }
-        rows
+    }
+
+    /// Locates the currently playing track inside the unfiltered view (called only on track/tab
+    /// changes when `pending_slam_to_current` is armed, never per frame).
+    fn find_current_pl_row(&self) -> Option<usize> {
+        if self.pl_view_cache.is_placeholder || self.pl_view_cache.filtered_indices.is_some() {
+            return None;
+        }
+        let connected = matches!(self.sp_snap.auth, SpotifyAuthState::Connected { .. });
+        let cur_sp_uri = self.sp_snap.now_playing.as_ref().map(|n| n.uri.as_str());
+
+        if self.breadcrumb.is_some() {
+            let cur = cur_sp_uri?;
+            return self
+                .sp_snap
+                .active_tracks
+                .iter()
+                .position(|t| t.source.spotify_uri() == Some(cur));
+        }
+
+        match self.active_tab {
+            ClassicPlTab::Queue => {
+                if self.active_source == ActiveSource::Local && !self.local_tracks.is_empty() {
+                    self.local_index
+                } else if connected && self.sp_snap.now_playing.is_some() {
+                    Some(self.queue_prev_slice().len())
+                } else {
+                    None
+                }
+            }
+            ClassicPlTab::Liked if connected => {
+                let cur = cur_sp_uri?;
+                self.sp_snap
+                    .liked_tracks
+                    .iter()
+                    .position(|t| t.source.spotify_uri() == Some(cur))
+            }
+            ClassicPlTab::Recent if connected => {
+                let cur = cur_sp_uri?;
+                self.sp_snap
+                    .recent_tracks
+                    .iter()
+                    .position(|t| t.source.spotify_uri() == Some(cur))
+            }
+            ClassicPlTab::Radio if connected => {
+                let cur = cur_sp_uri?;
+                self.sp_snap
+                    .radio_tracks
+                    .iter()
+                    .position(|t| t.source.spotify_uri() == Some(cur))
+            }
+            ClassicPlTab::Search if connected => {
+                let cur = cur_sp_uri?;
+                self.sp_snap
+                    .search_results
+                    .iter()
+                    .position(|t| t.source.spotify_uri() == Some(cur))
+            }
+            ClassicPlTab::Playlists if connected => {
+                let ctx = self.sp_snap.context_uri.as_deref()?;
+                self.sp_snap
+                    .playlists
+                    .iter()
+                    .position(|p| ctx.ends_with(&p.id))
+            }
+            _ => None,
+        }
     }
 
     fn rebuild_render_snapshot(
@@ -1620,34 +1952,53 @@ impl AstoriaController {
     ) {
         let asnap = self.audio.snapshot();
         let bus_vis = self.audio.shared_bus().vis_snapshot();
-        let rows = self.build_playlist_rows();
+        self.ensure_pl_view_cache();
 
-        // Clamp selection and slam scroll/selection to newly active track on Shuffle/Next/Prev
+        let (radio_chips, _) = self.build_radio_chip_entries();
+        let has_radio_chips = self.breadcrumb.is_none()
+            && self.active_tab == ClassicPlTab::Radio
+            && !radio_chips.is_empty();
+        if !radio_chips.is_empty() {
+            self.radio_chip_scroll = self
+                .radio_chip_scroll
+                .min(radio_chips.len().saturating_sub(1));
+        } else {
+            self.radio_chip_scroll = 0;
+        }
+
+        let total_rows = self.pl_view_cache.total_rows;
         if let Some(sel) = self.playlist_selected {
-            if sel >= rows.len() {
+            if sel >= total_rows {
                 self.playlist_selected = None;
             }
         }
         let pl_h = dock_opt.map_or(self.settings.pl_height, |d| d.pl_height);
-        let vis_rows = playlist_visible_rows_for(pl_h, true);
-        let max_pl_scroll = rows.len().saturating_sub(vis_rows);
+        let vis_rows = playlist_visible_rows_for_state(pl_h, true, has_radio_chips);
+        let max_pl_scroll = total_rows.saturating_sub(vis_rows);
         if self.playlist_scroll > max_pl_scroll {
             self.playlist_scroll = max_pl_scroll;
         }
-        if self.pending_slam_to_current && self.list_filter_text.trim().is_empty() {
-            let is_placeholder =
-                rows.len() == 1 && matches!(self.pl_row_targets.first(), Some(PlRowTarget::InfoOnly));
-            if let Some(cur_idx) = rows.iter().position(|r| r.is_current) {
-                if !is_placeholder {
+        if self.pending_slam_to_current && self.pl_active_filter_low().is_empty() {
+            if !self.pl_view_cache.is_placeholder {
+                if let Some(cur_idx) = self.find_current_pl_row() {
                     self.playlist_selected = Some(cur_idx);
-                    let target_scroll = cur_idx.saturating_sub(vis_rows / 3).min(max_pl_scroll);
-                    self.playlist_scroll = target_scroll;
+                    self.playlist_scroll =
+                        cur_idx.saturating_sub(vis_rows / 3).min(max_pl_scroll);
                     self.pending_slam_to_current = false;
+                } else {
+                    // Keep slam armed while huge Liked/Playlist lists are still streaming waves.
+                    let still_streaming = (self.breadcrumb.is_some()
+                        && self.sp_snap.active_playlist_loading)
+                        || (self.breadcrumb.is_none()
+                            && self.active_tab == ClassicPlTab::Liked
+                            && self.sp_snap.liked_loading);
+                    if !still_streaming && total_rows > 0 {
+                        self.pending_slam_to_current = false;
+                    }
                 }
-            } else if !rows.is_empty() && !is_placeholder {
-                self.pending_slam_to_current = false;
             }
         }
+        let window_rows = self.build_pl_window_rows(self.playlist_scroll, vis_rows);
 
         let (
             play_state,
@@ -1841,17 +2192,46 @@ impl AstoriaController {
         rs.eq_preamp_db = self.settings.eq_preamp_db;
         rs.eq_bands_db = self.settings.eq_bands_db;
         rs.vis_mode = self.vis_mode;
-        rs.playlist_rows = rows;
+        rs.playlist_rows = window_rows;
+        rs.playlist_total_rows = total_rows;
+        rs.playlist_window_start = self.playlist_scroll;
+        rs.playlist_total_secs = Some(self.pl_view_cache.total_secs);
         rs.playlist_scroll = self.playlist_scroll;
         rs.playlist_selected = self.playlist_selected;
         rs.pl_nav_enabled = true;
         rs.pl_has_radio = self.has_radio_tab();
         rs.pl_active_tab = self.active_tab;
         rs.pl_breadcrumb = self.breadcrumb.clone();
+        rs.pl_radio_chips = radio_chips;
+        rs.pl_radio_chip_scroll = self.radio_chip_scroll;
         let active_flash = self
             .status_flash
             .as_ref()
-            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()));
+            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()))
+            .or_else(|| {
+                if self.breadcrumb.is_some()
+                    && self.sp_snap.active_playlist_loading
+                    && self.sp_snap.active_playlist_total_count > self.sp_snap.active_tracks.len()
+                {
+                    Some(format!(
+                        "LOADING: {} / {} TRACKS...",
+                        self.sp_snap.active_tracks.len(),
+                        self.sp_snap.active_playlist_total_count
+                    ))
+                } else if self.breadcrumb.is_none()
+                    && self.active_tab == ClassicPlTab::Liked
+                    && self.sp_snap.liked_loading
+                    && self.sp_snap.liked_total_count > self.sp_snap.liked_tracks.len()
+                {
+                    Some(format!(
+                        "LIKED: {} / {} LOADING...",
+                        self.sp_snap.liked_tracks.len(),
+                        self.sp_snap.liked_total_count
+                    ))
+                } else {
+                    None
+                }
+            });
         let now_playing_liked = self
             .sp_snap
             .now_playing
@@ -2501,7 +2881,47 @@ impl AstoriaController {
             return false;
         }
         if id == "sp:tab_devices" {
-            self.select_pl_tab(ClassicPlTab::Devices);
+            self.spotify.load_devices();
+            let anchor = self
+                .popup_anchor
+                .or_else(|| Some(Self::anchor_point(ctx.last_click_screen_pos())));
+            self.open_popup(ActivePopup::DevicesMenu, anchor, ctx);
+            return false;
+        }
+        if id == "dev:refresh" {
+            self.spotify.load_devices();
+            self.flash("REFRESHING CONNECT DEVICES...");
+            ctx.request_popup_repaint();
+            return false;
+        }
+        if let Some(dev_id) = id.strip_prefix("dev:pick:") {
+            let dev_name = self
+                .sp_snap
+                .devices
+                .iter()
+                .find(|d| d.id == dev_id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "CONNECT DEVICE".to_string());
+            self.active_source = ActiveSource::Spotify;
+            self.spotify.transfer_playback(dev_id.to_string());
+            self.flash(format!("TRANSFERRING TO {dev_name}"));
+            self.close_popup(ctx);
+            return false;
+        }
+        if id == "rad:reset" {
+            self.spotify
+                .apply_radio_signal("session-control-reset".to_string());
+            self.flash("RADIO: RESETTING...");
+            self.close_popup(ctx);
+            return false;
+        }
+        if let Some(idx_str) = id.strip_prefix("rad:sig:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(chip) = self.sp_snap.radio_chips.get(idx).cloned() {
+                    self.spotify.apply_radio_signal(chip.signal_id);
+                    self.flash(format!("RADIO: {}...", chip.label.to_ascii_uppercase()));
+                }
+            }
             self.close_popup(ctx);
             return false;
         }
@@ -2775,6 +3195,7 @@ impl AstoriaController {
                 if let Some(idx) = self.local_index {
                     if idx < self.local_tracks.len() {
                         self.local_tracks.remove(idx);
+                        self.local_rev = self.local_rev.wrapping_add(1);
                         if self.local_tracks.is_empty() {
                             self.local_index = None;
                         } else {
@@ -2788,6 +3209,7 @@ impl AstoriaController {
             "pl:clear_local" => {
                 self.local_tracks.clear();
                 self.local_index = None;
+                self.local_rev = self.local_rev.wrapping_add(1);
                 self.close_popup(ctx);
                 return false;
             }
@@ -2797,6 +3219,7 @@ impl AstoriaController {
                         .to_ascii_lowercase()
                         .cmp(&b.title.to_ascii_lowercase())
                 });
+                self.local_rev = self.local_rev.wrapping_add(1);
                 self.close_popup(ctx);
                 return false;
             }
@@ -2838,8 +3261,11 @@ impl AstoriaController {
                 return false;
             }
             "pl:tab:devices" => {
-                self.select_pl_tab(ClassicPlTab::Devices);
-                self.close_popup(ctx);
+                self.spotify.load_devices();
+                let anchor = self
+                    .popup_anchor
+                    .or_else(|| Some(Self::anchor_point(ctx.last_click_screen_pos())));
+                self.open_popup(ActivePopup::DevicesMenu, anchor, ctx);
                 return false;
             }
             _ => {}
@@ -3297,7 +3723,7 @@ impl NativeAppController for AstoriaController {
             EngineAction::PlaylistRowClick(idx) => {
                 // Single-click selects track rows (Winamp & Spotify Desktop parity);
                 // double-click (or Enter) plays the track. Playlists & action rows activate directly.
-                if let Some(target) = self.pl_row_targets.get(idx).cloned() {
+                if let Some(target) = self.resolve_pl_row_target(idx) {
                     match target {
                         PlRowTarget::SpotifyTrack { .. } | PlRowTarget::LocalTrack(_) => {
                             self.playlist_selected = Some(idx);
@@ -3312,7 +3738,7 @@ impl NativeAppController for AstoriaController {
             }
             EngineAction::PlaylistRowRightClick { index, screen_pos } => {
                 self.playlist_selected = Some(index);
-                if let Some(target) = self.pl_row_targets.get(index).cloned() {
+                if let Some(target) = self.resolve_pl_row_target(index) {
                     match target {
                         PlRowTarget::SpotifyTrack {
                             track, playlist_id, ..
@@ -3362,10 +3788,43 @@ impl NativeAppController for AstoriaController {
                 }
             }
             EngineAction::PlaylistScroll(delta) => {
-                let vis = playlist_visible_rows_for(ctx.dock_layout().pl_height, true);
-                let max_sc = self.pl_row_targets.len().saturating_sub(vis);
-                let cur = self.playlist_scroll as i32;
-                self.playlist_scroll = (cur + delta).clamp(0, max_sc as i32) as usize;
+                self.ensure_pl_view_cache();
+                let vis = playlist_visible_rows_for_state(
+                    ctx.dock_layout().pl_height,
+                    true,
+                    self.has_visible_radio_chips(),
+                );
+                let max_sc = self.pl_view_cache.total_rows.saturating_sub(vis);
+                let cur = self.playlist_scroll as i64;
+                self.playlist_scroll = (cur + delta as i64).clamp(0, max_sc as i64) as usize;
+            }
+            EngineAction::PlaylistScrollToRatio(ratio) => {
+                self.ensure_pl_view_cache();
+                let vis = playlist_visible_rows_for_state(
+                    ctx.dock_layout().pl_height,
+                    true,
+                    self.has_visible_radio_chips(),
+                );
+                let max_sc = self.pl_view_cache.total_rows.saturating_sub(vis);
+                self.playlist_scroll =
+                    ((ratio.clamp(0.0, 1.0) as f64 * max_sc as f64).round() as usize).min(max_sc);
+            }
+            EngineAction::PlRadioChipClick(idx) => {
+                let (chips, signals) = self.build_radio_chip_entries();
+                if let (Some(chip), Some(sig_id)) = (chips.get(idx), signals.get(idx)) {
+                    self.spotify.apply_radio_signal(sig_id.clone());
+                    if sig_id == "session-control-reset" || chip.selected {
+                        self.flash("RADIO: RESETTING...");
+                    } else {
+                        self.flash(format!("RADIO: {}...", chip.label.to_ascii_uppercase()));
+                    }
+                }
+            }
+            EngineAction::PlRadioChipScroll(delta) => {
+                let (chips, _) = self.build_radio_chip_entries();
+                let max_sc = chips.len().saturating_sub(1) as i32;
+                let cur = self.radio_chip_scroll as i32;
+                self.radio_chip_scroll = (cur + delta).clamp(0, max_sc) as usize;
             }
             EngineAction::PlTabSelected(tab) => self.select_pl_tab(tab),
             EngineAction::PlBreadcrumbBack => {
@@ -3450,9 +3909,8 @@ impl NativeAppController for AstoriaController {
                 } else {
                     // Enter in live list filter unfocuses and highlights the top match
                     self.search_focused = false;
-                    if !self.pl_row_targets.is_empty()
-                        && !matches!(self.pl_row_targets.first(), Some(PlRowTarget::InfoOnly))
-                    {
+                    self.ensure_pl_view_cache();
+                    if self.pl_view_cache.total_rows > 0 && !self.pl_view_cache.is_placeholder {
                         self.playlist_selected = Some(0);
                     }
                 }
@@ -3779,6 +4237,40 @@ impl NativeAppController for AstoriaController {
                         }
                         KeyCode::Up => self.cmd_set_volume(self.settings.volume + 0.05),
                         KeyCode::Down => self.cmd_set_volume(self.settings.volume - 0.05),
+                        KeyCode::PageDown => {
+                            self.ensure_pl_view_cache();
+                            let vis = playlist_visible_rows_for_state(
+                                ctx.dock_layout().pl_height,
+                                true,
+                                self.has_visible_radio_chips(),
+                            );
+                            let max_sc = self.pl_view_cache.total_rows.saturating_sub(vis);
+                            let step = vis.saturating_sub(1).max(1);
+                            self.playlist_scroll =
+                                self.playlist_scroll.saturating_add(step).min(max_sc);
+                        }
+                        KeyCode::PageUp => {
+                            let vis = playlist_visible_rows_for_state(
+                                ctx.dock_layout().pl_height,
+                                true,
+                                self.has_visible_radio_chips(),
+                            );
+                            let step = vis.saturating_sub(1).max(1);
+                            self.playlist_scroll = self.playlist_scroll.saturating_sub(step);
+                        }
+                        KeyCode::Home => {
+                            self.playlist_scroll = 0;
+                        }
+                        KeyCode::End => {
+                            self.ensure_pl_view_cache();
+                            let vis = playlist_visible_rows_for_state(
+                                ctx.dock_layout().pl_height,
+                                true,
+                                self.has_visible_radio_chips(),
+                            );
+                            self.playlist_scroll =
+                                self.pl_view_cache.total_rows.saturating_sub(vis);
+                        }
                         _ => {}
                     }
                 }
@@ -4285,6 +4777,36 @@ mod tests {
 
         let lyr = build_popup_spec(&ActivePopup::LyricsMenu, &mctx);
         assert!(lyr.borderless_menu && lyr.transient);
+
+        let devices_menu = build_popup_spec(&ActivePopup::DevicesMenu, &mctx);
+        assert!(devices_menu.borderless_menu && devices_menu.transient);
+
+        let mut sp_radio = SpotifySnapshot::default();
+        sp_radio.radio_has_reset = true;
+        sp_radio.radio_chips = vec![
+            astoria_spotify::SpotifyRadioChip {
+                signal_id: "session_control_display$x$unpersonalized_fresh".to_string(),
+                label: "Make it non-personalized".to_string(),
+                selected: false,
+            },
+            astoria_spotify::SpotifyRadioChip {
+                signal_id: "session_control_display$x$more_discovery".to_string(),
+                label: "More discovery tracks".to_string(),
+                selected: true,
+            },
+        ];
+        let mut radio_ctx = test_menu_ctx(&settings, &dock, &sp_radio, &update_state);
+        radio_ctx.active_tab = ClassicPlTab::Radio;
+        radio_ctx.has_radio = true;
+        let radio_menu = build_popup_spec(&ActivePopup::PlEmptyMenu, &radio_ctx);
+        assert!(radio_menu.items.iter().any(|it| matches!(
+            it,
+            astoria_engine::DialogItem::MenuRow { id, .. } if id == "rad:sig:0"
+        )));
+        assert!(radio_menu.items.iter().any(|it| matches!(
+            it,
+            astoria_engine::DialogItem::MenuRow { id, .. } if id == "rad:reset"
+        )));
 
         let mut opt_state = OptionsWindowState::default();
         for tab in [

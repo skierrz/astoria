@@ -120,6 +120,7 @@ pub enum ActivePopup {
     PlSelMenu,
     PlMiscMenu,
     PlListOptsMenu,
+    DevicesMenu,
 }
 
 pub struct MenuBuildContext<'a> {
@@ -670,6 +671,7 @@ pub fn build_popup_spec(popup: &ActivePopup, ctx: &MenuBuildContext<'_>) -> Dial
         ActivePopup::PlSelMenu => build_pl_sel_menu(ctx),
         ActivePopup::PlMiscMenu => build_pl_misc_menu(ctx),
         ActivePopup::PlListOptsMenu => build_pl_list_opts_menu(ctx),
+        ActivePopup::DevicesMenu => build_devices_menu(ctx),
     }
 }
 
@@ -824,7 +826,7 @@ fn build_main_menu(sub: &MainSubmenu, ctx: &MenuBuildContext<'_>) -> DialogSpec 
                     });
                     items.push(DialogItem::Divider);
                     items.push(row("sp:soloist_setup", "Soloist Lossless Setup...", "", false));
-                    items.push(row("sp:tab_devices", "Connect Devices", "", false));
+                    items.push(row("sp:tab_devices", "Connect Devices...", ">", false));
                     items.push(row("sp:start_dj", "Start Spotify AI DJ", "", ctx.spotify.is_dj_active));
                     items.push(row("sp:dj_next_vibe", "Switch AI DJ Vibe", "", false));
                     items.push(row(
@@ -1351,7 +1353,28 @@ fn build_playlist_item_menu(name: &str) -> DialogSpec {
 }
 
 fn build_pl_empty_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
-    DialogSpec::context_menu(188).with_items(vec![
+    let mut items = Vec::new();
+    if ctx.active_tab == ClassicPlTab::Radio && !ctx.spotify.radio_chips.is_empty() {
+        items.push(DialogItem::Label {
+            text: "RADIO STEERING".to_string(),
+            muted: false,
+            accent: true,
+        });
+        let any_selected = ctx.spotify.radio_chips.iter().any(|c| c.selected);
+        for (idx, chip) in ctx.spotify.radio_chips.iter().enumerate() {
+            items.push(row(
+                &format!("rad:sig:{idx}"),
+                check_label(chip.selected, &truncate_line(&chip.label, 30)),
+                "",
+                chip.selected,
+            ));
+        }
+        if any_selected && ctx.spotify.radio_has_reset {
+            items.push(row("rad:reset", "Reset Radio Steering", "", false));
+        }
+        items.push(DialogItem::Divider);
+    }
+    items.extend([
         row("pl:tab:search", "Search Spotify Catalog...", "Ctrl+K", false),
         row("pl:focus_filter", "Filter Current List...", "Ctrl+F", false),
         row("sp:refresh_all", "Refresh Spotify Library", "", false),
@@ -1368,7 +1391,8 @@ fn build_pl_empty_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
         ),
         row("win:toggle_options", "Preferences...", "Ctrl+P", false),
         row("win:toggle_pl", "Close Playlist", "Alt+E", false),
-    ])
+    ]);
+    DialogSpec::context_menu(210).with_items(items)
 }
 
 fn build_lyrics_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
@@ -1529,7 +1553,7 @@ fn build_pl_misc_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
             "Alt+L",
             false,
         ),
-        row("sp:tab_devices", "Connect Devices", "", ctx.active_tab == ClassicPlTab::Devices),
+        row("sp:tab_devices", "Connect Devices...", ">", false),
     ];
     if ctx.has_now_playing_spotify {
         items.push(row("sp:copy_now_link", "Copy Now Playing Link", "", false));
@@ -1568,6 +1592,39 @@ fn build_pl_list_opts_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
         DialogItem::Divider,
         row("sub:root", "Full Astoria Menu", ">", false),
     ])
+}
+
+fn build_devices_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
+    let mut items = vec![
+        DialogItem::Label {
+            text: "SPOTIFY CONNECT DEVICES".to_string(),
+            muted: false,
+            accent: true,
+        },
+        DialogItem::Divider,
+    ];
+    if !matches!(ctx.spotify.auth, SpotifyAuthState::Connected { .. }) {
+        items.push(accent_row("sp:sign_in", "Sign In to Spotify...", ""));
+    } else if ctx.spotify.devices.is_empty() {
+        items.push(DialogItem::Label {
+            text: "No active Connect devices found.".to_string(),
+            muted: true,
+            accent: false,
+        });
+    } else {
+        for dev in &ctx.spotify.devices {
+            items.push(row(
+                &format!("dev:pick:{}", dev.id),
+                check_label(dev.is_active, &truncate_line(&dev.name, 22)),
+                dev.device_type.to_ascii_uppercase(),
+                dev.is_active,
+            ));
+        }
+    }
+    items.push(DialogItem::Divider);
+    items.push(row("dev:refresh", "Refresh Devices", "", false));
+    items.push(row("win:open_options:spotify", "Soloist Lossless Setup...", "", false));
+    DialogSpec::context_menu(214).with_items(items)
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
