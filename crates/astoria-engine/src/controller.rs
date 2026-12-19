@@ -743,11 +743,13 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             always_on_top: false,
             controller,
             render_state,
-            main_surf: BgraSurface::new(WINAMP_WIDTH, MAIN_HEIGHT),
-            eq_surf: BgraSurface::new(WINAMP_WIDTH, EQ_HEIGHT),
-            pl_surf: BgraSurface::new(pl_w, pl_h),
-            lyrics_surf: BgraSurface::new(lyr_w, lyr_h),
-            options_surf: BgraSurface::new(opt_w, opt_h),
+            // Allocate 1x software surfaces lazily on first visible paint so hidden windows
+            // (EQ, Playlist, Lyrics, Options, Popup) retain 0 bytes of pixel RAM.
+            main_surf: BgraSurface::new(0, 0),
+            eq_surf: BgraSurface::new(0, 0),
+            pl_surf: BgraSurface::new(0, 0),
+            lyrics_surf: BgraSurface::new(0, 0),
+            options_surf: BgraSurface::new(0, 0),
             options_spec: None,
             options_layout: None,
             options_hovered_id: None,
@@ -802,6 +804,18 @@ impl<C: NativeAppController> NativeAppDriver<C> {
 
     pub fn active_popup_rect(&self) -> Option<ScreenRect> {
         self.popup_rect
+    }
+
+    /// Returns the heap pixel-buffer capacity in bytes currently allocated for dock window `id`
+    /// (`0` while hidden/released).
+    pub fn surface_allocated_bytes(&self, id: DockWindowId) -> usize {
+        self.surface(id).pixels.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// Returns the heap pixel-buffer capacity in bytes currently allocated for the Popup window
+    /// (`0` while closed).
+    pub fn popup_surface_allocated_bytes(&self) -> usize {
+        self.popup_surf.pixels.capacity() * std::mem::size_of::<u32>()
     }
 
     /// Realizes all five native windows, invokes `controller.on_ready`, and paints the initial frame.
@@ -1183,6 +1197,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         if let Some(layout) = ops.new_dock_layout {
             self.dock = layout;
             self.dock.ensure_on_screen(&self.monitors_cache);
+            self.release_hidden_surfaces();
             self.sync_all_window_bounds(host)?;
             self.apply_all_regions(host)?;
             force_repaint = [true; DockWindowId::COUNT];
@@ -1328,12 +1343,118 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         mut force_repaint: [bool; DockWindowId::COUNT],
         force_popup: bool,
     ) -> Result<(), HostError> {
+        // Zero-allocation fast path for 60fps vis-only ticks: borrow `&EngineRenderSnapshot`
+        // directly and compare against cached visual keys without cloning `EngineRenderSnapshot`
+        // or rebuilding `Vec<PlRowKey>` / `LyricsVisualKey` / `OptionsVisualKey`.
+        {
+            let any_force = force_popup || force_repaint.iter().any(|&f| f);
+            let snap_ref = self.controller.snapshot();
+            if !any_force && !snap_ref.dock_dirty_sync {
+                let win_active = self.render_state.window_active;
+                let pressed = self.render_state.pressed;
+                let title_ok = snap_ref.window_title.is_empty()
+                    || snap_ref.window_title == self.last_window_title;
+                let liked_ok =
+                    snap_ref.render_state.now_playing_liked == self.render_state.now_playing_liked;
+                let popup_ok = match (&snap_ref.active_popup, &self.popup_layout) {
+                    (None, None) => true,
+                    (Some(spec), Some(layout)) => {
+                        layout.spec() == spec && self.popup_last_anchor == snap_ref.popup_anchor
+                    }
+                    _ => false,
+                };
+                let main_ok = if self.dock.main.visible {
+                    self.last_main_key.as_ref().is_some_and(|k| {
+                        main_visual_key_matches(
+                            k,
+                            &snap_ref.render_state,
+                            win_active,
+                            self.always_on_top,
+                            pressed,
+                            &self.dock,
+                        )
+                    })
+                } else {
+                    self.main_surf.pixels.capacity() == 0 && self.last_main_key.is_none()
+                };
+                let eq_ok = if self.dock.eq.visible {
+                    self.last_eq_key.as_ref().is_some_and(|k| {
+                        eq_visual_key_matches(
+                            k,
+                            &snap_ref.render_state,
+                            win_active,
+                            pressed,
+                            &self.dock,
+                        )
+                    })
+                } else {
+                    self.eq_surf.pixels.capacity() == 0 && self.last_eq_key.is_none()
+                };
+                let pl_ok = if self.dock.playlist.visible {
+                    self.last_pl_key.as_ref().is_some_and(|k| {
+                        pl_visual_key_matches(
+                            k,
+                            &snap_ref.render_state,
+                            win_active,
+                            pressed,
+                            &self.dock,
+                        )
+                    })
+                } else {
+                    self.pl_surf.pixels.capacity() == 0 && self.last_pl_key.is_none()
+                };
+                let lyr_ok = if self.dock.lyrics.visible {
+                    self.last_lyrics_key.as_ref().is_some_and(|k| {
+                        lyrics_visual_key_matches(
+                            k,
+                            &snap_ref.render_state,
+                            win_active,
+                            pressed,
+                            &self.dock,
+                        )
+                    })
+                } else {
+                    self.lyrics_surf.pixels.capacity() == 0 && self.last_lyrics_key.is_none()
+                };
+                let opt_ok = if self.dock.options.visible {
+                    self.last_options_key.as_ref().is_some_and(|k| {
+                        options_visual_key_matches(
+                            k,
+                            win_active,
+                            pressed,
+                            &self.dock,
+                            &snap_ref.options_content,
+                        )
+                    })
+                } else {
+                    self.options_surf.pixels.capacity() == 0 && self.last_options_key.is_none()
+                };
+
+                if title_ok
+                    && liked_ok
+                    && popup_ok
+                    && main_ok
+                    && eq_ok
+                    && pl_ok
+                    && lyr_ok
+                    && opt_ok
+                {
+                    self.render_state.spectrum_bars = snap_ref.spectrum_bars;
+                    self.render_state.spectrum_peaks = snap_ref.spectrum_peaks;
+                    self.render_state.oscilloscope = snap_ref.oscilloscope;
+                    self.is_playing = snap_ref.is_playing;
+                    return Ok(());
+                }
+            }
+        }
+
         let snap = self.controller.snapshot().clone();
 
         if snap.dock_dirty_sync {
             if let Some(new_dock) = snap.sync_dock_layout {
                 self.dock = new_dock;
                 self.dock.ensure_on_screen(&self.monitors_cache);
+                self.release_hidden_surfaces();
                 self.sync_all_window_bounds(host)?;
                 self.apply_all_regions(host)?;
                 force_repaint = [true; DockWindowId::COUNT];
@@ -1375,47 +1496,112 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.render_state.spectrum_peaks = snap.spectrum_peaks;
         self.render_state.oscilloscope = snap.oscilloscope;
         self.is_playing = snap.is_playing;
-        self.options_spec = snap.options_content.clone();
+        self.options_spec = if self.dock.options.visible {
+            snap.options_content
+        } else {
+            None
+        };
 
         if !snap.window_title.is_empty() && snap.window_title != self.last_window_title {
-            self.last_window_title = snap.window_title.clone();
+            self.last_window_title = snap.window_title;
             let _ = host.set_window_title(DockWindowId::Main, &self.last_window_title);
         }
 
-        let main_key = main_visual_key(&self.render_state);
-        if force_repaint[DockWindowId::Main.index()] || self.last_main_key.as_ref() != Some(&main_key)
-        {
-            self.last_main_key = Some(main_key);
-            self.repaint_window(host, DockWindowId::Main)?;
+        if self.dock.main.visible {
+            let needs_repaint = force_repaint[DockWindowId::Main.index()]
+                || !self.last_main_key.as_ref().is_some_and(|k| {
+                    main_visual_key_matches(
+                        k,
+                        &self.render_state,
+                        self.render_state.window_active,
+                        self.always_on_top,
+                        self.render_state.pressed,
+                        &self.dock,
+                    )
+                });
+            if needs_repaint {
+                self.last_main_key = Some(main_visual_key(&self.render_state));
+                self.repaint_window(host, DockWindowId::Main)?;
+            }
+        } else {
+            self.release_window_surface(DockWindowId::Main);
         }
 
-        let eq_key = eq_visual_key(&self.render_state);
-        if force_repaint[DockWindowId::Eq.index()] || self.last_eq_key.as_ref() != Some(&eq_key) {
-            self.last_eq_key = Some(eq_key);
-            self.repaint_window(host, DockWindowId::Eq)?;
+        if self.dock.eq.visible {
+            let needs_repaint = force_repaint[DockWindowId::Eq.index()]
+                || !self.last_eq_key.as_ref().is_some_and(|k| {
+                    eq_visual_key_matches(
+                        k,
+                        &self.render_state,
+                        self.render_state.window_active,
+                        self.render_state.pressed,
+                        &self.dock,
+                    )
+                });
+            if needs_repaint {
+                self.last_eq_key = Some(eq_visual_key(&self.render_state));
+                self.repaint_window(host, DockWindowId::Eq)?;
+            }
+        } else {
+            self.release_window_surface(DockWindowId::Eq);
         }
 
-        let pl_key = pl_visual_key(&self.render_state);
-        if force_repaint[DockWindowId::Playlist.index()] || self.last_pl_key.as_ref() != Some(&pl_key)
-        {
-            self.last_pl_key = Some(pl_key);
-            self.repaint_window(host, DockWindowId::Playlist)?;
+        if self.dock.playlist.visible {
+            let needs_repaint = force_repaint[DockWindowId::Playlist.index()]
+                || !self.last_pl_key.as_ref().is_some_and(|k| {
+                    pl_visual_key_matches(
+                        k,
+                        &self.render_state,
+                        self.render_state.window_active,
+                        self.render_state.pressed,
+                        &self.dock,
+                    )
+                });
+            if needs_repaint {
+                self.last_pl_key = Some(pl_visual_key(&self.render_state));
+                self.repaint_window(host, DockWindowId::Playlist)?;
+            }
+        } else {
+            self.release_window_surface(DockWindowId::Playlist);
         }
 
-        let lyr_key = lyrics_visual_key(&self.render_state);
-        if force_repaint[DockWindowId::Lyrics.index()]
-            || self.last_lyrics_key.as_ref() != Some(&lyr_key)
-        {
-            self.last_lyrics_key = Some(lyr_key);
-            self.repaint_window(host, DockWindowId::Lyrics)?;
+        if self.dock.lyrics.visible {
+            let needs_repaint = force_repaint[DockWindowId::Lyrics.index()]
+                || !self.last_lyrics_key.as_ref().is_some_and(|k| {
+                    lyrics_visual_key_matches(
+                        k,
+                        &self.render_state,
+                        self.render_state.window_active,
+                        self.render_state.pressed,
+                        &self.dock,
+                    )
+                });
+            if needs_repaint {
+                self.last_lyrics_key = Some(lyrics_visual_key(&self.render_state));
+                self.repaint_window(host, DockWindowId::Lyrics)?;
+            }
+        } else {
+            self.release_window_surface(DockWindowId::Lyrics);
         }
 
-        let opt_key = options_visual_key(&self.render_state, &self.options_spec);
-        if force_repaint[DockWindowId::Options.index()]
-            || self.last_options_key.as_ref() != Some(&opt_key)
-        {
-            self.last_options_key = Some(opt_key);
-            self.repaint_window(host, DockWindowId::Options)?;
+        if self.dock.options.visible {
+            let needs_repaint = force_repaint[DockWindowId::Options.index()]
+                || !self.last_options_key.as_ref().is_some_and(|k| {
+                    options_visual_key_matches(
+                        k,
+                        self.render_state.window_active,
+                        self.render_state.pressed,
+                        &self.dock,
+                        &self.options_spec,
+                    )
+                });
+            if needs_repaint {
+                self.last_options_key =
+                    Some(options_visual_key(&self.render_state, &self.options_spec));
+                self.repaint_window(host, DockWindowId::Options)?;
+            }
+        } else {
+            self.release_window_surface(DockWindowId::Options);
         }
 
         self.sync_popup(host, snap.active_popup, snap.popup_anchor, force_popup)?;
@@ -1490,6 +1676,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.popup_pressed_id.as_deref(),
             &mut self.popup_surf,
         );
+        shrink_surface_if_oversized(&mut self.popup_surf);
 
         let rect_changed = self.popup_rect != Some(next_rect);
         self.popup_layout = Some(layout);
@@ -1517,6 +1704,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.popup_pressed_id.as_deref(),
             &mut self.popup_surf,
         );
+        shrink_surface_if_oversized(&mut self.popup_surf);
         let _ =
             host.present_popup_dirty(&self.popup_surf, self.popup_surf.bounds(), self.scale_quality);
     }
@@ -2902,7 +3090,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     self.apply_scale_and_notify(host, DEFAULT_SCALE_PERCENT);
                     return ControlFlow::Continue;
                 }
-                KeyCode::Char('d') => {
+                KeyCode::Char('d') if !modifiers.shift => {
                     let target = if self.dock.scale_percent == 200 {
                         100
                     } else {
@@ -3240,8 +3428,10 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         self.render_state.show_eq = visible;
         let _ = self.sync_all_window_bounds(host);
         if visible {
-            let _ = self.apply_region_for(host, DockWindowId::Eq);
             let _ = self.repaint_window(host, DockWindowId::Eq);
+            let _ = self.apply_region_for(host, DockWindowId::Eq);
+        } else {
+            self.release_window_surface(DockWindowId::Eq);
         }
         let _ = self.repaint_window(host, DockWindowId::Main);
     }
@@ -3258,6 +3448,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         let _ = self.sync_all_window_bounds(host);
         if visible {
             let _ = self.repaint_window(host, DockWindowId::Playlist);
+        } else {
+            self.release_window_surface(DockWindowId::Playlist);
         }
         let _ = self.repaint_window(host, DockWindowId::Main);
     }
@@ -3277,6 +3469,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         let _ = self.sync_all_window_bounds(host);
         if visible {
             let _ = self.repaint_window(host, DockWindowId::Lyrics);
+        } else {
+            self.release_window_surface(DockWindowId::Lyrics);
         }
     }
 
@@ -3318,8 +3512,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         if visible {
             let _ = self.repaint_window(host, DockWindowId::Options);
         } else {
-            self.options_hovered_id = None;
-            self.options_pressed_id = None;
+            self.release_window_surface(DockWindowId::Options);
         }
     }
 
@@ -3352,7 +3545,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             self.active_drag.is_none() && self.hover_hit.is_some() && !self.tooltip_visible;
         let ms = if vis_running || waiting_tooltip {
             VIS_TICK_MS
-        } else if self.marquee_needs_scroll() {
+        } else if self.marquee_needs_scroll() || self.is_playing {
             MARQUEE_TICK_MS
         } else {
             u32::MAX
@@ -3600,11 +3793,43 @@ impl<C: NativeAppController> NativeAppDriver<C> {
     fn present_all_existing_surfaces<H: SessionHost>(&mut self, host: &mut H) -> Result<(), HostError> {
         for id in DockWindowId::ALL {
             if self.dock.window(id).visible {
-                let bounds = self.surface(id).bounds();
-                host.present_surface(id, self.surface(id), bounds, self.scale_quality)?;
+                if self.surface(id).width == 0 || self.surface(id).height == 0 {
+                    self.repaint_window(host, id)?;
+                } else {
+                    let bounds = self.surface(id).bounds();
+                    host.present_surface(id, self.surface(id), bounds, self.scale_quality)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn release_window_surface(&mut self, id: DockWindowId) {
+        let surf = self.surface_mut(id);
+        if surf.width > 0 || surf.height > 0 || surf.pixels.capacity() > 0 {
+            *surf = BgraSurface::new(0, 0);
+        }
+        match id {
+            DockWindowId::Main => self.last_main_key = None,
+            DockWindowId::Eq => self.last_eq_key = None,
+            DockWindowId::Playlist => self.last_pl_key = None,
+            DockWindowId::Lyrics => self.last_lyrics_key = None,
+            DockWindowId::Options => {
+                self.last_options_key = None;
+                self.options_layout = None;
+                self.options_spec = None;
+                self.options_hovered_id = None;
+                self.options_pressed_id = None;
+            }
+        }
+    }
+
+    fn release_hidden_surfaces(&mut self) {
+        for id in DockWindowId::ALL {
+            if !self.dock.window(id).visible {
+                self.release_window_surface(id);
+            }
+        }
     }
 
     fn repaint_window<H: SessionHost>(
@@ -3613,13 +3838,14 @@ impl<C: NativeAppController> NativeAppDriver<C> {
         window: DockWindowId,
     ) -> Result<(), HostError> {
         if !self.dock.window(window).visible {
+            self.release_window_surface(window);
             return Ok(());
         }
         let target_h = self.logical_height_for(window);
         match window {
             DockWindowId::Main => {
                 if self.main_surf.width != WINAMP_WIDTH || self.main_surf.height != target_h {
-                    self.main_surf.resize_clear(WINAMP_WIDTH, target_h);
+                    resize_surface_compact(&mut self.main_surf, WINAMP_WIDTH, target_h);
                 }
                 if self.modern_mode {
                     draw_modern_main_window(&mut self.main_surf, &self.render_state);
@@ -3641,7 +3867,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             }
             DockWindowId::Eq => {
                 if self.eq_surf.width != WINAMP_WIDTH || self.eq_surf.height != target_h {
-                    self.eq_surf.resize_clear(WINAMP_WIDTH, target_h);
+                    resize_surface_compact(&mut self.eq_surf, WINAMP_WIDTH, target_h);
                 }
                 if self.modern_mode {
                     draw_modern_eq_window(&mut self.eq_surf, &self.render_state);
@@ -3664,7 +3890,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Playlist => {
                 let target_w = self.logical_width_for(DockWindowId::Playlist);
                 if self.pl_surf.width != target_w || self.pl_surf.height != target_h {
-                    self.pl_surf.resize_clear(target_w, target_h);
+                    resize_surface_compact(&mut self.pl_surf, target_w, target_h);
                 }
                 if self.modern_mode {
                     draw_modern_playlist_window(&mut self.pl_surf, &self.render_state);
@@ -3692,7 +3918,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Lyrics => {
                 let target_w = self.logical_width_for(DockWindowId::Lyrics);
                 if self.lyrics_surf.width != target_w || self.lyrics_surf.height != target_h {
-                    self.lyrics_surf.resize_clear(target_w, target_h);
+                    resize_surface_compact(&mut self.lyrics_surf, target_w, target_h);
                 }
                 let img = self.skin.render_lyrics_window(&self.render_state);
                 WszSkin::blit_rgba_to_bgra(
@@ -3716,7 +3942,7 @@ impl<C: NativeAppController> NativeAppDriver<C> {
             DockWindowId::Options => {
                 let target_w = self.logical_width_for(DockWindowId::Options);
                 if self.options_surf.width != target_w || self.options_surf.height != target_h {
-                    self.options_surf.resize_clear(target_w, target_h);
+                    resize_surface_compact(&mut self.options_surf, target_w, target_h);
                 }
                 let (img, (ix, iy, iw, ih)) = self.skin.render_options_frame(&self.render_state);
                 WszSkin::blit_rgba_to_bgra(
@@ -4047,6 +4273,128 @@ fn compute_popup_screen_rect(
     clamp_rect_to_monitor(desired, mon)
 }
 
+fn main_visual_key_matches(
+    k: &MainVisualKey,
+    s: &ClassicRenderState,
+    window_active: bool,
+    always_on_top: bool,
+    pressed: Option<ClassicHit>,
+    dock: &DockLayout,
+) -> bool {
+    k.play_state == s.play_state
+        && k.elapsed_secs == s.elapsed_secs
+        && k.duration_secs == s.duration_secs
+        && k.time_remaining == s.time_remaining
+        && k.window_active == window_active
+        && k.always_on_top == always_on_top
+        && k.pressed == pressed
+        && k.track_marquee == s.track_marquee
+        && k.bitrate_kbps == s.bitrate_kbps
+        && k.sample_rate_khz == s.sample_rate_khz
+        && k.stereo == s.stereo
+        && k.volume_q == (s.volume * 1000.0).round() as i32
+        && k.balance_q == (s.balance * 1000.0).round() as i32
+        && k.shuffle == s.shuffle
+        && k.repeat == s.repeat
+        && k.show_eq == dock.eq.visible
+        && k.show_pl == dock.playlist.visible
+        && k.shade_mode == dock.main.shaded
+        && k.vis_mode == s.vis_mode
+}
+
+fn eq_visual_key_matches(
+    k: &EqVisualKey,
+    s: &ClassicRenderState,
+    window_active: bool,
+    pressed: Option<ClassicHit>,
+    dock: &DockLayout,
+) -> bool {
+    k.window_active == window_active
+        && k.pressed == pressed
+        && k.eq_shaded == dock.eq.shaded
+        && k.eq_enabled == s.eq_enabled
+        && k.eq_auto == s.eq_auto
+        && k.eq_preamp_q == (s.eq_preamp_db * 100.0).round() as i32
+        && k.eq_bands_q
+            .iter()
+            .zip(s.eq_bands_db.iter())
+            .all(|(&kb, &rb)| kb == (rb * 100.0).round() as i32)
+}
+
+fn pl_visual_key_matches(
+    k: &PlVisualKey,
+    s: &ClassicRenderState,
+    window_active: bool,
+    pressed: Option<ClassicHit>,
+    dock: &DockLayout,
+) -> bool {
+    k.window_active == window_active
+        && k.pressed == pressed
+        && k.pl_width == dock.pl_width
+        && k.pl_height == dock.pl_height
+        && k.pl_shaded == dock.playlist.shaded
+        && k.elapsed_secs == s.elapsed_secs
+        && k.duration_secs == s.duration_secs
+        && k.time_remaining == s.time_remaining
+        && k.playlist_scroll == s.playlist_scroll
+        && k.playlist_total_rows == s.playlist_total_rows
+        && k.playlist_window_start == s.playlist_window_start
+        && k.playlist_total_secs == s.playlist_total_secs
+        && k.playlist_selected == s.playlist_selected
+        && k.pl_nav_enabled == s.pl_nav_enabled
+        && k.pl_has_radio == s.pl_has_radio
+        && k.pl_active_tab == s.pl_active_tab
+        && k.pl_breadcrumb == s.pl_breadcrumb
+        && k.pl_radio_chips == s.pl_radio_chips
+        && k.pl_radio_chip_scroll == s.pl_radio_chip_scroll
+        && k.pl_search_text == s.pl_search_text
+        && k.pl_search_focused == s.pl_search_focused
+        && k.pl_status_flash == s.pl_status_flash
+        && k.rows.len() == s.playlist_rows.len()
+        && k.rows
+            .iter()
+            .zip(s.playlist_rows.iter())
+            .all(|(kr, rr)| {
+                kr.label == rr.label
+                    && kr.duration_text == rr.duration_text
+                    && kr.is_current == rr.is_current
+            })
+}
+
+fn lyrics_visual_key_matches(
+    k: &LyricsVisualKey,
+    s: &ClassicRenderState,
+    window_active: bool,
+    pressed: Option<ClassicHit>,
+    dock: &DockLayout,
+) -> bool {
+    k.window_active == window_active
+        && k.pressed == pressed
+        && k.lyrics_width == dock.lyrics_width
+        && k.lyrics_height == dock.lyrics_height
+        && k.lyrics_shaded == dock.lyrics.shaded
+        && k.lyrics_title == s.lyrics_title
+        && k.lyrics_lines == s.lyrics_lines
+        && k.lyrics_active_line == s.lyrics_active_line
+        && k.lyrics_scroll == s.lyrics_scroll
+        && k.lyrics_status == s.lyrics_status
+}
+
+fn options_visual_key_matches(
+    k: &OptionsVisualKey,
+    window_active: bool,
+    pressed: Option<ClassicHit>,
+    dock: &DockLayout,
+    content: &Option<DialogSpec>,
+) -> bool {
+    k.window_active == window_active
+        && k.pressed == pressed
+        && k.options_width == dock.options_width
+        && k.options_height == dock.options_height
+        && k.options_shaded == dock.options.shaded
+        && k.content == *content
+}
+
 fn main_visual_key(s: &ClassicRenderState) -> MainVisualKey {
     MainVisualKey {
         play_state: s.play_state,
@@ -4338,6 +4686,25 @@ fn draw_modern_marquee_in_place(
             .nth(char_off.min(char_count))
             .map_or(title.len(), |(b, _)| b);
         draw_text_5x7_clipped(surf, 111, 26, 264, &title[start_byte..], colors.accent, 1);
+    }
+}
+
+/// Resizes a 1x `BgraSurface` and shrinks its backing `Vec` when resizing down by >20%
+/// (or to zero) so shrunken/shaded windows promptly release excess pixel RAM.
+fn resize_surface_compact(surf: &mut BgraSurface, w: u32, h: u32) {
+    let target_len = (w as usize).saturating_mul(h as usize);
+    let old_cap = surf.pixels.capacity();
+    surf.resize_clear(w, h);
+    if target_len == 0 || old_cap > target_len.saturating_add(target_len / 4) {
+        surf.pixels.shrink_to_fit();
+    }
+}
+
+/// Trims spare pixel capacity if a surface was resized down via an external renderer.
+fn shrink_surface_if_oversized(surf: &mut BgraSurface) {
+    let len = surf.pixels.len();
+    if len == 0 || surf.pixels.capacity() > len.saturating_add(len / 4) {
+        surf.pixels.shrink_to_fit();
     }
 }
 
@@ -5338,5 +5705,274 @@ mod tests {
             .actions
             .iter()
             .any(|a| matches!(a, EngineAction::PlaylistScrollToRatio(r) if *r > 0.0 && *r <= 1.0)));
+    }
+
+    #[test]
+    fn lazy_window_surfaces_release_on_hide_reallocate_on_show_shrink_on_resize_and_pass_ctrl_shift_d()
+    {
+        struct LazyTestApp {
+            snap: EngineRenderSnapshot,
+            actions: Vec<EngineAction>,
+        }
+        impl NativeAppController for LazyTestApp {
+            fn on_ready(&mut self, _main_hwnd: u64, _wake: HostWakeHandle) {}
+            fn on_action(&mut self, action: EngineAction, ctx: &mut EngineContext) -> bool {
+                match &action {
+                    EngineAction::ToggleOptions => {
+                        let next = !ctx.dock_layout().options.visible;
+                        ctx.set_options_visible(next);
+                        if next {
+                            self.snap.options_content = Some(
+                                DialogSpec::new("Options", 260, 120, false).with_items(vec![
+                                    DialogItem::ButtonRow(vec![DialogButton::new("opt:ok", "OK")]),
+                                ]),
+                            );
+                        } else {
+                            self.snap.options_content = None;
+                        }
+                    }
+                    EngineAction::CloseOptions => {
+                        ctx.set_options_visible(false);
+                        self.snap.options_content = None;
+                    }
+                    EngineAction::ToggleLyrics => {
+                        let next = !ctx.dock_layout().lyrics.visible;
+                        ctx.set_lyrics_visible(next);
+                    }
+                    EngineAction::ToggleEq => {
+                        let next = !ctx.dock_layout().eq.visible;
+                        ctx.set_eq_visible(next);
+                    }
+                    EngineAction::TogglePl => {
+                        let next = !ctx.dock_layout().playlist.visible;
+                        ctx.set_pl_visible(next);
+                    }
+                    EngineAction::PlSizeChanged { width, height } => {
+                        ctx.set_pl_size(*width, *height);
+                    }
+                    _ => {}
+                }
+                self.actions.push(action);
+                false
+            }
+            fn poll_tick(&mut self, _dt_ms: u32, _ctx: &mut EngineContext) {}
+            fn snapshot(&mut self) -> &EngineRenderSnapshot {
+                &self.snap
+            }
+        }
+
+        let skin = WszSkin::default_clean_room();
+        let mut dock = DockLayout::default_stacked(80, 80, 100, 232, 1.0);
+        dock.eq.visible = false;
+        dock.playlist.visible = false;
+        dock.lyrics.visible = false;
+        dock.options.visible = false;
+
+        let app = LazyTestApp {
+            snap: EngineRenderSnapshot::default(),
+            actions: Vec::new(),
+        };
+        let mut driver = NativeAppDriver::new(
+            skin,
+            dock,
+            ScaleQuality::Smooth,
+            MoveResizeMode::Ghost,
+            false,
+            app,
+        );
+
+        // 1. Before mount: all 5 dock surfaces and popup surface start at 0 bytes.
+        for id in DockWindowId::ALL {
+            assert_eq!(driver.surface_allocated_bytes(id), 0);
+        }
+        assert_eq!(driver.popup_surface_allocated_bytes(), 0);
+
+        let mut host = MockControllerHost::new();
+        driver.mount(&mut host).expect("mount");
+
+        // 2. After mount: only visible Main allocated; hidden windows remain 0 bytes.
+        assert!(driver.surface_allocated_bytes(DockWindowId::Main) > 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Eq), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Playlist), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Lyrics), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Options), 0);
+
+        // 3. Show Eq, Playlist, Lyrics, Options -> each allocates lazily and paints.
+        driver.dispatch_action(&mut host, EngineAction::ToggleEq);
+        driver.dispatch_action(&mut host, EngineAction::TogglePl);
+        driver.dispatch_action(&mut host, EngineAction::ToggleLyrics);
+        driver.dispatch_action(&mut host, EngineAction::ToggleOptions);
+        for id in DockWindowId::ALL {
+            assert!(
+                driver.surface_allocated_bytes(id) > 0,
+                "expected visible {:?} surface to allocate",
+                id
+            );
+        }
+
+        // 4. Resize Playlist large, then resize down -> pixel Vec capacity shrinks.
+        driver.dispatch_action(
+            &mut host,
+            EngineAction::PlSizeChanged {
+                width: 500,
+                height: 406,
+            },
+        );
+        let big_pl_bytes = driver.surface_allocated_bytes(DockWindowId::Playlist);
+        driver.dispatch_action(
+            &mut host,
+            EngineAction::PlSizeChanged {
+                width: 275,
+                height: 116,
+            },
+        );
+        let small_pl_bytes = driver.surface_allocated_bytes(DockWindowId::Playlist);
+        assert!(
+            small_pl_bytes < big_pl_bytes,
+            "expected resized-down Playlist surface ({small_pl_bytes}) < large ({big_pl_bytes})"
+        );
+
+        // 5. Hide Eq, Playlist, Lyrics, Options -> all 4 immediately drop to 0 bytes.
+        driver.dispatch_action(&mut host, EngineAction::ToggleEq);
+        driver.dispatch_action(&mut host, EngineAction::TogglePl);
+        driver.dispatch_action(&mut host, EngineAction::ToggleLyrics);
+        driver.dispatch_action(&mut host, EngineAction::CloseOptions);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Eq), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Playlist), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Lyrics), 0);
+        assert_eq!(driver.surface_allocated_bytes(DockWindowId::Options), 0);
+        assert!(driver.surface_allocated_bytes(DockWindowId::Main) > 0);
+
+        // 6. Re-show Lyrics & Options -> cleanly re-allocate AND emit fresh presents.
+        host.dock_presents.clear();
+        driver.dispatch_action(&mut host, EngineAction::ToggleLyrics);
+        driver.dispatch_action(&mut host, EngineAction::ToggleOptions);
+        assert!(driver.surface_allocated_bytes(DockWindowId::Lyrics) > 0);
+        assert!(driver.surface_allocated_bytes(DockWindowId::Options) > 0);
+        assert!(host
+            .dock_presents
+            .iter()
+            .any(|(w, _)| *w == DockWindowId::Lyrics));
+        assert!(host
+            .dock_presents
+            .iter()
+            .any(|(w, _)| *w == DockWindowId::Options));
+
+        // 7. Ctrl+Shift+D reaches controller KeyShortcut; plain Ctrl+D toggles 200% DoubleSize.
+        driver.controller.actions.clear();
+        driver.handle_event(
+            &mut host,
+            HostEvent::KeyDown {
+                window: DockWindowId::Main,
+                key: KeyCode::Char('d'),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                    meta: false,
+                },
+            },
+        );
+        assert_eq!(driver.dock.scale_percent, 100);
+        assert!(driver.controller.actions.iter().any(|a| matches!(
+            a,
+            EngineAction::KeyShortcut {
+                key: KeyCode::Char('d'),
+                modifiers
+            } if modifiers.ctrl && modifiers.shift
+        )));
+
+        driver.handle_event(
+            &mut host,
+            HostEvent::KeyDown {
+                window: DockWindowId::Main,
+                key: KeyCode::Char('d'),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                    meta: false,
+                },
+            },
+        );
+        assert_eq!(driver.dock.scale_percent, 200);
+    }
+
+    #[test]
+    fn vis_only_fast_path_skips_full_repaints_and_playing_with_vis_off_keeps_clock_ticking() {
+        struct VisClockApp {
+            snap: EngineRenderSnapshot,
+        }
+        impl NativeAppController for VisClockApp {
+            fn on_ready(&mut self, _main_hwnd: u64, _wake: HostWakeHandle) {}
+            fn on_action(&mut self, _action: EngineAction, _ctx: &mut EngineContext) -> bool {
+                false
+            }
+            fn poll_tick(&mut self, _dt_ms: u32, _ctx: &mut EngineContext) {}
+            fn snapshot(&mut self) -> &EngineRenderSnapshot {
+                &self.snap
+            }
+        }
+
+        let skin = WszSkin::default_clean_room();
+        let dock = DockLayout::default_stacked(80, 80, 100, 232, 1.0);
+        let mut snap = EngineRenderSnapshot::default();
+        snap.is_playing = true;
+        snap.render_state.track_marquee = "SHORT".to_string(); // does not scroll
+        snap.render_state.vis_mode = ClassicVisMode::Off;
+        snap.render_state.elapsed_secs = 12;
+
+        let mut driver = NativeAppDriver::new(
+            skin,
+            dock,
+            ScaleQuality::Smooth,
+            MoveResizeMode::Ghost,
+            false,
+            VisClockApp { snap },
+        );
+        let mut host = MockControllerHost::new();
+        driver.mount(&mut host).expect("mount");
+
+        // 1. Playing with Vis Off and short non-scrolling marquee must tick at MARQUEE_TICK_MS
+        //    so elapsed clock continues advancing rather than sleeping indefinitely.
+        assert_eq!(host.tick_ms, MARQUEE_TICK_MS);
+
+        // Switching to Spectrum while playing switches to 60fps VIS_TICK_MS.
+        driver.controller.snap.render_state.vis_mode = ClassicVisMode::Spectrum;
+        driver.handle_event(&mut host, HostEvent::Tick { dt_ms: 16 });
+        assert_eq!(host.tick_ms, VIS_TICK_MS);
+
+        // 2. Pure vis-only tick updates spectrum arrays in place and presents ONLY the vis rect
+        //    (no full Main/EQ/Playlist repaints).
+        host.dock_presents.clear();
+        driver.controller.snap.spectrum_bars[0] = 0.75;
+        driver.controller.snap.spectrum_peaks[0] = 0.80;
+        driver.controller.snap.oscilloscope[0] = 0.5;
+        driver.handle_event(&mut host, HostEvent::Tick { dt_ms: 16 });
+        assert!((driver.render_state.spectrum_bars[0] - 0.75).abs() < 1e-6);
+        assert_eq!(
+            host.dock_presents,
+            vec![(
+                DockWindowId::Main,
+                DirtyRect::new(VIS_X, VIS_Y, VIS_WIDTH, VIS_HEIGHT)
+            )]
+        );
+
+        // 3. Advancing elapsed_secs exits the fast path and triggers a Main repaint.
+        host.dock_presents.clear();
+        driver.controller.snap.render_state.elapsed_secs = 13;
+        driver.handle_event(&mut host, HostEvent::Tick { dt_ms: 16 });
+        assert!(host
+            .dock_presents
+            .iter()
+            .any(|(w, r)| *w == DockWindowId::Main && r.w == WINAMP_WIDTH && r.h == MAIN_HEIGHT));
+
+        // 4. Stopping playback with Vis Off and short marquee drops cleanly to u32::MAX (0% idle).
+        driver.controller.snap.is_playing = false;
+        driver.controller.snap.render_state.vis_mode = ClassicVisMode::Off;
+        driver.controller.snap.spectrum_bars = [0.0; 19];
+        driver.controller.snap.spectrum_peaks = [0.0; 19];
+        driver.handle_event(&mut host, HostEvent::Tick { dt_ms: 16 });
+        assert_eq!(host.tick_ms, u32::MAX);
     }
 }

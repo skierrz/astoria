@@ -345,6 +345,7 @@ mod imp {
 
             let spawn_res = thread::Builder::new()
                 .name("astoria-vis-loopback".to_string())
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     run_loopback_worker(target_pid, bus_worker, stop_worker);
                 });
@@ -691,7 +692,7 @@ mod imp {
         bus: &SharedAudioBus,
         stop: &StopSignal,
     ) -> Result<(), String> {
-        let mut pcm_scratch: Vec<f32> = Vec::with_capacity(4096);
+        let mut pcm_scratch: Vec<f32> = Vec::new();
         let mut last_audio_at = Instant::now();
         let mut last_decay_at = Instant::now();
         let mut has_live_bars = false;

@@ -138,7 +138,16 @@ impl PleditConfig {
                 }
             }
         }
+        out.font.shrink_to_fit();
         out
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.font.shrink_to_fit();
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.font.capacity()
     }
 }
 
@@ -150,6 +159,23 @@ pub struct RegionPolygonSet {
 impl RegionPolygonSet {
     pub fn is_empty(&self) -> bool {
         self.polygons.is_empty()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        for poly in &mut self.polygons {
+            poly.shrink_to_fit();
+        }
+        self.polygons.shrink_to_fit();
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        let outer = self.polygons.capacity() * std::mem::size_of::<Vec<(i32, i32)>>();
+        let inner: usize = self
+            .polygons
+            .iter()
+            .map(|p| p.capacity() * std::mem::size_of::<(i32, i32)>())
+            .sum();
+        outer + inner
     }
 
     /// Pre-rasterizes polygon containment onto a flat `w * h` lookup mask once at load time.
@@ -233,9 +259,11 @@ impl RegionMasks {
                     cursor += 2;
                 }
                 if poly.len() >= 3 {
+                    poly.shrink_to_fit();
                     polys.push(poly);
                 }
             }
+            polys.shrink_to_fit();
             let set = RegionPolygonSet { polygons: polys };
             match sec {
                 "normal" => masks.normal = set,
@@ -279,6 +307,21 @@ impl RegionMasks {
             }
         }
         flush(&section, &mut num_points, &mut coords, &mut masks);
+        masks.shrink_to_fit();
         masks
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.normal.shrink_to_fit();
+        self.window_shade.shrink_to_fit();
+        self.equalizer.shrink_to_fit();
+        self.equalizer_ws.shrink_to_fit();
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.normal.heap_bytes()
+            + self.window_shade.heap_bytes()
+            + self.equalizer.heap_bytes()
+            + self.equalizer_ws.heap_bytes()
     }
 }

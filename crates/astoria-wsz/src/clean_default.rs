@@ -328,7 +328,7 @@ fn meter_ramp(t: f32) -> [u8; 4] {
     }
 }
 
-fn make_main() -> RgbaImage {
+pub(crate) fn make_main() -> RgbaImage {
     let mut img = RgbaImage::new(275, 116, PANEL_DARK);
     fill_chassis_surface(&mut img, 0, 0, 275, 116);
 
@@ -384,7 +384,7 @@ fn make_main() -> RgbaImage {
     img
 }
 
-fn make_titlebar() -> RgbaImage {
+pub(crate) fn make_titlebar() -> RgbaImage {
     let mut img = RgbaImage::new(344, 87, PANEL_DARK);
 
     // Left-side 9x9 button sprite bank (x=0..27, y=0..36)
@@ -615,7 +615,7 @@ fn draw_transport_icon(img: &mut RgbaImage, kind: usize, cx: i32, cy: i32, press
     plot(&pts);
 }
 
-fn make_cbuttons() -> RgbaImage {
+pub(crate) fn make_cbuttons() -> RgbaImage {
     let mut img = RgbaImage::new(136, 36, PANEL_DARK);
     // Prev, Play, Pause, Stop, Next (height 18, normal y=0, pressed y=18)
     let main_specs: [(i32, i32, usize); 5] = [
@@ -661,7 +661,7 @@ fn draw_repeat_icon(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 4], sh: [u8; 
     img.set_pixel((x + 2 + ox) as u32, (y + 5 + oy) as u32, col);
 }
 
-fn make_shufrep() -> RgbaImage {
+pub(crate) fn make_shufrep() -> RgbaImage {
     let mut img = RgbaImage::new(92, 85, PANEL_DARK);
 
     let draw_shuf_btn = |img: &mut RgbaImage, y: i32, active: bool, pressed: bool| {
@@ -718,7 +718,7 @@ fn make_shufrep() -> RgbaImage {
     img
 }
 
-fn make_volume_or_balance(is_balance: bool) -> RgbaImage {
+pub(crate) fn make_volume_or_balance(is_balance: bool) -> RgbaImage {
     let mut img = RgbaImage::new(68, 433, PANEL_DARK);
     let (x0, w) = if is_balance { (9, 38) } else { (0, 68) };
 
@@ -757,7 +757,7 @@ fn make_volume_or_balance(is_balance: bool) -> RgbaImage {
     img
 }
 
-fn make_posbar() -> RgbaImage {
+pub(crate) fn make_posbar() -> RgbaImage {
     let mut img = RgbaImage::new(307, 10, BG_LCD);
     // Recessed seekbar groove (248x10)
     fill_brushed_metal(&mut img, 0, 0, 248, 10, [18, 22, 28], [10, 13, 18]);
@@ -788,7 +788,7 @@ fn make_posbar() -> RgbaImage {
     img
 }
 
-fn make_monoster() -> RgbaImage {
+pub(crate) fn make_monoster() -> RgbaImage {
     let mut img = RgbaImage::new(58, 24, [37, 42, 53, 255]);
     fill_brushed_metal(&mut img, 0, 0, 58, 12, [42, 47, 58], [34, 39, 49]);
     fill_brushed_metal(&mut img, 0, 12, 58, 12, [42, 47, 58], [34, 39, 49]);
@@ -805,7 +805,7 @@ fn make_monoster() -> RgbaImage {
     img
 }
 
-fn make_playpaus() -> RgbaImage {
+pub(crate) fn make_playpaus() -> RgbaImage {
     let mut img = RgbaImage::new(42, 9, BG_LCD);
     for gx in (0..42).step_by(2) {
         for gy in (0..9).step_by(2) {
@@ -833,7 +833,7 @@ fn make_playpaus() -> RgbaImage {
     img
 }
 
-fn make_numbers() -> RgbaImage {
+pub(crate) fn make_numbers() -> RgbaImage {
     let mut img = RgbaImage::new(108, 13, BG_LCD);
     for d in 0..10u8 {
         draw_seven_seg_digit(&mut img, Some(d), (d as i32) * 9, 0);
@@ -843,7 +843,7 @@ fn make_numbers() -> RgbaImage {
     img
 }
 
-fn make_text_bmp() -> RgbaImage {
+pub(crate) fn make_text_bmp() -> RgbaImage {
     let mut img = RgbaImage::new(155, 18, BG_LCD);
     let row0 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ\"@   ";
     let row1 = "0123456789\u{2026} :()-'!_+\\/[]^&%.=$#";
@@ -865,7 +865,7 @@ fn make_text_bmp() -> RgbaImage {
     img
 }
 
-fn make_eqmain() -> RgbaImage {
+pub(crate) fn make_eqmain() -> RgbaImage {
     let mut img = RgbaImage::new(275, 315, PANEL_DARK);
 
     // 1. Main EQ panel background (0..116)
@@ -1004,7 +1004,7 @@ fn make_eqmain() -> RgbaImage {
     img
 }
 
-fn make_pledit() -> RgbaImage {
+pub(crate) fn make_pledit() -> RgbaImage {
     let mut img = RgbaImage::new(280, 186, PANEL_DARK);
 
     // 1. Top chrome tiles: active at y=0, inactive at y=21 (height 20)

@@ -15,7 +15,7 @@ use symphonia::core::codecs::{
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 pub use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
-use symphonia::core::meta::{MetadataOptions, MetadataRevision};
+use symphonia::core::meta::{Limit, MetadataOptions, MetadataRevision, StandardVisualKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
@@ -98,6 +98,52 @@ fn extract_replaygain_from_revision(rev: &MetadataRevision) -> Option<f32> {
     r128_gain
 }
 
+fn select_cover_from_revision(rev: &MetadataRevision) -> Option<(Vec<u8>, String)> {
+    let visuals = rev.visuals();
+    let chosen = visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover) && !v.data.is_empty())
+        .or_else(|| visuals.iter().find(|v| !v.data.is_empty()))?;
+    Some((chosen.data.to_vec(), chosen.media_type.clone()))
+}
+
+/// Probes `path` for embedded album cover art (preferring `FrontCover`, capped at 2 MiB)
+/// and drops the demuxer immediately so zero cover bytes linger in playback memory.
+pub fn extract_embedded_cover_art(path: &Path) -> Option<(Vec<u8>, String)> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let clean = ext.trim().trim_start_matches('.');
+        if !clean.is_empty() {
+            hint.with_extension(clean);
+        }
+    }
+
+    let meta_opts = MetadataOptions {
+        limit_metadata_bytes: Limit::Maximum(512 * 1024),
+        limit_visual_bytes: Limit::Maximum(2 * 1024 * 1024),
+    };
+    let mut probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &meta_opts)
+        .ok()?;
+
+    if let Some(cover) = probed
+        .metadata
+        .get()
+        .and_then(|m| m.current().and_then(select_cover_from_revision))
+    {
+        return Some(cover);
+    }
+
+    probed
+        .format
+        .metadata()
+        .current()
+        .and_then(select_cover_from_revision)
+}
+
 impl DecodedStream {
     /// Opens and probes a local audio file from disk.
     pub fn open_path(path: &Path) -> Result<Self, String> {
@@ -127,8 +173,12 @@ impl DecodedStream {
             enable_gapless: true,
             ..FormatOptions::default()
         };
+        let meta_opts = MetadataOptions {
+            limit_visual_bytes: Limit::Maximum(0),
+            ..MetadataOptions::default()
+        };
         let mut probed = symphonia::default::get_probe()
-            .format(&hint, mss, &fmt_opts, &MetadataOptions::default())
+            .format(&hint, mss, &fmt_opts, &meta_opts)
             .map_err(|e| format!("probe failed: {e}"))?;
 
         let mut replaygain_track_gain_db = probed
@@ -197,6 +247,17 @@ impl DecodedStream {
     /// Convenience helper to decode an in-memory byte buffer directly via `Cursor<Vec<u8>>`.
     pub fn open_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Self, String> {
         Self::open_reader(Box::new(Cursor::new(bytes)), ext_hint)
+    }
+
+    /// Releases transient PCM decode scratch buffers while keeping stream metadata and position
+    /// intact (re-allocated transparently on the next decoded frame).
+    pub fn release_scratch_buffers(&mut self) {
+        self.sample_buf = None;
+    }
+
+    /// Returns `true` when the internal decoded PCM sample buffer is currently allocated.
+    pub fn has_scratch_buffer(&self) -> bool {
+        self.sample_buf.is_some()
     }
 
     pub fn seek_secs(&mut self, secs: f64) -> Result<(), String> {

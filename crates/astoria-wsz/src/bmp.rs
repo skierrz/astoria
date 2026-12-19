@@ -49,6 +49,17 @@ impl RgbaImage {
         }
     }
 
+    /// Trims any spare heap capacity in the underlying pixel buffer.
+    pub fn shrink_to_fit(&mut self) {
+        self.pixels.shrink_to_fit();
+    }
+
+    /// Returns the heap allocation capacity in bytes backing this RGBA pixel buffer.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.pixels.capacity()
+    }
+
     #[inline]
     pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
         if x < self.width && y < self.height {

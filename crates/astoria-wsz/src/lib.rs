@@ -53,3 +53,73 @@ pub struct WszSkin {
     pub region_mask_eq: Option<Vec<u8>>,
     pub warnings: Vec<String>,
 }
+
+impl WszSkin {
+    /// Trims spare capacity across every owned pixel buffer, region mask, polygon vector,
+    /// warning list, and string in this skin.
+    pub fn shrink_to_fit(&mut self) {
+        self.name.shrink_to_fit();
+        self.main.shrink_to_fit();
+        self.titlebar.shrink_to_fit();
+        self.cbuttons.shrink_to_fit();
+        self.shufrep.shrink_to_fit();
+        self.volume.shrink_to_fit();
+        self.balance.shrink_to_fit();
+        self.posbar.shrink_to_fit();
+        self.monoster.shrink_to_fit();
+        self.playpaus.shrink_to_fit();
+        self.numbers.shrink_to_fit();
+        self.text.shrink_to_fit();
+        self.eqmain.shrink_to_fit();
+        if let Some(ref mut img) = self.eq_ex {
+            img.shrink_to_fit();
+        }
+        self.pledit.shrink_to_fit();
+        if let Some(ref mut img) = self.gen {
+            img.shrink_to_fit();
+        }
+        self.pledit_config.shrink_to_fit();
+        self.regions.shrink_to_fit();
+        if let Some(ref mut mask) = self.region_mask_normal {
+            mask.shrink_to_fit();
+        }
+        if let Some(ref mut mask) = self.region_mask_shade {
+            mask.shrink_to_fit();
+        }
+        if let Some(ref mut mask) = self.region_mask_eq {
+            mask.shrink_to_fit();
+        }
+        for w in &mut self.warnings {
+            w.shrink_to_fit();
+        }
+        self.warnings.shrink_to_fit();
+    }
+
+    /// Returns the total heap allocation capacity in bytes retained by this decoded skin.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let warnings_bytes = self.warnings.capacity() * std::mem::size_of::<String>()
+            + self.warnings.iter().map(String::capacity).sum::<usize>();
+        self.name.capacity()
+            + self.main.heap_bytes()
+            + self.titlebar.heap_bytes()
+            + self.cbuttons.heap_bytes()
+            + self.shufrep.heap_bytes()
+            + self.volume.heap_bytes()
+            + self.balance.heap_bytes()
+            + self.posbar.heap_bytes()
+            + self.monoster.heap_bytes()
+            + self.playpaus.heap_bytes()
+            + self.numbers.heap_bytes()
+            + self.text.heap_bytes()
+            + self.eqmain.heap_bytes()
+            + self.eq_ex.as_ref().map_or(0, RgbaImage::heap_bytes)
+            + self.pledit.heap_bytes()
+            + self.gen.as_ref().map_or(0, RgbaImage::heap_bytes)
+            + self.pledit_config.heap_bytes()
+            + self.regions.heap_bytes()
+            + self.region_mask_normal.as_ref().map_or(0, Vec::capacity)
+            + self.region_mask_shade.as_ref().map_or(0, Vec::capacity)
+            + self.region_mask_eq.as_ref().map_or(0, Vec::capacity)
+            + warnings_bytes
+    }
+}

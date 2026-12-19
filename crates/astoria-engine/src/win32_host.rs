@@ -1751,6 +1751,20 @@ mod imp {
             self.shared().popup_slot.borrow().dib.is_some()
         }
 
+        /// Returns `true` while dock window `win_id` has a live `DIBSection` allocated.
+        pub fn window_dib_allocated(&self, win_id: DockWindowId) -> bool {
+            self.shared().slots[win_id.index()].borrow().dib.is_some()
+        }
+
+        /// Returns the backing `DIBSection` byte size for dock window `win_id` (`0` when hidden/released).
+        pub fn window_dib_bytes(&self, win_id: DockWindowId) -> usize {
+            self.shared().slots[win_id.index()]
+                .borrow()
+                .dib
+                .as_ref()
+                .map_or(0, |d| (d.width as usize).saturating_mul(d.height as usize).saturating_mul(4))
+        }
+
         /// Returns a thread-safe `Send + Sync + Clone` wakeup handle bound to `Main`.
         pub fn wake_handle(&self) -> HostWakeHandle {
             let hwnd = self.shared().slots[DockWindowId::Main.index()].borrow().hwnd;
@@ -2198,6 +2212,15 @@ mod imp {
             if hwnd.is_null() {
                 return Err(HostError::new("window has not been created"));
             }
+            let target_w = slot.width.max(1);
+            let target_h = slot.height.max(1);
+            let need_dib = match slot.dib {
+                Some(ref d) => d.width != target_w || d.height != target_h,
+                None => true,
+            };
+            if need_dib {
+                slot.dib = Some(DibBackbuffer::new(target_w, target_h)?);
+            }
             let dib = slot
                 .dib
                 .as_mut()
@@ -2334,15 +2357,17 @@ mod imp {
                 return Ok(());
             }
 
-            // Phase 1: resize DIB backbuffers and collect Win32 parameters while releasing all
-            // RefCell borrows BEFORE invoking DeferWindowPos/SetWindowPos (which may synchronously
-            // deliver WM_PAINT to wnd_proc).
+            // Phase 1: resize DIB backbuffers for visible windows and collect Win32 parameters
+            // while releasing all RefCell borrows BEFORE invoking DeferWindowPos/SetWindowPos
+            // (which may synchronously deliver WM_PAINT to wnd_proc). Hidden windows immediately
+            // release (or skip allocating) their DIBSection for 0 MB idle GDI memory.
             struct PendingMove {
                 hwnd: HWND,
                 rect: ScreenRect,
                 flags: UINT,
             }
             let mut batch: Vec<PendingMove> = Vec::with_capacity(updates.len());
+            let mut release_after_hide: Vec<DockWindowId> = Vec::new();
 
             for &(id, rect, vis_opt) in updates {
                 let mut slot = self.shared().slots[id.index()].borrow_mut();
@@ -2351,17 +2376,32 @@ mod imp {
                 }
                 let target_w = rect.w.max(1) as u32;
                 let target_h = rect.h.max(1) as u32;
-                if slot.width != target_w || slot.height != target_h || slot.dib.is_none() {
-                    slot.dib = Some(DibBackbuffer::new(target_w, target_h)?);
-                    slot.width = target_w;
-                    slot.height = target_h;
+                let was_visible = slot.visible;
+                let next_visible = vis_opt.unwrap_or(was_visible);
+
+                slot.width = target_w;
+                slot.height = target_h;
+
+                if next_visible {
+                    let need_dib = match slot.dib {
+                        Some(ref d) => d.width != target_w || d.height != target_h,
+                        None => true,
+                    };
+                    if need_dib {
+                        slot.dib = Some(DibBackbuffer::new(target_w, target_h)?);
+                    }
+                } else if !was_visible {
+                    slot.dib = None;
+                } else {
+                    release_after_hide.push(id);
                 }
+
                 let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 if let Some(vis) = vis_opt {
-                    if vis && !slot.visible {
+                    if vis && !was_visible {
                         flags |= SWP_SHOWWINDOW;
                         slot.visible = true;
-                    } else if !vis && slot.visible {
+                    } else if !vis && was_visible {
                         flags |= SWP_HIDEWINDOW;
                         slot.visible = false;
                     }
@@ -2417,6 +2457,14 @@ mod imp {
                             item.flags,
                         );
                     }
+                }
+            }
+
+            // Phase 3: drop DIBSections for newly hidden windows after SWP_HIDEWINDOW completes.
+            for id in release_after_hide {
+                let mut slot = self.shared().slots[id.index()].borrow_mut();
+                if !slot.visible {
+                    slot.dib = None;
                 }
             }
 
@@ -2491,7 +2539,12 @@ mod imp {
 
                 let w = cfg.rect.w.max(1) as u32;
                 let h = cfg.rect.h.max(1) as u32;
-                let dib = DibBackbuffer::new(w, h)?;
+                // Allocate DIBSection lazily: hidden windows keep 0 bytes of GDI memory until shown.
+                let dib = if cfg.visible {
+                    Some(DibBackbuffer::new(w, h)?)
+                } else {
+                    None
+                };
 
                 let main_owner = if cfg.id == DockWindowId::Main {
                     null_mut()
@@ -2580,7 +2633,7 @@ mod imp {
                 {
                     let mut slot = self.shared().slots[idx].borrow_mut();
                     slot.hwnd = hwnd;
-                    slot.dib = Some(dib);
+                    slot.dib = dib;
                     slot.width = w;
                     slot.height = h;
                     slot.visible = cfg.visible;
@@ -2638,6 +2691,13 @@ mod imp {
                 if hwnd.is_null() {
                     return Err(HostError::new("window has not been created"));
                 }
+                let need_dib = match slot.dib {
+                    Some(ref d) => d.width != surface_w || d.height != surface_h,
+                    None => true,
+                };
+                if need_dib {
+                    slot.dib = Some(DibBackbuffer::new(surface_w, surface_h)?);
+                }
                 let dib = slot
                     .dib
                     .as_mut()
@@ -2676,15 +2736,28 @@ mod imp {
                 return Ok(());
             }
 
-            // Scaled trait fallback reusing `self.trait_scratch` capacity.
+            // Scaled trait fallback reusing `self.trait_scratch` capacity (shrinking on resize-down).
             if self.trait_scratch.width != surface_w || self.trait_scratch.height != surface_h {
+                let old_cap = self.trait_scratch.pixels.capacity();
                 self.trait_scratch.resize_clear(surface_w, surface_h);
+                if old_cap > expected.saturating_add(expected / 4) {
+                    self.trait_scratch.pixels.shrink_to_fit();
+                }
             }
             self.trait_scratch.pixels[..expected].copy_from_slice(&pixels[..expected]);
             let mut slot = self.shared().slots[window.index()].borrow_mut();
             let hwnd = slot.hwnd;
             if hwnd.is_null() {
                 return Err(HostError::new("window has not been created"));
+            }
+            let target_w = slot.width.max(1);
+            let target_h = slot.height.max(1);
+            let need_dib = match slot.dib {
+                Some(ref d) => d.width != target_w || d.height != target_h,
+                None => true,
+            };
+            if need_dib {
+                slot.dib = Some(DibBackbuffer::new(target_w, target_h)?);
             }
             let dib = slot
                 .dib
@@ -3195,6 +3268,14 @@ mod imp {
             false
         }
 
+        pub fn window_dib_allocated(&self, _win_id: DockWindowId) -> bool {
+            false
+        }
+
+        pub fn window_dib_bytes(&self, _win_id: DockWindowId) -> usize {
+            0
+        }
+
         pub fn show_popup(
             &mut self,
             _rect: ScreenRect,
@@ -3639,6 +3720,111 @@ mod tests {
         assert_eq!(decode_utf16_nul_terminated(&unbounded), "NO_NUL");
         assert_eq!(decode_utf16_nul_terminated(&[]), "");
         assert!(!HostWakeHandle::noop().is_alive());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_host_lazy_window_dib_releases_on_hide_reallocates_on_show_and_shrinks() {
+        use crate::dock::DockWindowId;
+        use crate::platform::{PlatformHost, WindowCreateConfig};
+        use crate::scaler::ScaleQuality;
+        use crate::surface::{BgraSurface, DirtyRect};
+
+        let mut host = Win32Host::new();
+        let offscreen = ScreenRect::new(-30_000, -30_000, 320, 240);
+        let configs = [
+            WindowCreateConfig {
+                id: DockWindowId::Main,
+                rect: ScreenRect::new(-30_000, -30_000, 275, 116),
+                visible: false,
+                always_on_top: false,
+            },
+            WindowCreateConfig {
+                id: DockWindowId::Options,
+                rect: offscreen,
+                visible: false,
+                always_on_top: false,
+            },
+        ];
+        host.create_windows(&configs).expect("create hidden windows");
+
+        // Hidden windows must NOT pre-allocate GDI DIBSections.
+        assert!(!host.window_dib_allocated(DockWindowId::Main));
+        assert!(!host.window_dib_allocated(DockWindowId::Options));
+        assert_eq!(host.window_dib_bytes(DockWindowId::Options), 0);
+
+        // Moving/resizing a hidden window keeps its DIB unallocated (0 bytes).
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 500, 400),
+            false,
+        )])
+        .expect("resize while hidden");
+        assert!(!host.window_dib_allocated(DockWindowId::Options));
+
+        // Showing allocates exact physical DIB dimensions (off-screen + SWP_NOACTIVATE).
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 500, 400),
+            true,
+        )])
+        .expect("show options off-screen");
+        assert!(host.window_dib_allocated(DockWindowId::Options));
+        assert_eq!(host.window_dib_bytes(DockWindowId::Options), 500 * 400 * 4);
+
+        let mut surf = BgraSurface::new(250, 200);
+        surf.clear(crate::surface::rgb(0x20, 0x24, 0x2C));
+        host.present_dirty_rect(
+            DockWindowId::Options,
+            &surf,
+            DirtyRect::new(0, 0, 250, 200),
+            ScaleQuality::Smooth,
+        )
+        .expect("present visible options");
+
+        // Shrinking to WindowShade drops DIB size immediately.
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 275, 14),
+            true,
+        )])
+        .expect("shrink options");
+        assert_eq!(host.window_dib_bytes(DockWindowId::Options), 275 * 14 * 4);
+
+        // Hiding IMMEDIATELY frees the Win32 HBITMAP DIBSection (0 bytes).
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 275, 14),
+            false,
+        )])
+        .expect("hide options");
+        assert!(!host.window_dib_allocated(DockWindowId::Options));
+        assert_eq!(host.window_dib_bytes(DockWindowId::Options), 0);
+
+        // Re-showing cleanly reallocates and paints with zero errors.
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 320, 200),
+            true,
+        )])
+        .expect("re-show options");
+        assert!(host.window_dib_allocated(DockWindowId::Options));
+        assert_eq!(host.window_dib_bytes(DockWindowId::Options), 320 * 200 * 4);
+        host.present_dirty_rect(
+            DockWindowId::Options,
+            &surf,
+            DirtyRect::new(0, 0, 250, 200),
+            ScaleQuality::Smooth,
+        )
+        .expect("re-present options");
+
+        host.defer_move_resize(&[(
+            DockWindowId::Options,
+            ScreenRect::new(-30_000, -30_000, 320, 200),
+            false,
+        )])
+        .expect("hide options before drop");
+        assert!(!host.window_dib_allocated(DockWindowId::Options));
     }
 }
 

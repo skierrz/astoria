@@ -848,3 +848,139 @@ fn pre_volume_dsp_and_external_vis_volume_compensation_preserve_full_scale_level
         "volume < 0.01 must not boost near-silent signal"
     );
 }
+
+#[test]
+fn output_device_api_matching_normalization_and_selection_roundtrip() {
+    let devices = vec![
+        "Speakers (Realtek High Definition Audio)".to_string(),
+        "Headphones (USB DAC)".to_string(),
+    ];
+
+    assert_eq!(
+        astoria_audio::resolve_preferred_device_name(
+            &devices,
+            Some("Headphones (USB DAC)")
+        ),
+        Some("Headphones (USB DAC)")
+    );
+    assert_eq!(
+        astoria_audio::resolve_preferred_device_name(
+            &devices,
+            Some("  headphones (usb dac) ")
+        ),
+        Some("Headphones (USB DAC)")
+    );
+    assert_eq!(
+        astoria_audio::resolve_preferred_device_name(&devices, Some("Unplugged HDMI Monitor")),
+        None,
+        "missing saved device must fall back cleanly to system default (None)"
+    );
+    assert_eq!(
+        astoria_audio::resolve_preferred_device_name(&devices, Some("   ")),
+        None
+    );
+    assert_eq!(
+        astoria_audio::resolve_preferred_device_name(&devices, None),
+        None
+    );
+
+    // Host enumeration must never panic and must return unique, non-empty names.
+    let enumerated = astoria_audio::list_output_devices();
+    let mut seen = std::collections::HashSet::new();
+    for name in &enumerated {
+        assert!(!name.trim().is_empty());
+        assert!(seen.insert(name.as_str()), "duplicate device name: {name}");
+    }
+    let _default_name = astoria_audio::default_output_device_name();
+
+    let engine = AudioEngine::start();
+    assert_eq!(engine.active_output_device(), None);
+    assert_eq!(engine.list_output_devices(), enumerated);
+
+    engine.set_output_device(Some("  Headphones (USB DAC)  ".to_string()));
+    assert_eq!(
+        engine.active_output_device().as_deref(),
+        Some("Headphones (USB DAC)")
+    );
+    assert_eq!(
+        engine.shared_bus().output_device().as_deref(),
+        Some("Headphones (USB DAC)")
+    );
+
+    // Blank/whitespace input resets cleanly to System Default (None).
+    engine.set_output_device(Some("   ".to_string()));
+    assert_eq!(engine.active_output_device(), None);
+    assert_eq!(engine.shared_bus().output_device(), None);
+}
+
+#[test]
+fn audio_engine_lazy_worker_and_idle_buffer_release() {
+    let engine = AudioEngine::start();
+    // Idle engine (e.g. when Soloist handles playback) must not spawn local worker thread.
+    assert!(
+        !engine.has_active_local_worker(),
+        "local audio worker thread must remain unspawned until load_file()"
+    );
+
+    // Configuring DSP & output device before any local file stays lazy and syncs SharedAudioBus.
+    engine.set_volume(0.65);
+    engine.set_balance(-0.2);
+    engine.set_mono(true);
+    engine.set_normalize(false);
+    engine.set_output_device(Some("Missing Test Device".to_string()));
+    assert!(!engine.has_active_local_worker());
+    assert!(engine.snapshot().mono);
+    assert!((engine.shared_bus().dsp_snapshot().volume - 0.65).abs() < 1e-6);
+
+    // SharedAudioBus allocates its FFT lazily on first samples and releases on clear_vis().
+    let bus = engine.shared_bus();
+    assert!(!bus.has_vis_analyzer_allocated());
+    let tone = vec![0.5_f32; FFT_SIZE * 2];
+    bus.push_vis_samples_with_rate(&tone, 2, 48000);
+    assert!(bus.has_vis_analyzer_allocated());
+    bus.clear_vis();
+    assert!(!bus.has_vis_analyzer_allocated());
+
+    // Idle ExternalPcmSink holds 0 scratch/FFT bytes until playback starts, and boxes its FFT
+    // so its inline struct footprint stays compact when idle.
+    assert!(
+        std::mem::size_of::<ExternalPcmSink>() < 4096,
+        "ExternalPcmSink should box SpectrumAnalyzer when idle (got {} B)",
+        std::mem::size_of::<ExternalPcmSink>()
+    );
+    let mut pcm_sink = ExternalPcmSink::new(bus);
+    assert_eq!(pcm_sink.scratch_allocated_bytes(), 0);
+    pcm_sink.stop();
+    assert_eq!(pcm_sink.scratch_allocated_bytes(), 0);
+
+    // Embedded cover art helper returns None cleanly for WAVs without art or missing files.
+    let tmp_wav = std::env::temp_dir().join(format!(
+        "astoria_cover_probe_test_{}.wav",
+        std::process::id()
+    ));
+    let wav = synthesize_stereo_wav(44100, 4096, 440.0, 440.0, 0.5);
+    std::fs::write(&tmp_wav, &wav).expect("write temp wav");
+    assert_eq!(astoria_audio::extract_embedded_cover_art(&tmp_wav), None);
+    let _ = std::fs::remove_file(&tmp_wav);
+    assert_eq!(
+        astoria_audio::extract_embedded_cover_art(std::path::Path::new(
+            "nonexistent_astoria_audio_file.flac"
+        )),
+        None
+    );
+
+    // DecodedStream releases its symphonia scratch buffer cleanly and resumes seamlessly.
+    let mut dec = DecodedStream::open_bytes(wav, Some("wav")).expect("open wav");
+    assert!(!dec.has_scratch_buffer());
+    let mut frame = Vec::new();
+    assert!(dec.next_stereo_frame(&mut frame).expect("decode first frame"));
+    assert!(!frame.is_empty());
+    assert!(dec.has_scratch_buffer());
+
+    dec.release_scratch_buffers();
+    assert!(!dec.has_scratch_buffer());
+
+    assert!(dec.next_stereo_frame(&mut frame).expect("decode after release"));
+    assert!(!frame.is_empty());
+    assert!(dec.has_scratch_buffer());
+}

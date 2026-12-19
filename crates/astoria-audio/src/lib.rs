@@ -19,7 +19,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
-pub use decoder::{DecodedStream, MediaSource, ReadOnlySource, StreamMeta};
+pub use decoder::{
+    extract_embedded_cover_art, DecodedStream, MediaSource, ReadOnlySource, StreamMeta,
+};
 pub use eq::{EqSettings, Equalizer, EQ_BAND_FREQS, EQ_BAND_LABELS};
 pub use external_pcm::{
     external_vis_gain_for_volume, DspParams, ExternalPcmSink, LiveVisData, SharedAudioBus,
@@ -88,11 +90,71 @@ enum EngineCmd {
     SetNormalize(bool),
     SetMono(bool),
     SetTrackGainDb(Option<f32>),
+    SetOutputDevice(Option<String>),
     Shutdown,
 }
 
+/// Trims whitespace and treats empty device names as `None` (System Default).
+pub(crate) fn normalize_output_device_name(name: Option<String>) -> Option<String> {
+    name.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+/// Resolves a preferred device name against an available device list (exact match first,
+/// then ASCII case-insensitive match, returning `None` to signal system-default fallback).
+pub fn resolve_preferred_device_name<'a>(
+    available: &'a [String],
+    preferred: Option<&str>,
+) -> Option<&'a str> {
+    let target = preferred?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(exact) = available.iter().find(|name| name.as_str() == target) {
+        return Some(exact.as_str());
+    }
+    available
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(target))
+        .map(String::as_str)
+}
+
+/// Enumerates available `cpal` audio output device names on the default host,
+/// deduplicated while preserving host order.
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(raw) = dev.name() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing: &String| existing == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    names.shrink_to_fit();
+    names
+}
+
+/// Returns the display name of the current OS default audio output device, if available.
+pub fn default_output_device_name() -> Option<String> {
+    let host = cpal::default_host();
+    let dev = host.default_output_device()?;
+    let raw = dev.name().ok()?;
+    normalize_output_device_name(Some(raw))
+}
+
 pub struct AudioEngine {
-    tx: Sender<EngineCmd>,
+    worker_tx: Mutex<Option<Sender<EngineCmd>>>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     shared_bus: SharedAudioBus,
     vis_tap: ExternalVisTap,
@@ -100,21 +162,50 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let shared_bus = SharedAudioBus::new();
         let vis_tap = ExternalVisTap::new(shared_bus.clone());
-        let snap_clone = Arc::clone(&snapshot);
-        thread::Builder::new()
-            .name("astoria-audio".to_string())
-            .spawn(move || run_audio_worker(rx, snap_clone))
-            .expect("spawn audio worker");
         Self {
-            tx,
+            worker_tx: Mutex::new(None),
             snapshot,
             shared_bus,
             vis_tap,
         }
+    }
+
+    fn ensure_worker_tx(&self) -> Sender<EngineCmd> {
+        let mut guard = self.worker_tx.lock().expect("audio worker lock");
+        if let Some(ref tx) = *guard {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        let snap_clone = Arc::clone(&self.snapshot);
+        let initial_dsp = self.shared_bus.dsp_snapshot();
+        let initial_device = self.shared_bus.output_device();
+        thread::Builder::new()
+            .name("astoria-audio".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || run_audio_worker(rx, snap_clone, initial_dsp, initial_device))
+            .expect("spawn audio worker");
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn send_if_running(&self, cmd: EngineCmd) {
+        if let Ok(guard) = self.worker_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+
+    /// Returns `true` if the local file playback worker thread has been spawned.
+    /// Stays `false` when idle or when external playback (e.g. Soloist) handles audio.
+    pub fn has_active_local_worker(&self) -> bool {
+        self.worker_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn shared_bus(&self) -> SharedAudioBus {
@@ -128,46 +219,71 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
+    /// Enumerates available `cpal` local audio output device names.
+    pub fn list_output_devices(&self) -> Vec<String> {
+        list_output_devices()
+    }
+
+    /// Returns the OS default audio output device name, if available.
+    pub fn default_output_device_name(&self) -> Option<String> {
+        default_output_device_name()
+    }
+
+    /// Selects the preferred local audio output device (`None` or empty string = System Default).
+    /// Seamlessly reopens active local or `ExternalPcmSink` streams on the new device and falls
+    /// back cleanly to the system default if the requested device is missing.
+    pub fn set_output_device(&self, device_name: Option<String>) {
+        let normalized = normalize_output_device_name(device_name);
+        self.shared_bus.set_output_device(normalized.clone());
+        self.send_if_running(EngineCmd::SetOutputDevice(normalized));
+    }
+
+    /// Returns the currently selected preferred local output device (`None` = System Default).
+    pub fn active_output_device(&self) -> Option<String> {
+        self.shared_bus.output_device()
+    }
+
     pub fn load_file(&self, path: PathBuf, autoplay: bool) {
-        let _ = self.tx.send(EngineCmd::LoadFile(path, autoplay));
+        let tx = self.ensure_worker_tx();
+        let _ = tx.send(EngineCmd::LoadFile(path, autoplay));
     }
 
     pub fn play(&self) {
-        let _ = self.tx.send(EngineCmd::Play);
+        self.send_if_running(EngineCmd::Play);
     }
 
     pub fn pause(&self) {
-        let _ = self.tx.send(EngineCmd::Pause);
+        self.send_if_running(EngineCmd::Pause);
     }
 
     pub fn stop(&self) {
-        let _ = self.tx.send(EngineCmd::Stop);
+        self.send_if_running(EngineCmd::Stop);
     }
 
     pub fn seek(&self, secs: f64) {
-        let _ = self.tx.send(EngineCmd::Seek(secs));
+        self.send_if_running(EngineCmd::Seek(secs));
     }
 
     pub fn set_volume(&self, volume: f32) {
         let v = volume.clamp(0.0, 1.0);
         self.shared_bus.set_volume(v);
-        let _ = self.tx.send(EngineCmd::SetVolume(v));
+        self.send_if_running(EngineCmd::SetVolume(v));
     }
 
     pub fn set_balance(&self, balance: f32) {
         let b = balance.clamp(-1.0, 1.0);
         self.shared_bus.set_balance(b);
-        let _ = self.tx.send(EngineCmd::SetBalance(b));
+        self.send_if_running(EngineCmd::SetBalance(b));
     }
 
     pub fn set_eq(&self, eq: EqSettings) {
         self.shared_bus.set_eq(eq);
-        let _ = self.tx.send(EngineCmd::SetEq(eq));
+        self.send_if_running(EngineCmd::SetEq(eq));
     }
 
     pub fn set_normalize(&self, enabled: bool) {
         self.shared_bus.set_normalize(enabled);
-        let _ = self.tx.send(EngineCmd::SetNormalize(enabled));
+        self.send_if_running(EngineCmd::SetNormalize(enabled));
     }
 
     pub fn set_mono(&self, mono: bool) {
@@ -175,7 +291,7 @@ impl AudioEngine {
         if let Ok(mut snap) = self.snapshot.lock() {
             snap.mono = mono;
         }
-        let _ = self.tx.send(EngineCmd::SetMono(mono));
+        self.send_if_running(EngineCmd::SetMono(mono));
     }
 
     pub fn mono(&self) -> bool {
@@ -206,14 +322,18 @@ impl AudioEngine {
 
     pub fn set_track_gain_db(&self, gain_db: Option<f32>) {
         self.shared_bus.set_track_gain_db(gain_db);
-        let _ = self.tx.send(EngineCmd::SetTrackGainDb(gain_db));
+        self.send_if_running(EngineCmd::SetTrackGainDb(gain_db));
     }
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.vis_tap.stop();
-        let _ = self.tx.send(EngineCmd::Shutdown);
+        if let Ok(mut guard) = self.worker_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(EngineCmd::Shutdown);
+            }
+        }
     }
 }
 
@@ -222,13 +342,33 @@ pub(crate) struct OutputSink {
     pub(crate) sample_rate: u32,
 }
 
-pub(crate) fn open_output(
-    mut cons: ringbuf::HeapCons<f32>,
-) -> Result<OutputSink, String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default audio output device".to_string())?;
+fn find_output_device_by_name(host: &cpal::Host, preferred: &str) -> Option<cpal::Device> {
+    let target = preferred.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let devices = host.output_devices().ok()?;
+    let mut ci_match: Option<cpal::Device> = None;
+    for dev in devices {
+        if let Ok(raw) = dev.name() {
+            let trimmed = raw.trim();
+            if trimmed == target {
+                return Some(dev);
+            }
+            if ci_match.is_none() && trimmed.eq_ignore_ascii_case(target) {
+                ci_match = Some(dev);
+            }
+        }
+    }
+    ci_match
+}
+
+fn open_output_on_device(
+    device: &cpal::Device,
+    capacity: usize,
+) -> Result<(OutputSink, ringbuf::HeapProd<f32>), String> {
+    let rb = HeapRb::<f32>::new(capacity);
+    let (prod, mut cons) = rb.split();
     let default_cfg = device
         .default_output_config()
         .map_err(|e| format!("default output config failed: {e}"))?;
@@ -307,10 +447,34 @@ pub(crate) fn open_output(
     .map_err(|e| format!("build output stream failed: {e}"))?;
 
     stream.play().map_err(|e| format!("stream play failed: {e}"))?;
-    Ok(OutputSink {
-        _stream: stream,
-        sample_rate,
-    })
+    Ok((
+        OutputSink {
+            _stream: stream,
+            sample_rate,
+        },
+        prod,
+    ))
+}
+
+/// Opens a `cpal` output stream paired with a ring buffer of `capacity` `f32` samples.
+/// Uses `preferred_device` when present and openable, falling back cleanly to the OS default
+/// output device if the preferred device is missing or unavailable.
+pub(crate) fn open_output_with_ringbuf(
+    capacity: usize,
+    preferred_device: Option<&str>,
+) -> Result<(OutputSink, ringbuf::HeapProd<f32>), String> {
+    let host = cpal::default_host();
+    if let Some(pref) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(device) = find_output_device_by_name(&host, pref) {
+            if let Ok(opened) = open_output_on_device(&device, capacity) {
+                return Ok(opened);
+            }
+        }
+    }
+    let default_dev = host
+        .default_output_device()
+        .ok_or_else(|| "no default audio output device".to_string())?;
+    open_output_on_device(&default_dev, capacity)
 }
 
 pub(crate) fn resample_linear_stereo(
@@ -343,38 +507,65 @@ pub(crate) fn resample_linear_stereo(
     }
 }
 
-fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>) {
+fn run_audio_worker(
+    rx: Receiver<EngineCmd>,
+    snapshot: Arc<Mutex<AudioSnapshot>>,
+    initial_dsp: SharedDspParams,
+    initial_device: Option<String>,
+) {
     let mut play_state = PlayState::Stopped;
     let mut stream: Option<DecodedStream> = None;
-    let mut volume = 0.80_f32;
-    let mut balance = 0.0_f32;
+    let mut volume = initial_dsp.volume;
+    let mut balance = initial_dsp.balance;
     let mut eq = Equalizer::new(48000.0);
-    let mut fft = SpectrumAnalyzer::new();
+    eq.set_settings(initial_dsp.eq);
+    eq.set_normalize(initial_dsp.normalize);
+    eq.set_mono(initial_dsp.mono);
+    eq.set_track_gain_db(initial_dsp.track_gain_db);
+    let mut fft: Option<Box<SpectrumAnalyzer>> = None;
+    let mut preferred_device: Option<String> = initial_device;
 
     // Active output sink + producer (only kept open while playing so idle CPU/wakeups drop to ~0)
     let mut sink: Option<OutputSink> = None;
     let mut prod: Option<ringbuf::HeapProd<f32>> = None;
     let mut out_rate: u32 = 48000;
 
-    let mut raw_stereo: Vec<f32> = Vec::with_capacity(4096);
-    let mut resampled: Vec<f32> = Vec::with_capacity(4096);
+    let mut raw_stereo: Vec<f32> = Vec::new();
+    let mut resampled: Vec<f32> = Vec::new();
     let mut pending_offset: usize = 0;
     let mut last_fft_publish = Instant::now();
     let mut finished_seq: u64 = 0;
+
+    let release_idle_buffers = |sink: &mut Option<OutputSink>,
+                                prod: &mut Option<ringbuf::HeapProd<f32>>,
+                                fft: &mut Option<Box<SpectrumAnalyzer>>,
+                                raw_stereo: &mut Vec<f32>,
+                                resampled: &mut Vec<f32>,
+                                pending_offset: &mut usize,
+                                stream: &mut Option<DecodedStream>| {
+        *sink = None;
+        *prod = None;
+        *fft = None;
+        *raw_stereo = Vec::new();
+        *resampled = Vec::new();
+        *pending_offset = 0;
+        if let Some(s) = stream.as_mut() {
+            s.release_scratch_buffers();
+        }
+    };
 
     let ensure_sink = |sink: &mut Option<OutputSink>,
                            prod: &mut Option<ringbuf::HeapProd<f32>>,
                            out_rate: &mut u32,
                            eq: &mut Equalizer,
+                           preferred_device: &Option<String>,
                            snapshot: &Arc<Mutex<AudioSnapshot>>| {
         if sink.is_some() {
             return true;
         }
-        // ~180 ms stereo f32 ring buffer (~34 KB)
-        let rb = HeapRb::<f32>::new(16384);
-        let (p, c) = rb.split();
-        match open_output(c) {
-            Ok(s) => {
+        // ~180 ms stereo f32 ring buffer (~64 KB)
+        match open_output_with_ringbuf(16384, preferred_device.as_deref()) {
+            Ok((s, p)) => {
                 *out_rate = s.sample_rate;
                 eq.set_sample_rate(s.sample_rate as f32);
                 *sink = Some(s);
@@ -409,12 +600,16 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
             match cmd {
                 EngineCmd::Shutdown => break,
                 EngineCmd::LoadFile(path, autoplay) => {
-                    sink = None;
-                    prod = None;
-                    resampled.clear();
-                    pending_offset = 0;
+                    release_idle_buffers(
+                        &mut sink,
+                        &mut prod,
+                        &mut fft,
+                        &mut raw_stereo,
+                        &mut resampled,
+                        &mut pending_offset,
+                        &mut stream,
+                    );
                     eq.reset_state();
-                    fft.reset();
                     match DecodedStream::open_path(&path) {
                         Ok(dec) => {
                             let meta = dec.meta.clone();
@@ -457,9 +652,15 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 EngineCmd::Pause => {
                     if play_state == PlayState::Playing {
                         play_state = PlayState::Paused;
-                        sink = None;
-                        prod = None;
-                        fft.reset();
+                        release_idle_buffers(
+                            &mut sink,
+                            &mut prod,
+                            &mut fft,
+                            &mut raw_stereo,
+                            &mut resampled,
+                            &mut pending_offset,
+                            &mut stream,
+                        );
                         if let Ok(mut snap) = snapshot.lock() {
                             snap.state = PlayState::Paused;
                             snap.spectrum_bars = [0.0; NUM_BARS];
@@ -470,11 +671,15 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 }
                 EngineCmd::Stop => {
                     play_state = PlayState::Stopped;
-                    sink = None;
-                    prod = None;
-                    resampled.clear();
-                    pending_offset = 0;
-                    fft.reset();
+                    release_idle_buffers(
+                        &mut sink,
+                        &mut prod,
+                        &mut fft,
+                        &mut raw_stereo,
+                        &mut resampled,
+                        &mut pending_offset,
+                        &mut stream,
+                    );
                     if let Some(s) = stream.as_mut() {
                         let _ = s.seek_secs(0.0);
                     }
@@ -515,6 +720,14 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 EngineCmd::SetTrackGainDb(gain_db) => {
                     eq.set_track_gain_db(gain_db);
                 }
+                EngineCmd::SetOutputDevice(dev) => {
+                    if preferred_device != dev {
+                        preferred_device = dev;
+                        // Drop active sink so the next playing iteration reopens on the new device.
+                        sink = None;
+                        prod = None;
+                    }
+                }
             }
             continue;
         }
@@ -523,7 +736,14 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
             continue;
         }
 
-        if !ensure_sink(&mut sink, &mut prod, &mut out_rate, &mut eq, &snapshot) {
+        if !ensure_sink(
+            &mut sink,
+            &mut prod,
+            &mut out_rate,
+            &mut eq,
+            &preferred_device,
+            &snapshot,
+        ) {
             play_state = PlayState::Paused;
             continue;
         }
@@ -546,9 +766,15 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 }
                 Ok(false) => {
                     play_state = PlayState::Stopped;
-                    sink = None;
-                    prod = None;
-                    fft.reset();
+                    release_idle_buffers(
+                        &mut sink,
+                        &mut prod,
+                        &mut fft,
+                        &mut raw_stereo,
+                        &mut resampled,
+                        &mut pending_offset,
+                        &mut stream,
+                    );
                     finished_seq = finished_seq.wrapping_add(1);
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.state = PlayState::Stopped;
@@ -561,8 +787,15 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
                 }
                 Err(e) => {
                     play_state = PlayState::Stopped;
-                    sink = None;
-                    prod = None;
+                    release_idle_buffers(
+                        &mut sink,
+                        &mut prod,
+                        &mut fft,
+                        &mut raw_stereo,
+                        &mut resampled,
+                        &mut pending_offset,
+                        &mut stream,
+                    );
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.state = PlayState::Stopped;
                         snap.last_error = Some(e);
@@ -572,6 +805,7 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
             }
         }
 
+        let analyzer = fft.get_or_insert_with(|| Box::new(SpectrumAnalyzer::new()));
         while pending_offset + 1 < resampled.len() && p.vacant_len() >= 2 {
             let l_in = resampled[pending_offset];
             let r_in = resampled[pending_offset + 1];
@@ -579,18 +813,18 @@ fn run_audio_worker(rx: Receiver<EngineCmd>, snapshot: Arc<Mutex<AudioSnapshot>>
             let ((l_out, r_out), vis_mono) = eq.process_stereo_with_vis(l_in, r_in, volume, balance);
             let _ = p.try_push(l_out);
             let _ = p.try_push(r_out);
-            fft.push_mono(vis_mono);
+            analyzer.push_mono(vis_mono);
         }
 
         if last_fft_publish.elapsed() >= Duration::from_millis(33) {
             last_fft_publish = Instant::now();
-            fft.analyze(out_rate as f32);
+            analyzer.analyze(out_rate as f32);
             let pos = stream.as_ref().map(|s| s.position_secs).unwrap_or(0.0);
             if let Ok(mut snap) = snapshot.lock() {
                 snap.position_secs = pos;
-                snap.spectrum_bars = fft.bars;
-                snap.spectrum_peaks = fft.peaks;
-                snap.oscilloscope = fft.oscilloscope;
+                snap.spectrum_bars = analyzer.bars;
+                snap.spectrum_peaks = analyzer.peaks;
+                snap.oscilloscope = analyzer.oscilloscope;
             }
         }
     }

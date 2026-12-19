@@ -2,8 +2,22 @@
 //! and 76-sample oscilloscope trace with zero external DSP dependencies.
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 pub const FFT_SIZE: usize = 2048;
+
+fn hann_window() -> &'static [f32; FFT_SIZE] {
+    static HANN: OnceLock<Box<[f32; FFT_SIZE]>> = OnceLock::new();
+    HANN.get_or_init(|| {
+        let mut table = vec![0.0_f32; FFT_SIZE].into_boxed_slice();
+        for (i, w) in table.iter_mut().enumerate() {
+            *w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
+        }
+        table
+            .try_into()
+            .expect("Hann window length matches FFT_SIZE")
+    })
+}
 pub const NUM_BARS: usize = 19;
 pub const OSC_SAMPLES: usize = 76;
 pub const MIN_FREQ_HZ: f32 = 32.0;
@@ -56,7 +70,6 @@ pub fn bar_bin_spans(sample_rate: f32) -> [(usize, usize); NUM_BARS] {
 pub struct SpectrumAnalyzer {
     ring: [f32; FFT_SIZE],
     write_pos: usize,
-    hann: [f32; FFT_SIZE],
     pub bars: [f32; NUM_BARS],
     pub peaks: [f32; NUM_BARS],
     peak_vel: [f32; NUM_BARS],
@@ -72,14 +85,9 @@ impl Default for SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     pub fn new() -> Self {
-        let mut hann = [0.0; FFT_SIZE];
-        for (i, w) in hann.iter_mut().enumerate() {
-            *w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
-        }
         Self {
             ring: [0.0; FFT_SIZE],
             write_pos: 0,
-            hann,
             bars: [0.0; NUM_BARS],
             peaks: [0.0; NUM_BARS],
             peak_vel: [0.0; NUM_BARS],
@@ -143,11 +151,12 @@ impl SpectrumAnalyzer {
     /// Computes updated 19-bar logarithmic Winamp 2.91 spectrum + parabolic gravity peak hold
     /// and 76-sample oscilloscope.
     pub fn analyze(&mut self, sample_rate: f32) {
+        let hann = hann_window();
         let mut re = [0.0_f32; FFT_SIZE];
         let mut im = [0.0_f32; FFT_SIZE];
         for i in 0..FFT_SIZE {
             let idx = (self.write_pos + i) & (FFT_SIZE - 1);
-            re[i] = self.ring[idx] * self.hann[i];
+            re[i] = self.ring[idx] * hann[i];
         }
 
         // Capture most recent 76 samples for oscilloscope
