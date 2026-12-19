@@ -3,6 +3,9 @@
 use std::collections::HashSet;
 
 use astoria_providers::{ProviderId, Track, TrackSource};
+use librespot_core::session::Session;
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::Method;
 use serde::Deserialize;
 
 use crate::SpotifyPlaylistSummary;
@@ -16,6 +19,10 @@ pub struct SpotifyDevice {
     pub device_type: String,
     pub is_active: bool,
     pub volume_percent: Option<u32>,
+    pub audio_output_name: Option<String>,
+    pub is_social_connect: bool,
+    pub brand: Option<String>,
+    pub model: Option<String>,
 }
 
 // ---------- Defensive Spotify Web API JSON models ----------
@@ -315,6 +322,10 @@ pub fn parse_devices_json(raw: &str) -> Result<Vec<SpotifyDevice>, String> {
                 device_type,
                 is_active: d.is_active.unwrap_or(false),
                 volume_percent: d.volume_percent.map(|v| v.min(100)),
+                audio_output_name: None,
+                is_social_connect: false,
+                brand: None,
+                model: None,
             })
         })
         .collect();
@@ -470,10 +481,38 @@ struct SpClusterPlayerState {
 struct SpClusterResp {
     #[serde(default)]
     active_device_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "device")]
     devices: std::collections::HashMap<String, SpClusterDevice>,
     #[serde(default)]
     player_state: Option<SpClusterPlayerState>,
+}
+
+#[derive(Deserialize, Default)]
+struct SpAudioOutputDeviceInfo {
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SpClusterDeviceInfo {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    device_type: Option<String>,
+    #[serde(default)]
+    volume: Option<u32>,
+    #[serde(default)]
+    can_play: Option<bool>,
+    #[serde(default)]
+    audio_output_device_info: Option<SpAudioOutputDeviceInfo>,
+    #[serde(default)]
+    is_social_connect: Option<bool>,
+    #[serde(default)]
+    brand: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -488,6 +527,140 @@ struct SpClusterDevice {
     volume: Option<u32>,
     #[serde(default)]
     can_play: Option<bool>,
+    #[serde(default)]
+    audio_output_device_info: Option<SpAudioOutputDeviceInfo>,
+    #[serde(default)]
+    is_social_connect: Option<bool>,
+    #[serde(default)]
+    brand: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    device_info: Option<Box<SpClusterDeviceInfo>>,
+}
+
+fn clean_opt_str(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Maps a 0..=100 volume percentage onto Spotify Connect's 0..=65535 unsigned 16-bit scale.
+pub fn volume_pct_to_connect_u16(vol_pct: u8) -> u16 {
+    let clamped = vol_pct.min(100);
+    if clamped == 0 {
+        0
+    } else if clamped == 100 {
+        65535
+    } else {
+        ((clamped as f32 / 100.0) * 65535.0).round() as u16
+    }
+}
+
+fn is_safe_connect_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == '?' || c == '#' || c.is_whitespace())
+}
+
+/// Computes an ordered, deduplicated list of `from` device IDs for Spotify Connect
+/// transfer and volume requests, staying resilient when the local librespot device is not
+/// registered in the cluster (e.g. when Official Soloist owns the Connect device).
+pub fn connect_from_device_candidates(
+    active_device_id: Option<&str>,
+    target_device_id: &str,
+    local_device_id: &str,
+    local_registered: bool,
+    cluster_devices: &[SpotifyDevice],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if is_safe_connect_device_id(trimmed) && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(aid) = active_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let aid_trustworthy = cluster_devices.is_empty()
+            || cluster_devices.iter().any(|d| d.id == aid)
+            || (local_registered && aid == local_device_id.trim());
+        if aid_trustworthy {
+            push_unique(aid);
+        }
+    }
+
+    for dev in cluster_devices {
+        if dev.is_active {
+            push_unique(&dev.id);
+        }
+    }
+
+    if local_registered {
+        push_unique(local_device_id);
+    }
+
+    push_unique(target_device_id);
+
+    for dev in cluster_devices {
+        if dev.name.eq_ignore_ascii_case("Astoria") {
+            push_unique(&dev.id);
+        }
+    }
+
+    push_unique(local_device_id);
+    out
+}
+
+/// Sends a Spotify Connect remote volume command (`PUT /connect-state/v1/connect/volume/from/{from}/to/{target}`)
+/// using `0..=65535` scaling and resilient `from`-device fallback.
+pub async fn set_remote_device_volume_on_session(
+    session: &Session,
+    from_candidates: &[String],
+    target_device_id: &str,
+    vol_pct: u8,
+) -> Result<(), String> {
+    let target = target_device_id.trim();
+    if !is_safe_connect_device_id(target) {
+        return Err("Invalid Connect device ID.".to_string());
+    }
+
+    let vol_raw = volume_pct_to_connect_u16(vol_pct);
+    let body = serde_json::json!({ "volume": vol_raw }).to_string();
+
+    let fallback_single;
+    let candidates: &[String] = if from_candidates.is_empty() {
+        fallback_single = [target.to_string()];
+        &fallback_single
+    } else {
+        from_candidates
+    };
+
+    let mut last_err = String::new();
+    for from_id in candidates {
+        let from = from_id.trim();
+        if !is_safe_connect_device_id(from) {
+            continue;
+        }
+        let ep = format!("/connect-state/v1/connect/volume/from/{from}/to/{target}");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        match session
+            .spclient()
+            .request_as_json(&Method::PUT, &ep, Some(headers), Some(&body))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "Connect volume update failed.".to_string()
+    } else {
+        format!("Connect volume update failed: {last_err}")
+    })
 }
 
 /// Parses a native `spclient` `/connect-state/v1/cluster` JSON payload into
@@ -516,30 +689,48 @@ pub fn parse_connect_cluster_with_signals(
         .devices
         .into_iter()
         .filter_map(|(map_key, d)| {
-            if d.can_play == Some(false) {
+            let info = d.device_info;
+            let can_play = d
+                .can_play
+                .or_else(|| info.as_ref().and_then(|di| di.can_play));
+            if can_play == Some(false) {
                 return None;
             }
-            let id = d
-                .device_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let id = clean_opt_str(d.device_id)
+                .or_else(|| clean_opt_str(info.as_ref().and_then(|di| di.device_id.clone())))
                 .unwrap_or(map_key);
             if id.is_empty() {
                 return None;
             }
-            let name = d
-                .name
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let name = clean_opt_str(d.name)
+                .or_else(|| clean_opt_str(info.as_ref().and_then(|di| di.name.clone())))
                 .unwrap_or_else(|| "Spotify Device".to_string());
-            let device_type = d
-                .device_type
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let device_type = clean_opt_str(d.device_type)
+                .or_else(|| clean_opt_str(info.as_ref().and_then(|di| di.device_type.clone())))
                 .unwrap_or_else(|| "Unknown".to_string());
             let volume_percent = d
                 .volume
+                .or_else(|| info.as_ref().and_then(|di| di.volume))
                 .map(|v| ((v.min(65535) as f32 / 65535.0) * 100.0).round() as u32);
+            let audio_output_name = clean_opt_str(
+                info.as_ref()
+                    .and_then(|di| di.audio_output_device_info.as_ref())
+                    .and_then(|ao| ao.device_name.clone()),
+            )
+            .or_else(|| {
+                clean_opt_str(
+                    d.audio_output_device_info
+                        .and_then(|ao| ao.device_name),
+                )
+            });
+            let is_social_connect = d
+                .is_social_connect
+                .or_else(|| info.as_ref().and_then(|di| di.is_social_connect))
+                .unwrap_or(false);
+            let brand = clean_opt_str(d.brand)
+                .or_else(|| clean_opt_str(info.as_ref().and_then(|di| di.brand.clone())));
+            let model = clean_opt_str(d.model)
+                .or_else(|| clean_opt_str(info.as_ref().and_then(|di| di.model.clone())));
             let is_active = active_id.as_deref() == Some(id.as_str());
             Some(SpotifyDevice {
                 id,
@@ -547,6 +738,10 @@ pub fn parse_connect_cluster_with_signals(
                 device_type,
                 is_active,
                 volume_percent,
+                audio_output_name,
+                is_social_connect,
+                brand,
+                model,
             })
         })
         .collect();
@@ -556,6 +751,7 @@ pub fn parse_connect_cluster_with_signals(
             .cmp(&a.is_active)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
+    devices.shrink_to_fit();
 
     Ok((devices, active_id, signals))
 }

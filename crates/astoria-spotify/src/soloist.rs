@@ -75,6 +75,7 @@ pub struct SoloistTrackMeta {
     pub artist: String,
     pub album: String,
     pub duration_secs: f64,
+    pub cover_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,9 +116,15 @@ pub struct SoloistPosition {
 }
 
 impl SoloistPosition {
+    /// Returns `true` when Soloist reports an actively advancing playhead (`speed > 0.0`).
+    /// Soloist explicitly reports `speed: 0` while paused or buffering.
+    pub fn is_advancing(&self) -> bool {
+        self.speed.is_finite() && self.speed > 0.0
+    }
+
     pub fn interpolated_secs(&self, playing: bool) -> f64 {
         let base = self.position_ms as f64 / 1000.0;
-        if !playing || self.timestamp_ms == 0 {
+        if !playing || self.timestamp_ms == 0 || !self.is_advancing() {
             return base.max(0.0);
         }
         let now_ms = SystemTime::now()
@@ -125,12 +132,7 @@ impl SoloistPosition {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(self.timestamp_ms);
         let delta_secs = now_ms.saturating_sub(self.timestamp_ms) as f64 / 1000.0;
-        let speed = if self.speed.is_finite() && self.speed > 0.0 {
-            self.speed
-        } else {
-            1.0
-        };
-        (base + delta_secs * speed).max(0.0)
+        (base + delta_secs * self.speed).max(0.0)
     }
 }
 
@@ -156,6 +158,9 @@ pub enum SoloistEvent {
     },
     TrackChanged {
         item: Option<SoloistTrackMeta>,
+    },
+    ContextChanged {
+        context_uri: Option<String>,
     },
     PositionSync(SoloistPosition),
     VolumeChanged(u8),
@@ -580,6 +585,7 @@ pub async fn download_official_soloist() -> Result<PathBuf, String> {
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -701,6 +707,113 @@ fn non_empty_str(v: Option<&Value>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Normalizes a Spotify cover image URI (`spotify:image:<hex>`) or HTTP(S) CDN URL into a compact
+/// `https://` URL suitable for OS media overlays (Windows SMTC, macOS Now Playing, Linux MPRIS2).
+pub fn normalize_spotify_image_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    if let Some(id) = trimmed.strip_prefix("spotify:image:") {
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(format!("https://i.scdn.co/image/{id}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://i.scdn.co/") {
+        if !rest.is_empty() {
+            return Some(format!("https://i.scdn.co/{rest}"));
+        }
+        return None;
+    }
+    if trimmed.starts_with("https://") && trimmed.len() > "https://".len() {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("http://") && trimmed.len() > "http://".len() {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn cover_size_priority(entry: &Value) -> u8 {
+    if let Some(size) = entry.get("size").and_then(|v| v.as_str()) {
+        if size.eq_ignore_ascii_case("default") {
+            return 0;
+        }
+        if size.eq_ignore_ascii_case("medium") {
+            return 1;
+        }
+        if size.eq_ignore_ascii_case("large") {
+            return 2;
+        }
+        if size.eq_ignore_ascii_case("small") {
+            return 3;
+        }
+        if size.eq_ignore_ascii_case("xlarge") {
+            return 4;
+        }
+    }
+    if let Some(w) = entry.get("width").and_then(|v| v.as_u64()) {
+        return match w {
+            240..=360 => 0,
+            160..=480 => 1,
+            481..=700 => 2,
+            48..=159 => 3,
+            _ => 4,
+        };
+    }
+    4
+}
+
+fn pick_compact_cover_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return normalize_spotify_image_url(s);
+    }
+    let arr = val.as_array()?;
+    let mut best: Option<(u8, String)> = None;
+    for entry in arr {
+        let raw_url = entry
+            .as_str()
+            .or_else(|| entry.get("url").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("uri").and_then(|v| v.as_str()));
+        let Some(norm) = raw_url.and_then(normalize_spotify_image_url) else {
+            continue;
+        };
+        let prio = cover_size_priority(entry);
+        let replace = match best {
+            None => true,
+            Some((best_prio, _)) => prio < best_prio,
+        };
+        if replace {
+            best = Some((prio, norm));
+            if prio == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn extract_entity_cover_url(item: &Value, dec: &Value) -> Option<String> {
+    for candidate in [
+        dec.pointer("/visual_identity/cover"),
+        dec.pointer("/visual_identity/image"),
+        dec.pointer("/parent/entity/decorations/visual_identity/cover"),
+        dec.pointer("/parent/entity/decorations/visual_identity/image"),
+        item.pointer("/album/images"),
+        item.get("cover_url"),
+        item.get("image_url"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(url) = pick_compact_cover_from_value(candidate) {
+            return Some(url);
+        }
+    }
+    None
+}
+
 fn entity_display_name(entity: &Value) -> Option<String> {
     non_empty_str(entity.get("name"))
         .or_else(|| non_empty_str(entity.pointer("/identity/name")))
@@ -760,12 +873,15 @@ fn parse_entity_track(item: &Value) -> Option<SoloistTrackMeta> {
         .map(|ms| (ms / 1000.0).max(0.0))
         .unwrap_or(0.0);
 
+    let cover_url = extract_entity_cover_url(item, dec);
+
     Some(SoloistTrackMeta {
         uri,
         title,
         artist,
         album,
         duration_secs,
+        cover_url,
     })
 }
 
@@ -882,22 +998,34 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
             device_name: non_empty_str(val.get("device_name")),
         },
         "playback_state" | "playback_changed" => {
-            let status_str = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            let (play_state, buffering) = match status_str {
-                "playing" => (PlayState::Playing, false),
-                "buffering" => (PlayState::Playing, true),
-                "paused" => (PlayState::Paused, false),
-                _ => (PlayState::Stopped, false),
+            let position = val
+                .get("position")
+                .filter(|v| !v.is_null())
+                .and_then(parse_position);
+            let status_opt = val.get("status").and_then(|v| v.as_str());
+            let (play_state, buffering) = match status_opt {
+                Some("playing") => (PlayState::Playing, false),
+                Some("buffering") => (PlayState::Playing, true),
+                Some("paused") => (PlayState::Paused, false),
+                Some("idle") | Some("stopped") => (PlayState::Stopped, false),
+                None => {
+                    if let Some(ref pos) = position {
+                        if pos.is_advancing() {
+                            (PlayState::Playing, false)
+                        } else {
+                            (PlayState::Paused, false)
+                        }
+                    } else {
+                        return Ok(SoloistEvent::Unknown(ev_type.to_string()));
+                    }
+                }
+                Some(_) => (PlayState::Stopped, false),
             };
             let item = val
                 .get("item")
                 .filter(|v| !v.is_null())
                 .and_then(parse_entity_track);
             let context_uri = parse_context_uri_update(&val);
-            let position = val
-                .get("position")
-                .filter(|v| !v.is_null())
-                .and_then(parse_position);
             let volume_pct = val
                 .get("volume")
                 .and_then(|v| v.as_u64())
@@ -929,6 +1057,10 @@ pub fn parse_event_json(raw: &str) -> Result<SoloistEvent, String> {
                 .filter(|v| !v.is_null())
                 .and_then(parse_entity_track);
             SoloistEvent::TrackChanged { item }
+        }
+        "context_changed" => {
+            let context_uri = parse_context_uri_update(&val).flatten();
+            SoloistEvent::ContextChanged { context_uri }
         }
         "position_sync" => {
             let pos = val
@@ -1447,6 +1579,12 @@ async fn run_ws_loop(
     run_ws_loop_with_stream(ws_stream, cmd_rx, event_tx).await;
 }
 
+const WS_INFLIGHT_DEDUP_MS: u64 = 400;
+
+fn is_inflight(slot: Option<Instant>) -> bool {
+    slot.is_some_and(|t| t.elapsed() < Duration::from_millis(WS_INFLIGHT_DEDUP_MS))
+}
+
 async fn run_ws_loop_with_stream(
     ws_stream: SoloistWsStream,
     mut cmd_rx: UnboundedReceiver<SoloistWsCmd>,
@@ -1455,7 +1593,8 @@ async fn run_ws_loop_with_stream(
     let _ = event_tx.send(SoloistDriverMsg::Connected);
     let (mut write, mut read) = ws_stream.split();
 
-    // Immediately query auth, playback state, and live queue upon connection
+    // Immediately query auth, playback state, and live queue upon connection.
+    let now = Instant::now();
     let _ = write
         .send(WsMessage::Text(build_command_json(&SoloistWsCmd::GetAuthState).into()))
         .await;
@@ -1466,15 +1605,70 @@ async fn run_ws_loop_with_stream(
         .send(WsMessage::Text(build_command_json(&SoloistWsCmd::GetQueue).into()))
         .await;
 
+    let mut state_req_inflight: Option<Instant> = Some(now);
+    let mut queue_req_inflight: Option<Instant> = Some(now);
+    let mut last_sent_volume: Option<u8> = None;
+    let mut last_track_uri: Option<String> = None;
+
     loop {
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else { break };
-                let payload = build_command_json(&cmd);
-                if write.send(WsMessage::Text(payload.into())).await.is_err() {
-                    let _ = event_tx.send(SoloistDriverMsg::Disconnected(
-                        "Soloist WebSocket write closed.".to_string(),
-                    ));
+                let Some(first_cmd) = maybe_cmd else { break };
+                // Drain any already-queued commands and coalesce rapid SetVolume bursts or
+                // duplicate GetQueue/GetState queries so slider drags never spam Spotify Connect.
+                let mut batch = vec![first_cmd];
+                while let Ok(next_cmd) = cmd_rx.try_recv() {
+                    if matches!(next_cmd, SoloistWsCmd::SetVolume(_))
+                        && matches!(batch.last(), Some(SoloistWsCmd::SetVolume(_)))
+                    {
+                        *batch.last_mut().unwrap() = next_cmd;
+                    } else if matches!(next_cmd, SoloistWsCmd::GetQueue)
+                        && batch.iter().any(|c| matches!(c, SoloistWsCmd::GetQueue))
+                    {
+                        continue;
+                    } else if matches!(next_cmd, SoloistWsCmd::GetState)
+                        && batch.iter().any(|c| matches!(c, SoloistWsCmd::GetState))
+                    {
+                        continue;
+                    } else {
+                        batch.push(next_cmd);
+                    }
+                }
+
+                let mut write_failed = false;
+                for cmd in batch {
+                    match &cmd {
+                        SoloistWsCmd::SetVolume(vol) => {
+                            let clamped = (*vol).min(100);
+                            if last_sent_volume == Some(clamped) {
+                                continue;
+                            }
+                            last_sent_volume = Some(clamped);
+                        }
+                        SoloistWsCmd::GetQueue => {
+                            if is_inflight(queue_req_inflight) {
+                                continue;
+                            }
+                            queue_req_inflight = Some(Instant::now());
+                        }
+                        SoloistWsCmd::GetState => {
+                            if is_inflight(state_req_inflight) {
+                                continue;
+                            }
+                            state_req_inflight = Some(Instant::now());
+                        }
+                        _ => {}
+                    }
+                    let payload = build_command_json(&cmd);
+                    if write.send(WsMessage::Text(payload.into())).await.is_err() {
+                        let _ = event_tx.send(SoloistDriverMsg::Disconnected(
+                            "Soloist WebSocket write closed.".to_string(),
+                        ));
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
                     break;
                 }
             }
@@ -1482,17 +1676,65 @@ async fn run_ws_loop_with_stream(
                 match maybe_msg {
                     Some(Ok(WsMessage::Text(txt))) => {
                         if let Ok(ev) = parse_event_json(txt.as_str()) {
+                            match &ev {
+                                SoloistEvent::PlaybackState {
+                                    item, volume_pct, ..
+                                } => {
+                                    state_req_inflight = None;
+                                    if let Some(tr) = item {
+                                        last_track_uri = Some(tr.uri.clone());
+                                    }
+                                    if let Some(v) = volume_pct {
+                                        last_sent_volume = Some(*v);
+                                    }
+                                }
+                                SoloistEvent::TrackChanged { item } => {
+                                    let next_uri = item.as_ref().map(|tr| tr.uri.as_str());
+                                    if next_uri.is_some() && next_uri != last_track_uri.as_deref() {
+                                        last_track_uri = next_uri.map(str::to_string);
+                                        // Genuine track skip must always refresh state & queue even
+                                        // if the previous track's query has not returned yet.
+                                        state_req_inflight = None;
+                                        queue_req_inflight = None;
+                                    }
+                                }
+                                SoloistEvent::VolumeChanged(v) => {
+                                    last_sent_volume = Some(*v);
+                                }
+                                SoloistEvent::QueueChanged { .. } => {
+                                    queue_req_inflight = None;
+                                }
+                                _ => {}
+                            }
+                            let refresh_state = matches!(
+                                ev,
+                                SoloistEvent::TrackChanged { .. }
+                                    | SoloistEvent::DeviceChanged { is_active: true }
+                            );
                             let refresh_queue = matches!(
                                 ev,
                                 SoloistEvent::TrackChanged { .. }
+                                    | SoloistEvent::ContextChanged { .. }
                                     | SoloistEvent::OptionsChanged { .. }
+                                    | SoloistEvent::DeviceChanged { is_active: true }
                             ) || matches!(
                                 &ev,
                                 SoloistEvent::CommandResult(cmd)
                                     if cmd == "add_to_queue" || cmd == "set_shuffle"
                             );
                             let _ = event_tx.send(SoloistDriverMsg::Event(ev));
-                            if refresh_queue {
+                            if refresh_state && !is_inflight(state_req_inflight) {
+                                state_req_inflight = Some(Instant::now());
+                                let st_payload = build_command_json(&SoloistWsCmd::GetState);
+                                if write.send(WsMessage::Text(st_payload.into())).await.is_err() {
+                                    let _ = event_tx.send(SoloistDriverMsg::Disconnected(
+                                        "Soloist WebSocket write closed.".to_string(),
+                                    ));
+                                    break;
+                                }
+                            }
+                            if refresh_queue && !is_inflight(queue_req_inflight) {
+                                queue_req_inflight = Some(Instant::now());
                                 let q_payload = build_command_json(&SoloistWsCmd::GetQueue);
                                 if write.send(WsMessage::Text(q_payload.into())).await.is_err() {
                                     let _ = event_tx.send(SoloistDriverMsg::Disconnected(
@@ -1522,5 +1764,237 @@ async fn run_ws_loop_with_stream(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_spotify_image_uris_and_urls() {
+        assert_eq!(
+            normalize_spotify_image_url("spotify:image:ab67616d00001e029a3c2cc775f6bcba3e91b026"),
+            Some("https://i.scdn.co/image/ab67616d00001e029a3c2cc775f6bcba3e91b026".to_string())
+        );
+        assert_eq!(
+            normalize_spotify_image_url("http://i.scdn.co/image/ab67616d00001e02deadbeef"),
+            Some("https://i.scdn.co/image/ab67616d00001e02deadbeef".to_string())
+        );
+        assert_eq!(
+            normalize_spotify_image_url("https://i.scdn.co/image/ab67616d00001e02deadbeef"),
+            Some("https://i.scdn.co/image/ab67616d00001e02deadbeef".to_string())
+        );
+        assert_eq!(normalize_spotify_image_url(""), None);
+        assert_eq!(normalize_spotify_image_url("spotify:image:bad/path"), None);
+        assert_eq!(normalize_spotify_image_url("file:///C:/secret.jpg"), None);
+        assert_eq!(normalize_spotify_image_url("https://i.scdn.co/image/a b"), None);
+    }
+
+    #[test]
+    fn extracts_compact_default_cover_art_from_soloist_decorations() {
+        let ev = parse_event_json(
+            r#"{
+                "type": "track_changed",
+                "item": {
+                    "uri": "spotify:track:0b0Imr7QX4nBWZ0um5O2w8",
+                    "decorations": {
+                        "identity": { "name": "Sunrise" },
+                        "visual_identity": {
+                            "cover": [
+                                { "url": "https://i.scdn.co/image/small_64", "size": "small" },
+                                { "url": "https://i.scdn.co/image/default_300", "size": "default" },
+                                { "url": "https://i.scdn.co/image/large_640", "size": "large" }
+                            ]
+                        },
+                        "creators": [{ "entity": { "decorations": { "identity": { "name": "Higgo" } } } }],
+                        "parent": { "entity": { "decorations": { "identity": { "name": "Sunrise" } } } },
+                        "playback": { "duration_ms": 176000 }
+                    }
+                }
+            }"#,
+        )
+        .expect("parse track_changed");
+        match ev {
+            SoloistEvent::TrackChanged { item: Some(tr) } => {
+                assert_eq!(tr.title, "Sunrise");
+                assert_eq!(tr.artist, "Higgo");
+                assert_eq!(
+                    tr.cover_url.as_deref(),
+                    Some("https://i.scdn.co/image/default_300")
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Also supports spotify:image: URI normalization in fallback cover fields
+        let ev2 = parse_event_json(
+            r#"{
+                "type": "track_changed",
+                "item": {
+                    "uri": "spotify:track:111",
+                    "name": "URI Cover",
+                    "image_url": "spotify:image:ab67616d00001e020123456789abcdef"
+                }
+            }"#,
+        )
+        .expect("parse image_url fallback");
+        match ev2 {
+            SoloistEvent::TrackChanged { item: Some(tr) } => {
+                assert_eq!(
+                    tr.cover_url.as_deref(),
+                    Some("https://i.scdn.co/image/ab67616d00001e020123456789abcdef")
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_context_changed_and_respects_zero_speed_position() {
+        let ctx_ev = parse_event_json(
+            r#"{"type":"context_changed","context":{"uri":"spotify:playlist:37i9dQZF1EYkqdzj48dyYq"}}"#,
+        )
+        .expect("parse context_changed");
+        assert_eq!(
+            ctx_ev,
+            SoloistEvent::ContextChanged {
+                context_uri: Some("spotify:playlist:37i9dQZF1EYkqdzj48dyYq".to_string()),
+            }
+        );
+
+        let clear_ev =
+            parse_event_json(r#"{"type":"context_changed","context":null}"#).expect("clear ctx");
+        assert_eq!(clear_ev, SoloistEvent::ContextChanged { context_uri: None });
+
+        // Partial playback_changed with missing status and no position does not falsely emit Stopped
+        let partial = parse_event_json(r#"{"type":"playback_changed","volume":75}"#)
+            .expect("partial playback_changed");
+        assert_eq!(partial, SoloistEvent::Unknown("playback_changed".to_string()));
+
+        // Speed 0 must NOT advance playhead even when timestamp_ms is in the past
+        let paused_pos = SoloistPosition {
+            position_ms: 69_000,
+            timestamp_ms: 1_000,
+            speed: 0.0,
+        };
+        assert!(!paused_pos.is_advancing());
+        assert!((paused_pos.interpolated_secs(true) - 69.0).abs() < 1e-6);
+
+        let playing_pos = SoloistPosition {
+            position_ms: 69_000,
+            timestamp_ms: 1_000,
+            speed: 1.0,
+        };
+        assert!(playing_pos.is_advancing());
+        assert!(playing_pos.interpolated_secs(true) > 69.0);
+        assert!((playing_pos.interpolated_secs(false) - 69.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ws_loop_coalesces_volume_bursts_and_resyncs_on_track_and_device_active() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (srv_rx_tx, mut srv_rx) = mpsc::unbounded_channel::<Value>();
+            let (srv_push_tx, mut srv_push_rx) = mpsc::unbounded_channel::<String>();
+
+            let srv_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                loop {
+                    tokio::select! {
+                        Some(msg) = ws.next() => {
+                            if let Ok(WsMessage::Text(txt)) = msg {
+                                if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                                    let _ = srv_rx_tx.send(v);
+                                }
+                            }
+                        }
+                        Some(push) = srv_push_rx.recv() => {
+                            let _ = ws.send(WsMessage::Text(push.into())).await;
+                        }
+                        else => break,
+                    }
+                }
+            });
+
+            let ws_url = format!("ws://127.0.0.1:{port}/");
+            let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let client_task = tokio::spawn(run_ws_loop_with_stream(ws_stream, cmd_rx, ev_tx));
+
+            // Consume initial Connected + 3 handshake commands
+            let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await;
+            for expected in ["get_auth_state", "get_state", "get_queue"] {
+                let v = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(v["command"], expected);
+            }
+
+            // Simulate server answering initial playback_state and queue_changed so inflight flags clear
+            let _ = srv_push_tx.send(
+                r#"{"type":"playback_state","status":"playing","volume":50}"#.to_string(),
+            );
+            let _ = srv_push_tx.send(r#"{"type":"queue_changed","previous":[],"upcoming":[]}"#.to_string());
+            let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await;
+
+            // Burst of SetVolume including duplicate of current volume (50) and rapid drag 55->60->65
+            let _ = cmd_tx.send(SoloistWsCmd::SetVolume(50));
+            let _ = cmd_tx.send(SoloistWsCmd::SetVolume(55));
+            let _ = cmd_tx.send(SoloistWsCmd::SetVolume(60));
+            let _ = cmd_tx.send(SoloistWsCmd::SetVolume(65));
+            let vol_cmd = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vol_cmd["command"], "set_volume");
+            assert_eq!(vol_cmd["volume"], 65);
+
+            // TrackChanged triggers BOTH get_state and get_queue automatically
+            let _ = srv_push_tx.send(
+                r#"{"type":"track_changed","item":{"uri":"spotify:track:abc","name":"Next"}}"#
+                    .to_string(),
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await;
+            let c1 = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let c2 = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(c1["command"], "get_state");
+            assert_eq!(c2["command"], "get_queue");
+
+            // Rapid second TrackChanged with a new URI bypasses stale inflight dedup
+            let _ = srv_push_tx.send(
+                r#"{"type":"track_changed","item":{"uri":"spotify:track:def","name":"RapidSkip"}}"#
+                    .to_string(),
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await;
+            let c3 = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let c4 = tokio::time::timeout(Duration::from_secs(1), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(c3["command"], "get_state");
+            assert_eq!(c4["command"], "get_queue");
+
+            client_task.abort();
+            srv_task.abort();
+        });
     }
 }

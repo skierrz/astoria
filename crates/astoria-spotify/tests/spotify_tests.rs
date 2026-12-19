@@ -20,12 +20,14 @@ use astoria_spotify::soloist::{
 };
 use astoria_spotify::{
     apply_context_uri_update, apply_shuffle_mode_to_snapshot, build_playlist_add_changes,
-    build_playlist_remove_changes, encode_collection_write_request, encode_query_component,
-    extract_radio_track_uris, extract_spotify_uris, normalize_playlist_id,
-    parse_connect_cluster_json, parse_devices_json, parse_playlists_json, parse_retry_after_secs,
-    parse_search_tracks_json, parse_track_wrapper_page_json, quality_to_bitrate_kbps,
-    resolve_soloist_playback_state, SpotifyAuthState, SpotifyDevice, SpotifySnapshot,
-    SPOTIFY_DJ_URI,
+    build_playlist_remove_changes, connect_from_device_candidates, encode_collection_write_request,
+    encode_query_component, extract_radio_track_uris, extract_spotify_uris,
+    format_shareable_jam_url, is_short_jam_url, normalize_playlist_id, parse_connect_cluster_json,
+    parse_connect_cluster_with_signals, parse_devices_json, parse_jam_invite_token,
+    parse_jam_session_json, parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
+    parse_track_wrapper_page_json, quality_to_bitrate_kbps, resolve_jam_redirect_url,
+    resolve_soloist_playback_state, volume_pct_to_connect_u16, SpotifyAuthState, SpotifyDevice,
+    SpotifyJamMember, SpotifyManager, SpotifySnapshot, SPOTIFY_DJ_URI,
 };
 use futures_util::StreamExt;
 use librespot_protocol::playlist4_external::op as playlist_op;
@@ -263,6 +265,10 @@ fn search_playlists_and_devices_deserialization_handles_edge_cases() {
                 device_type: "Computer".to_string(),
                 is_active: false,
                 volume_percent: Some(80),
+                audio_output_name: None,
+                is_social_connect: false,
+                brand: None,
+                model: None,
             },
             SpotifyDevice {
                 id: "dev_dac".to_string(),
@@ -270,6 +276,10 @@ fn search_playlists_and_devices_deserialization_handles_edge_cases() {
                 device_type: "AVR".to_string(),
                 is_active: true,
                 volume_percent: None,
+                audio_output_name: None,
+                is_social_connect: false,
+                brand: None,
+                model: None,
             },
         ]
     );
@@ -315,6 +325,13 @@ fn retry_after_and_radio_uri_extraction_helpers() {
     assert!(snap.queue_previous.is_empty());
     assert!(snap.queue_upcoming.is_empty());
     assert!(snap.queue_upcoming_sources.is_empty());
+    assert_eq!(snap.queue_rev, 0);
+    assert_eq!(snap.jam, None);
+    assert!(!snap.jam_loading);
+    assert_eq!(
+        astoria_spotify::normalize_spotify_image_url("spotify:image:ab67616d00001e02abcd1234"),
+        Some("https://i.scdn.co/image/ab67616d00001e02abcd1234".to_string())
+    );
 }
 
 #[test]
@@ -1723,4 +1740,371 @@ fn personalized_radio_playlist_steering_chips_tsv_cache_pagination_and_play_orig
     assert_eq!(got.artist, "Bj\u{00F6}rk");
     assert_eq!(got.album, "Album Name");
     assert_eq!(got.duration_secs, 213);
+}
+
+#[test]
+fn enriched_connect_cluster_devices_volume_scaling_and_from_candidates() {
+    let cluster = r#"{
+        "active_device_id": "dev_soloist",
+        "devices": {
+            "dev_soloist": {
+                "device_id": "dev_soloist",
+                "name": "Astoria",
+                "device_type": "COMPUTER",
+                "volume": 65535,
+                "can_play": true,
+                "is_social_connect": true,
+                "brand": "Spotify",
+                "model": "Soloist",
+                "audio_output_device_info": {
+                    "audio_output_device_type": "LINE_OUT",
+                    "device_name": "Wired Connection"
+                }
+            },
+            "dev_nested": {
+                "device_info": {
+                    "device_id": "dev_nested",
+                    "name": "Living Room Receiver",
+                    "device_type": "AVR",
+                    "volume": 32768,
+                    "can_play": true,
+                    "is_social_connect": false,
+                    "brand": "Denon",
+                    "model": "AVR-X3800H",
+                    "audio_output_device_info": {
+                        "device_name": "HDMI eARC"
+                    }
+                }
+            },
+            "dev_blank_meta": {
+                "device_id": "dev_blank_meta",
+                "name": "Phone",
+                "device_type": "SMARTPHONE",
+                "volume": 0,
+                "can_play": true,
+                "brand": "   ",
+                "model": "",
+                "audio_output_device_info": { "device_name": "  " }
+            }
+        }
+    }"#;
+
+    let (devices, active_id, _signals) =
+        parse_connect_cluster_with_signals(cluster).expect("parse enriched cluster");
+    assert_eq!(active_id.as_deref(), Some("dev_soloist"));
+    assert_eq!(devices.len(), 3);
+
+    assert_eq!(devices[0].id, "dev_soloist");
+    assert!(devices[0].is_active);
+    assert!(devices[0].is_social_connect);
+    assert_eq!(devices[0].audio_output_name.as_deref(), Some("Wired Connection"));
+    assert_eq!(devices[0].brand.as_deref(), Some("Spotify"));
+    assert_eq!(devices[0].model.as_deref(), Some("Soloist"));
+    assert_eq!(devices[0].volume_percent, Some(100));
+
+    assert_eq!(devices[1].id, "dev_nested");
+    assert!(!devices[1].is_active);
+    assert!(!devices[1].is_social_connect);
+    assert_eq!(devices[1].audio_output_name.as_deref(), Some("HDMI eARC"));
+    assert_eq!(devices[1].brand.as_deref(), Some("Denon"));
+    assert_eq!(devices[1].model.as_deref(), Some("AVR-X3800H"));
+    assert_eq!(devices[1].volume_percent, Some(50));
+
+    assert_eq!(devices[2].id, "dev_blank_meta");
+    assert_eq!(devices[2].audio_output_name, None);
+    assert_eq!(devices[2].brand, None);
+    assert_eq!(devices[2].model, None);
+    assert_eq!(devices[2].volume_percent, Some(0));
+
+    // Volume percent -> Connect u16 scaling
+    assert_eq!(volume_pct_to_connect_u16(0), 0);
+    assert_eq!(volume_pct_to_connect_u16(50), 32768);
+    assert_eq!(volume_pct_to_connect_u16(100), 65535);
+    assert_eq!(volume_pct_to_connect_u16(200), 65535);
+
+    // Resilient from-device selection when Soloist owns Connect (local librespot device unregistered)
+    let cands_with_active = connect_from_device_candidates(
+        Some("dev_soloist"),
+        "dev_nested",
+        "unreg_local",
+        false,
+        &devices,
+    );
+    assert_eq!(
+        cands_with_active,
+        vec![
+            "dev_soloist".to_string(),
+            "dev_nested".to_string(),
+            "unreg_local".to_string()
+        ]
+    );
+
+    // When stale unregistered active_device_id is supplied, skip it ahead of real cluster devices
+    let cands_stale_active = connect_from_device_candidates(
+        Some("stale_unregistered"),
+        "dev_nested",
+        "unreg_local",
+        false,
+        &devices,
+    );
+    assert_eq!(
+        cands_stale_active,
+        vec![
+            "dev_soloist".to_string(),
+            "dev_nested".to_string(),
+            "unreg_local".to_string()
+        ]
+    );
+
+    // When no device is active and local is unregistered, target self-fallback comes before unregistered local
+    let inactive_devices: Vec<SpotifyDevice> = devices
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            d.is_active = false;
+            d
+        })
+        .collect();
+    let cands_no_active = connect_from_device_candidates(
+        None,
+        "dev_nested",
+        "unreg_local",
+        false,
+        &inactive_devices,
+    );
+    assert_eq!(
+        cands_no_active,
+        vec![
+            "dev_nested".to_string(),
+            "dev_soloist".to_string(),
+            "unreg_local".to_string()
+        ]
+    );
+}
+
+#[test]
+fn spotify_jam_json_parsing_invite_tokens_and_shareable_urls() {
+    // 1. Shareable URL normalization upgrades hm://, spotify:, and missing URLs
+    assert_eq!(
+        format_shareable_jam_url("TokAbc123456", Some("hm://social-connect/v2/sessions/join/TokAbc123456")),
+        "https://open.spotify.com/socialsession/TokAbc123456"
+    );
+    assert_eq!(
+        format_shareable_jam_url("TokAbc123456", None),
+        "https://open.spotify.com/socialsession/TokAbc123456"
+    );
+    assert_eq!(
+        format_shareable_jam_url("TokAbc123456", Some("spotify:socialsession:TokAbc123456")),
+        "https://open.spotify.com/socialsession/TokAbc123456"
+    );
+    assert_eq!(
+        format_shareable_jam_url(
+            "TokAbc123456",
+            Some("https://open.spotify.com/socialsession/TokAbc123456?si=123")
+        ),
+        "https://open.spotify.com/socialsession/TokAbc123456?si=123"
+    );
+
+    // 2. Invite token parsing across all supported link/URI/code formats
+    assert_eq!(
+        parse_jam_invite_token("https://open.spotify.com/socialsession/AbCdEf123456"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("https://open.spotify.com/intl-en/socialsession/AbCdEf123456?si=xyz&pt=1"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("spotify:socialsession:AbCdEf123456"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("hm://social-connect/v2/sessions/join/AbCdEf123456"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("hm://social-connect/v3/sessions/join/AbCdEf123456?local=1"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("Join my Jam! https://open.spotify.com/socialsession/AbCdEf123456?si=99"),
+        Some("AbCdEf123456".to_string())
+    );
+    assert_eq!(
+        parse_jam_invite_token("AbCdEf123456_xyz-99"),
+        Some("AbCdEf123456_xyz-99".to_string())
+    );
+
+    // Rejects non-Jam URIs, short links (handled async), and junk
+    assert_eq!(parse_jam_invite_token("spotify:track:4cOdK2wGLETKBW3PvgPWqT"), None);
+    assert_eq!(parse_jam_invite_token("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"), None);
+    assert_eq!(parse_jam_invite_token("https://spotify.link/ShortJam99"), None);
+    assert!(is_short_jam_url("https://spotify.link/ShortJam99"));
+    assert!(is_short_jam_url("Join here: https://spoti.fi/abc123"));
+    assert!(!is_short_jam_url("https://open.spotify.com/socialsession/AbCdEf123456"));
+    assert_eq!(parse_jam_invite_token("short"), None);
+    assert_eq!(parse_jam_invite_token("   "), None);
+
+    // 3. Parse v2 Jam session JSON (hm:// URL upgraded, host sorted first, deduped members)
+    let v2_json: serde_json::Value = serde_json::from_str(
+        r#"{
+            "session_id": "jam-sess-001",
+            "join_session_token": "JoinTok987654",
+            "join_session_url": "hm://social-connect/v2/sessions/join/JoinTok987654",
+            "join_session_uri": "spotify:socialsession:JoinTok987654",
+            "session_owner_id": "host_user",
+            "host_active_device_id": "dev_soloist",
+            "is_session_owner": true,
+            "queue_only_mode": false,
+            "session_members": [
+                {
+                    "id": "mem_zoe",
+                    "username": "zoe",
+                    "display_name": "Zoe",
+                    "image_url": "https://img.example/zoe.jpg"
+                },
+                {
+                    "id": "host_user",
+                    "username": "host_user",
+                    "display_name": "Alex",
+                    "image_url": null
+                },
+                {
+                    "id": "mem_bob",
+                    "username": "bob",
+                    "display_name": ""
+                },
+                {
+                    "id": "mem_zoe",
+                    "username": "zoe",
+                    "display_name": "Zoe Duplicate"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let sess = parse_jam_session_json(&v2_json, Some("host_user")).expect("parse v2 Jam");
+    assert_eq!(sess.session_id, "jam-sess-001");
+    assert_eq!(sess.join_token, "JoinTok987654");
+    assert_eq!(
+        sess.share_url,
+        "https://open.spotify.com/socialsession/JoinTok987654"
+    );
+    assert_eq!(
+        sess.session_uri.as_deref(),
+        Some("spotify:socialsession:JoinTok987654")
+    );
+    assert_eq!(sess.owner_id, "host_user");
+    assert_eq!(sess.host_device_id.as_deref(), Some("dev_soloist"));
+    assert!(sess.is_owner);
+    assert!(!sess.queue_only_mode);
+    assert_eq!(
+        sess.members,
+        vec![
+            SpotifyJamMember {
+                id: "host_user".to_string(),
+                username: "host_user".to_string(),
+                display_name: "Alex".to_string(),
+                image_url: None,
+                is_owner: true,
+            },
+            SpotifyJamMember {
+                id: "mem_bob".to_string(),
+                username: "bob".to_string(),
+                display_name: "bob".to_string(),
+                image_url: None,
+                is_owner: false,
+            },
+            SpotifyJamMember {
+                id: "mem_zoe".to_string(),
+                username: "zoe".to_string(),
+                display_name: "Zoe".to_string(),
+                image_url: Some("https://img.example/zoe.jpg".to_string()),
+                is_owner: false,
+            },
+        ]
+    );
+
+    // 4. Parse wrapped v3/camelCase envelope as guest with queue_only_mode enabled
+    let v3_wrapped: serde_json::Value = serde_json::from_str(
+        r#"{
+            "session": {
+                "sessionId": "jam-v3-222",
+                "joinSessionUri": "spotify:socialsession:V3TokenABCDEF",
+                "sessionOwnerId": "dj_host",
+                "hostActiveDeviceId": "dev_host",
+                "queueOnlyMode": "enabled",
+                "sessionMembers": [
+                    { "id": "dj_host", "username": "dj_host", "displayName": "DJ Host" },
+                    { "id": "guest1", "username": "guest1", "displayName": "Guest One" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    let guest_sess = parse_jam_session_json(&v3_wrapped, Some("guest1")).expect("parse v3 Jam");
+    assert_eq!(guest_sess.session_id, "jam-v3-222");
+    assert_eq!(guest_sess.join_token, "V3TokenABCDEF");
+    assert_eq!(
+        guest_sess.share_url,
+        "https://open.spotify.com/socialsession/V3TokenABCDEF"
+    );
+    assert!(!guest_sess.is_owner);
+    assert!(guest_sess.queue_only_mode);
+    assert_eq!(guest_sess.members.len(), 2);
+
+    // Host inferred via current_username when is_session_owner is absent
+    let host_inferred = parse_jam_session_json(&v3_wrapped, Some("dj_host")).expect("host inferred");
+    assert!(host_inferred.is_owner);
+
+    // Empty JSON returns None
+    assert_eq!(parse_jam_session_json(&serde_json::json!({}), None), None);
+}
+
+#[test]
+fn spotify_jam_short_url_redirect_resolution_and_offline_manager_safety() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 2-hop loopback redirect: /short -> /step2 -> https://open.spotify.com/socialsession/RedirectTok777?si=1
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /short ") {
+                        "HTTP/1.1 302 Found\r\nLocation: /step2\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: https://open.spotify.com/socialsession/RedirectTok777?si=1\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let resolved = resolve_jam_redirect_url(&format!("http://{addr}/short"))
+            .await
+            .expect("resolve redirected Jam token");
+        assert_eq!(resolved, "RedirectTok777");
+        server.abort();
+    });
+
+    // Offline manager must start signed-out without spawning/attaching Soloist and shut down cleanly
+    let bus = astoria_audio::SharedAudioBus::new();
+    let mgr = SpotifyManager::start_with_config_offline(bus, QualityTier::Highest, false, 0.8);
+    let snap = mgr.snapshot();
+    assert_eq!(snap.auth, SpotifyAuthState::SignedOut);
+    assert_eq!(snap.soloist_pid, None);
+    assert_eq!(snap.jam, None);
+    assert!(!snap.jam_loading);
+    mgr.shutdown();
 }
