@@ -50,7 +50,7 @@ pub enum UpdateCheckOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppliedUpdate {
-    /// Spawned verified Inno Setup installer (`/SILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`).
+    /// Spawned verified Inno Setup installer (`/SILENT /SP- /CLOSEAPPLICATIONS /RELAUNCH=1`).
     LaunchedInstaller,
     /// Swapped portable `.exe` atomically in-place and spawned the updated binary.
     SwappedPortable,

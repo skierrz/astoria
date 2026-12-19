@@ -13,7 +13,7 @@
 //!   + official Connect cluster vibe signals), and synced Lyrics, paired with Official Spotify
 //!   Soloist for 24-bit/44.1 kHz Lossless FLAC playback + `librespot` fallback
 //! - Native Windows `ITaskbarList3` hover toolbar, 2048-pt Winamp FFT + WASAPI Process Loopback,
-//!   10-band biquad EQ, local FLAC/MP3/Vorbis/Opus/AAC/WAV/AIFF, and zero-gap GUI hot-swap
+//!   10-band biquad EQ, local FLAC/MP3/Vorbis/AAC/ALAC/WAV/AIFF, and zero-gap GUI hot-swap
 
 mod menus;
 mod settings;
@@ -36,7 +36,7 @@ use astoria_engine::{
 };
 use astoria_providers::{
     is_supported_audio_path, is_wsz_path, scan_local_folder, track_from_local_path, ProviderId,
-    QualityTier, Track, TrackSource,
+    QualityTier, Track, TrackSource, SUPPORTED_AUDIO_EXTS,
 };
 use astoria_spotify::{
     active_lyric_line_index, SpotifyAuthState, SpotifyManager, SpotifySnapshot,
@@ -69,9 +69,7 @@ const EQ_PRESETS: [(&str, [f32; 10]); 5] = [
     ("ROCK", [4.0, 3.0, 1.0, -1.0, -1.5, 0.5, 2.5, 3.5, 4.0, 3.5]),
 ];
 
-const AUDIO_PICKER_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "aiff", "aif",
-];
+const AUDIO_PICKER_EXTS: &[&str] = SUPPORTED_AUDIO_EXTS;
 
 #[derive(Debug, Default)]
 struct CliOptions {
