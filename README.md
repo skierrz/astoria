@@ -1,66 +1,124 @@
 # Astoria
 
-Astoria is a lightweight desktop audio player written in Rust. It lets you sign into streaming services such as Spotify and YouTube and play audio at selectable quality (highest available by default) with a smaller CPU and memory footprint than the official desktop and browser clients.
+Astoria is a lightweight desktop music player written in Rust. It combines a native pure-Rust Winamp 2.x Classic (`.wsz`) interface with Spotify Premium streaming and local audio playback, built without Electron, WebView, or Chromium.
+
+## Download (Windows 10/11 x64)
+
+Prebuilt Windows binaries are published on [GitHub Releases](https://github.com/skierrz/astoria/releases/latest):
+
+- **`Astoria-Setup-x64.exe`** - Per-user Windows installer (Start Menu shortcut, optional Desktop shortcut, Add/Remove Programs uninstaller, no administrator elevation required by default).
+- **`Astoria-Windows-x64.exe`** - Standalone portable executable. Statically linked against the Windows CRT, so it requires no Visual C++ Redistributable or installation; double-click to run.
+- **`SHA256SUMS.txt`** - SHA-256 checksums for verifying downloaded binaries.
+
+> **Unsigned binary notice:** Early releases are not yet Authenticode code-signed. Windows Defender SmartScreen may show "Windows protected your PC" on first run; choose **More info -> Run anyway** if you verified the download from GitHub Releases and `SHA256SUMS.txt`.
+
+### Updating
+
+Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) -> `DISPLAY` -> `CHECK FOR UPDATES`** (and **Main Menu -> `Options` -> `Check for Updates...`**). Every update download is verified against `SHA256SUMS.txt` over GitHub HTTPS before replacing the portable binary or running the installer. Settings, cached `.wsz` skins, and account credentials remain in `%LOCALAPPDATA%\astoria\`.
 
 ## Features
 
-- **Streaming services:**
-  - **Spotify Premium:** OAuth 2.0 PKCE sign-in, native `librespot` playback and Spotify Connect receiver support, plus optional official Spotify Soloist integration (24-bit/44.1 kHz lossless FLAC with a user-supplied Soloist API key and binary).
-  - **YouTube and YouTube Music:** Audio-only streaming (`Opus` and `AAC`) with Google TV Device OAuth (`google.com/device`), search, playlists, mixes, and direct URL playback.
-- **Local audio files:** Decodes `flac`, `mp3`, `ogg`, `oga`, `wav`, `m4a`, `aac`, `alac`, `aif`, and `aiff` files and folders.
-- **Selectable quality:** Four tiers (`Highest`, `High`, `Medium`, `Data Saver`), defaulting to `Highest`.
-- **Audio DSP and visualizer:** Shared 10-band biquad equalizer, volume/balance/mono controls, ReplayGain normalization, and a 2048-point FFT spectrum and oscilloscope display.
-- **Interface and skins:**
-  - Classic Winamp `.wsz` skin renderer with a built-in procedural skin (`Astoria Slate`), drag-and-drop `.wsz` loading, and an Archive.org Winamp Skin Museum browser.
-  - Modernized Winamp-proportioned (`275px` wide) stacked interface mode.
-  - Granular scaling from `50%` to `300%` with Crisp (nearest-neighbor) or Smooth (linear) texture filtering.
-- **OS integration:** System media keys (`souvlaki`), Windows taskbar thumbnail transport controls (`ITaskbarList3`), and native macOS top menu bar controls.
+- **Native Winamp Classic Interface (`crates/astoria-engine`, `crates/astoria-wsz`):**
+  - Five independently dockable Winamp windows (`Main`, `EQ`, `Playlist`, `Lyrics`, `Options`) with Winamp 2.91 magnetic docking (`Main` drags the docked cluster; hold `Shift` while dragging `Main` to detach or disable snapping; non-Main windows detach individually).
+  - Per-window `[=]` WindowShade and `[X]` close controls, `REGION.TXT` shaped window cutouts, `25x29px` tiled Playlist and Lyrics resizing, Clutterbar `A` Always-on-Top pinning (`Ctrl+A`), and `50%` to `300%` granular scaling with Smooth (linear) or Crisp (nearest-neighbor) filtering.
+  - Supports standard Winamp 2.x `.wsz` skins. Fetches `base-2.91.wsz` into local app data on first launch (with built-in `Astoria Slate` offline fallback), supports drag-and-drop `.wsz` loading, and includes an Archive.org Winamp Skin Museum browser inside **Preferences (`Ctrl+P`) -> `SKINS`**.
+  - Context-aware `.wsz`-sampled right-click menus for each window and control region.
+- **Spotify Premium (`crates/astoria-spotify`):**
+  - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs, Recently Played, global Spotify catalog Search (`FIND` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic Song Radio tab (`RAD`), Likes and playlist add/remove writes with confirmation feedback, Shuffle / Smart Shuffle and Repeat controls, Autoplay, Spotify Connect device switching, AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
+  - Supports **Official Spotify Soloist** (24-bit/44.1 kHz Lossless FLAC playback with a user-supplied Soloist binary and personal API key configured in **Preferences -> `SPOTIFY`**) as well as built-in `librespot` playback (`320 kbps` Ogg Vorbis) and Connect receiver support.
+- **Local Audio & DSP (`crates/astoria-audio`):**
+  - Plays `flac`, `mp3`, `ogg`, `oga`, `wav`, `m4a`, `aac`, `alac`, `aif`, and `aiff` files and folders via drag-and-drop, file picker (`L`), or command-line arguments.
+  - Four streaming quality tiers (`Highest`, `High`, `Medium`, `Data Saver`), defaulting to `Highest`.
+  - 10-band biquad Equalizer (`EQ`), Auto-Level volume normalization (`EQ AUTO` / ReplayGain), balance, mono downmix, 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback), Windows Taskbar hover transport buttons (`ITaskbarList3`), and OS media keys (`souvlaki`).
 
-## Building and Running
+## Everyday Controls
 
-Astoria builds on Windows, macOS, and Linux with a stable Rust toolchain.
+| Action | Shortcut / Interaction |
+| --- | --- |
+| Play / Pause | `Space` or `C` |
+| Previous / Play / Stop / Next | `Z` / `X` / `V` / `B` |
+| Volume Up / Down | `Up` / `Down` or scroll wheel on Main |
+| Shuffle / Repeat | `S` / `R` |
+| Like / Unlike Now Playing | `H`, Playlist `[+]` / `[-]`, or Taskbar heart |
+| Play Track in Playlist | Double-click row or press `Enter` (single-click selects) |
+| Global Spotify Search | `Ctrl+K` (`FIND` tab) |
+| Filter Current Playlist View | `Ctrl+F` or `/` |
+| Open Preferences (`DISPLAY` / `AUDIO` / `SPOTIFY` / `SKINS`) | `Ctrl+P` or Clutterbar `O` |
+| Pin Always on Top | `Ctrl+A` or Clutterbar `A` |
+| Toggle EQ / Playlist / Lyrics | `Alt+G` / `Alt+E` / `Alt+L` |
+| Open Winamp Skin Museum | `Alt+S` |
+| Open Local Audio Files | `L` or drag files/folders onto any window |
+| Reload UI (Keep Soloist Audio) | `Ctrl+Shift+R` |
+| Detach Main / Disable Snap | Hold `Shift` while dragging |
+| Toggle WindowShade | Double-click any window titlebar or click `[=]` |
+| Context Menus | Right-click Main, Vis, Clock, Transport, EQ, Playlist rows, or Lyrics |
 
-### Linux Dependencies
+## Spotify Soloist Lossless Setup
 
-On Debian/Ubuntu, install the audio and windowing development packages before building:
+Spotify Premium accounts with access to the official Spotify Soloist headless engine can enable 24-bit/44.1 kHz Lossless FLAC playback:
+
+1. Open **Preferences (`Ctrl+P`) -> `SPOTIFY`**.
+2. Click **`DOWNLOAD`** (or **`LOCATE EXE`** if you already have `soloist.exe`) and paste your personal Soloist API key into the key field, then click **`SAVE`**.
+3. Click **`START`** and select **`Astoria`** in your Spotify Connect devices when prompted to pair.
+
+API keys and tokens are stored locally in `%LOCALAPPDATA%\astoria\` and are never committed or transmitted anywhere outside Spotify.
+
+## Building from Source
+
+Requires a stable Rust toolchain.
+
+### Windows (Static CRT Release Build)
+
+```pwsh
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release --locked --bin astoria
+```
+
+### Standard Build & Tests
+
+```sh
+cargo test --workspace --locked
+cargo build --release --locked --bin astoria
+```
+
+### Linux Build Dependencies
+
+On Debian/Ubuntu, install the audio and system development libraries before building or running tests:
 
 ```sh
 sudo apt-get install -y pkg-config libasound2-dev libfontconfig1-dev \
   libwayland-dev libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev
 ```
 
-### Build and Run
-
-```sh
-cargo run --release --bin astoria
-```
-
 ### Command-Line Options
 
 ```sh
-astoria [--classic | --modern] [--skin <path.wsz>] [--1x | --2x | --scale <50..300>] [--smooth | --crisp] [files...]
+astoria [--skin <path.wsz>] [--exit-after-ms <ms>] [skin.wsz | audio files or folders...]
 ```
 
-Passing `.wsz` or audio file paths directly as positional arguments loads the skin or queues the audio files on startup.
-
-### Environment Overrides
-
-- `ASTORIA_YT_CLIENT_ID` and `ASTORIA_YT_CLIENT_SECRET`: Optional YouTube TV Device OAuth client credentials (if unset, Astoria discovers the public YouTube TV client configuration at runtime).
+Positional `.wsz` paths load the skin on startup; positional audio files or folders are added to the local playlist and started automatically.
 
 ## Workspace Layout
 
 | Crate | Role |
 | --- | --- |
-| `crates/astoria-app` | Desktop GUI binary (`astoria`), settings, skin cache, and OS integrations |
-| `crates/astoria-audio` | Audio decoding (`symphonia`), `cpal` output, 10-band EQ, FFT visualizer, and OS media controls |
-| `crates/astoria-providers` | Shared track, quality tier, and local file scanning types |
-| `crates/astoria-spotify` | Spotify OAuth PKCE, `librespot` playback/Connect, and Soloist integration |
-| `crates/astoria-youtube` | YouTube / YouTube Music audio extraction, streaming, and TV Device OAuth |
-| `crates/astoria-wsz` | Winamp 2.x `.wsz` skin parser, renderer, hit-tester, and built-in `Astoria Slate` skin |
+| `crates/astoria-app` | Desktop binary (`astoria`), Winamp menus and Options drawer, settings, Skin Museum, Windows taskbar toolbar, and GitHub Releases updater |
+| `crates/astoria-engine` | Pure-Rust dirty-rect compositor, fixed-point scaler, Winamp 2.91 5-window magnetic docking engine, and native Win32 host |
+| `crates/astoria-wsz` | Winamp 2.x `.wsz` skin archive parser, pixel renderer, hit-tester, palette sampler, and built-in `Astoria Slate` skin |
+| `crates/astoria-audio` | `symphonia` decoder, `cpal` output, 10-band EQ, ReplayGain, 2048-pt FFT visualizer, WASAPI loopback tap, and OS media controls |
+| `crates/astoria-providers` | Shared track, quality tier, and local audio folder scanner types |
+| `crates/astoria-spotify` | Spotify OAuth PKCE, native `spclient` / Web API library & Connect, synced lyrics, `librespot` playback, and official Soloist bridge |
+| `crates/astoria-youtube` | Pure-Rust YouTube / YouTube Music audio extraction and TV Device OAuth library (UI integration planned) |
 
-## Status
+## Platform Status
 
-Active development. Local playback, Spotify Premium, YouTube / YouTube Music, and `.wsz` skin rendering are implemented and tested on Windows, macOS, and Linux in CI. Additional streaming providers (Apple Music, Tidal, Amazon Music) are not yet implemented.
+- **Windows (`x86_64`):** Full native Win32 GUI (`astoria-engine`), standalone static-CRT executable, Inno Setup installer, and built-in updater.
+- **macOS (`arm64`) & Linux (`x86_64`):** All workspace crates compile and pass tests in CI; native AppKit (`macOS`) and X11/Wayland (`Linux`) window hosts for `astoria-engine` are planned and not yet implemented.
+- **YouTube / YouTube Music:** Core extraction and OAuth live in `crates/astoria-youtube`; wiring YouTube into the `astoria-engine` UI is planned next.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
 
 ## Disclaimer
 
