@@ -13,7 +13,10 @@ use astoria_engine::{
     DialogButton, DialogItem, DialogSpec, DockLayout, MoveResizeMode, ScaleQuality,
 };
 use astoria_providers::{QualityTier, Track};
-use astoria_spotify::{SoloistStatus, SpotifyAuthState, SpotifySnapshot};
+use astoria_spotify::{
+    SoloistStatus, SpotifyAuthState, SpotifyDevice, SpotifyJamMember, SpotifyJamSession,
+    SpotifySnapshot,
+};
 use astoria_wsz::{ClassicPlTab, ClassicVisMode};
 
 use crate::settings::{AppSettings, SCALE_PRESETS};
@@ -51,7 +54,11 @@ pub enum OptionsSkinSubtab {
 pub struct OptionsWindowState {
     pub tab: OptionsTab,
     pub skin_subtab: OptionsSkinSubtab,
+    pub audio_scroll: usize,
+    pub spotify_scroll: usize,
     pub local_skins_scroll: usize,
+    pub jam_link_input: String,
+    pub jam_link_focused: bool,
     pub soloist_key_input: String,
     pub soloist_key_focused: bool,
     pub museum_query: String,
@@ -67,7 +74,11 @@ impl Default for OptionsWindowState {
         Self {
             tab: OptionsTab::Display,
             skin_subtab: OptionsSkinSubtab::Local,
+            audio_scroll: 0,
+            spotify_scroll: 0,
             local_skins_scroll: 0,
+            jam_link_input: String::new(),
+            jam_link_focused: false,
             soloist_key_input: String::new(),
             soloist_key_focused: false,
             museum_query: String::new(),
@@ -144,6 +155,10 @@ pub struct MenuBuildContext<'a> {
     pub drill_playlist_editable: bool,
     pub options_tab: OptionsTab,
     pub update_state: &'a UpdateUiState,
+    pub output_devices: &'a [String],
+    pub default_output_device: Option<&'a str>,
+    pub active_output_device: Option<&'a str>,
+    pub remote_volume_override: Option<(&'a str, u8)>,
 }
 
 fn row(id: &str, label: impl Into<String>, right: impl Into<String>, active: bool) -> DialogItem {
@@ -181,6 +196,78 @@ fn skin_display_name(path: &PathBuf) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("Skin")
         .replace('_', " ")
+}
+
+pub(crate) fn connect_device_tag(dev: &SpotifyDevice) -> &'static str {
+    if dev.is_social_connect {
+        return "[JAM]";
+    }
+    match dev.device_type.trim().to_ascii_lowercase().as_str() {
+        "computer" | "pc" => "[PC]",
+        "smartphone" | "phone" | "tablet" => "[PHONE]",
+        "tv" | "cast_video" | "castvideo" | "game_console" | "gameconsole" => "[TV]",
+        "speaker" | "avr" | "stb" | "audio_dongle" | "audiodongle" | "cast_audio"
+        | "castaudio" | "automobile" | "car" => "[SPEAKER]",
+        _ => "[SPEAKER]",
+    }
+}
+
+pub(crate) fn format_connect_device_name(dev: &SpotifyDevice, soloist_is_active: bool) -> String {
+    let name = dev.name.trim();
+    if let Some(out) = dev
+        .audio_output_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if name.is_empty() || name.eq_ignore_ascii_case(out) {
+            return out.to_string();
+        }
+        return format!("{name} ({out})");
+    }
+    if soloist_is_active && name.eq_ignore_ascii_case("Astoria") {
+        return "Astoria (Soloist)".to_string();
+    }
+    if !name.is_empty() {
+        name.to_string()
+    } else {
+        "Spotify Device".to_string()
+    }
+}
+
+pub(crate) fn is_external_connect_device(dev: &SpotifyDevice) -> bool {
+    dev.is_active && !dev.name.trim().eq_ignore_ascii_case("Astoria")
+}
+
+pub(crate) fn effective_device_volume(
+    dev: &SpotifyDevice,
+    override_vol: Option<(&str, u8)>,
+) -> Option<u8> {
+    if let Some((oid, pct)) = override_vol {
+        if oid == dev.id {
+            return Some(pct.min(100));
+        }
+    }
+    dev.volume_percent.map(|v| v.min(100) as u8)
+}
+
+pub(crate) fn jam_member_display(member: &SpotifyJamMember) -> &str {
+    let disp = member.display_name.trim();
+    if !disp.is_empty() {
+        return disp;
+    }
+    let user = member.username.trim();
+    if !user.is_empty() {
+        return user;
+    }
+    member.id.as_str()
+}
+
+pub(crate) fn format_jam_status(jam: &SpotifyJamSession) -> String {
+    let count = jam.members.len().max(1);
+    let noun = if count == 1 { "listener" } else { "listeners" };
+    let role = if jam.is_owner { "Host" } else { "Guest" };
+    format!("Jam Active ({count} {noun}) [{role}]")
 }
 
 /// Builds the embedded `DialogSpec` rendered inside the 5th dockable Winamp `GEN.BMP` Options window.
@@ -327,60 +414,112 @@ pub fn build_options_window_spec(
             }
         }
         OptionsTab::Audio => {
+            let body_chars = ((interior_w.saturating_sub(24)) / 6).max(20) as usize;
+            let mut body: Vec<DialogItem> = Vec::new();
             let q = ctx.settings.quality;
-            items.push(DialogItem::Header {
+
+            body.push(DialogItem::Header {
+                text: "LOCAL AUDIO OUTPUT".to_string(),
+                right_button: Some(("audio:refresh_outputs".to_string(), "REFRESH".to_string())),
+            });
+            body.push(DialogItem::Label {
+                text: "Local/librespot use selected device.\nSoloist uses Windows default output."
+                    .to_string(),
+                muted: true,
+                accent: false,
+            });
+            let default_is_active = ctx.active_output_device.is_none();
+            let default_lbl = match ctx.default_output_device {
+                Some(name) if !name.trim().is_empty() => format!(
+                    "System Default ({})",
+                    truncate_line(name.trim(), body_chars.saturating_sub(20).max(8))
+                ),
+                _ => "System Default".to_string(),
+            };
+            body.push(row(
+                "audio:out_default",
+                check_label(default_is_active, &default_lbl),
+                if default_is_active { "ACTIVE" } else { "" },
+                default_is_active,
+            ));
+            for (idx, dev_name) in ctx.output_devices.iter().enumerate() {
+                let is_sel = ctx.active_output_device == Some(dev_name.as_str());
+                body.push(row(
+                    &format!("audio:out:{idx}"),
+                    check_label(
+                        is_sel,
+                        &truncate_line(dev_name, body_chars.saturating_sub(10).max(12)),
+                    ),
+                    if is_sel { "ACTIVE" } else { "" },
+                    is_sel,
+                ));
+            }
+            if let Some(ref saved) = ctx.settings.output_device {
+                if !ctx.output_devices.iter().any(|d| d == saved) {
+                    body.push(DialogItem::Label {
+                        text: format!(
+                            "Saved \"{}\" offline\n(using Windows default output).",
+                            truncate_line(saved, body_chars.saturating_sub(16).max(12))
+                        ),
+                        muted: true,
+                        accent: false,
+                    });
+                }
+            }
+            body.push(DialogItem::Divider);
+            body.push(DialogItem::Header {
                 text: "STREAMING QUALITY".to_string(),
                 right_button: None,
             });
-            items.push(row(
+            body.push(row(
                 "opt:qual_highest",
                 check_label(q == QualityTier::Highest, "Highest (FLAC 24-bit / 320k)"),
                 "",
                 q == QualityTier::Highest,
             ));
-            items.push(row(
+            body.push(row(
                 "opt:qual_high",
                 check_label(q == QualityTier::High, "High (320 kbps)"),
                 "",
                 q == QualityTier::High,
             ));
-            items.push(row(
+            body.push(row(
                 "opt:qual_med",
                 check_label(q == QualityTier::Medium, "Medium (160 kbps)"),
                 "",
                 q == QualityTier::Medium,
             ));
-            items.push(row(
+            body.push(row(
                 "opt:qual_low",
                 check_label(q == QualityTier::DataSaver, "Data Saver (96 kbps)"),
                 "",
                 q == QualityTier::DataSaver,
             ));
-            items.push(DialogItem::Divider);
-            items.push(row(
+            body.push(DialogItem::Divider);
+            body.push(row(
                 "opt:toggle_norm",
                 check_label(ctx.settings.normalize, "Auto-Level (Volume Normalization)"),
                 "EQ AUTO",
                 ctx.settings.normalize,
             ));
-            items.push(row(
+            body.push(row(
                 "opt:toggle_mono",
                 check_label(ctx.settings.mono, "Mono Downmix"),
                 "",
                 ctx.settings.mono,
             ));
-            items.push(row(
+            body.push(row(
                 "eq:toggle_on",
                 check_label(ctx.settings.eq_enabled, "10-Band Equalizer"),
                 "EQ ON",
                 ctx.settings.eq_enabled,
             ));
-            items.push(DialogItem::Divider);
-            items.push(DialogItem::Header {
+            body.push(DialogItem::Divider);
+            body.push(DialogItem::Header {
                 text: "VISUALIZER & EQ PRESET".to_string(),
                 right_button: Some(("eq:reset_flat".to_string(), "FLAT".to_string())),
             });
-            items.push(DialogItem::ButtonRow(vec![
+            body.push(DialogItem::ButtonRow(vec![
                 DialogButton::new("vis:spectrum", "SPECTRUM")
                     .with_active(ctx.vis_mode == ClassicVisMode::Spectrum),
                 DialogButton::new("vis:osc", "OSC")
@@ -388,7 +527,7 @@ pub fn build_options_window_spec(
                 DialogButton::new("vis:off", "OFF")
                     .with_active(ctx.vis_mode == ClassicVisMode::Off),
             ]));
-            items.push(DialogItem::ButtonRow(
+            body.push(DialogItem::ButtonRow(
                 EQ_PRESET_NAMES
                     .iter()
                     .enumerate()
@@ -398,9 +537,21 @@ pub fn build_options_window_spec(
                     })
                     .collect(),
             ));
+
+            let scroll_h = interior_h.saturating_sub(28).max(80);
+            items.push(DialogItem::ScrollRegion {
+                id: "opt_audio_scroll".to_string(),
+                height: scroll_h,
+                scroll_offset: state.audio_scroll,
+                rows: body,
+            });
         }
         OptionsTab::Spotify => {
             let sp = ctx.spotify;
+            let body_chars = ((interior_w.saturating_sub(24)) / 6).max(20) as usize;
+            let mut body: Vec<DialogItem> = Vec::new();
+            let is_connected = matches!(sp.auth, SpotifyAuthState::Connected { .. });
+
             match &sp.auth {
                 SpotifyAuthState::Connected { username } => {
                     let mode = if sp.soloist_is_active {
@@ -410,30 +561,30 @@ pub fn build_options_window_spec(
                     } else {
                         "spclient".to_string()
                     };
-                    items.push(DialogItem::Label {
-                        text: truncate_line(&format!("Signed in: @{username} ({mode})"), chars_cap),
+                    body.push(DialogItem::Label {
+                        text: truncate_line(&format!("Signed in: @{username} ({mode})"), body_chars),
                         muted: false,
                         accent: true,
                     });
-                    items.push(DialogItem::ButtonRow(vec![
+                    body.push(DialogItem::ButtonRow(vec![
                         DialogButton::new("sp:refresh_all", "REFRESH"),
-                        DialogButton::new("sp:tab_devices", "DEVICES"),
+                        DialogButton::new("sp:tab_devices", "CONNECT & JAM"),
                         DialogButton::new("sp:sign_out", "SIGN OUT"),
                     ]));
                 }
                 SpotifyAuthState::WaitingForBrowser => {
-                    items.push(DialogItem::Label {
+                    body.push(DialogItem::Label {
                         text: "Waiting for browser sign-in...".to_string(),
                         muted: false,
                         accent: true,
                     });
-                    items.push(DialogItem::ButtonRow(vec![DialogButton::new(
+                    body.push(DialogItem::ButtonRow(vec![DialogButton::new(
                         "sp:cancel_auth",
                         "CANCEL SIGN-IN",
                     )]));
                 }
                 SpotifyAuthState::Connecting => {
-                    items.push(DialogItem::Label {
+                    body.push(DialogItem::Label {
                         text: "Connecting to Spotify...".to_string(),
                         muted: false,
                         accent: true,
@@ -441,28 +592,189 @@ pub fn build_options_window_spec(
                 }
                 SpotifyAuthState::SignedOut | SpotifyAuthState::Error(_) => {
                     if let SpotifyAuthState::Error(err) = &sp.auth {
-                        items.push(DialogItem::Label {
-                            text: truncate_line(err, chars_cap),
+                        body.push(DialogItem::Label {
+                            text: truncate_line(err, body_chars),
                             muted: true,
                             accent: false,
                         });
                     }
-                    items.push(DialogItem::ButtonRow(vec![
+                    body.push(DialogItem::ButtonRow(vec![
                         DialogButton::new("sp:sign_in", "SIGN IN TO SPOTIFY").with_accent(true),
                     ]));
                 }
             }
-            items.push(row(
+
+            if is_connected {
+                body.push(DialogItem::Divider);
+                body.push(DialogItem::Header {
+                    text: "SPOTIFY CONNECT".to_string(),
+                    right_button: Some(("dev:refresh".to_string(), "SYNC".to_string())),
+                });
+                let active_dev = sp.devices.iter().find(|d| d.is_active);
+                if let Some(dev) = active_dev {
+                    let disp = format_connect_device_name(dev, sp.soloist_is_active);
+                    let vol_tag = effective_device_volume(dev, ctx.remote_volume_override)
+                        .map(|v| format!(" [{v}%]"))
+                        .unwrap_or_default();
+                    let name_cap = body_chars
+                        .saturating_sub(8 + vol_tag.len())
+                        .max(10);
+                    body.push(DialogItem::Label {
+                        text: format!("Active: {}{}", truncate_line(&disp, name_cap), vol_tag),
+                        muted: false,
+                        accent: true,
+                    });
+                    if is_external_connect_device(dev) {
+                        body.push(DialogItem::ButtonRow(vec![
+                            DialogButton::new("dev:vol_down", "VOL -10%"),
+                            DialogButton::new("dev:vol_up", "VOL +10%"),
+                        ]));
+                    }
+                } else if sp.soloist_is_active {
+                    body.push(DialogItem::Label {
+                        text: "Active: Astoria (Soloist)".to_string(),
+                        muted: false,
+                        accent: true,
+                    });
+                } else {
+                    body.push(DialogItem::Label {
+                        text: "Active: No active device".to_string(),
+                        muted: true,
+                        accent: false,
+                    });
+                }
+                if sp.devices.is_empty() {
+                    body.push(DialogItem::Label {
+                        text: "No Connect devices found (click SYNC).".to_string(),
+                        muted: true,
+                        accent: false,
+                    });
+                } else {
+                    for dev in &sp.devices {
+                        let disp = format_connect_device_name(dev, sp.soloist_is_active);
+                        body.push(row(
+                            &format!("dev:pick:{}", dev.id),
+                            check_label(
+                                dev.is_active,
+                                &truncate_line(&disp, body_chars.saturating_sub(11).max(12)),
+                            ),
+                            connect_device_tag(dev),
+                            dev.is_active,
+                        ));
+                    }
+                }
+
+                body.push(DialogItem::Divider);
+                body.push(DialogItem::Header {
+                    text: "SPOTIFY JAM".to_string(),
+                    right_button: Some(("jam:refresh".to_string(), "SYNC".to_string())),
+                });
+                if sp.jam_loading {
+                    body.push(DialogItem::Label {
+                        text: "Syncing Spotify Jam...".to_string(),
+                        muted: false,
+                        accent: true,
+                    });
+                }
+                if let Some(ref jam) = sp.jam {
+                    body.push(DialogItem::Label {
+                        text: truncate_line(&format_jam_status(jam), body_chars),
+                        muted: false,
+                        accent: true,
+                    });
+                    if jam.is_owner {
+                        let guests_can_ctrl = !jam.queue_only_mode;
+                        body.push(DialogItem::ButtonRow(vec![
+                            DialogButton::new("jam:copy_link", "COPY LINK").with_accent(true),
+                            DialogButton::new(
+                                "jam:toggle_guest_ctrl",
+                                if guests_can_ctrl {
+                                    "GUESTS: CTRL"
+                                } else {
+                                    "GUESTS: QUEUE"
+                                },
+                            )
+                            .with_active(guests_can_ctrl),
+                            DialogButton::new("jam:end", "END JAM"),
+                        ]));
+                    } else {
+                        body.push(DialogItem::ButtonRow(vec![
+                            DialogButton::new("jam:copy_link", "COPY LINK").with_accent(true),
+                            DialogButton::new("jam:leave", "LEAVE JAM"),
+                        ]));
+                    }
+                    for member in &jam.members {
+                        let mname = jam_member_display(member);
+                        if member.is_owner {
+                            body.push(DialogItem::Label {
+                                text: format!(
+                                    "* {} [HOST]",
+                                    truncate_line(mname, body_chars.saturating_sub(9).max(10))
+                                ),
+                                muted: false,
+                                accent: false,
+                            });
+                        } else if jam.is_owner {
+                            body.push(DialogItem::MenuRow {
+                                id: format!("jam:kick:{}", member.id),
+                                label: format!(
+                                    "  {}",
+                                    truncate_line(mname, body_chars.saturating_sub(9).max(10))
+                                ),
+                                right_label: String::new(),
+                                active: false,
+                                accent: false,
+                                right_actions: vec![(
+                                    format!("jam:kick:{}", member.id),
+                                    "KICK".to_string(),
+                                    false,
+                                )],
+                            });
+                        } else {
+                            body.push(DialogItem::Label {
+                                text: format!(
+                                    "  {} [GUEST]",
+                                    truncate_line(mname, body_chars.saturating_sub(10).max(10))
+                                ),
+                                muted: true,
+                                accent: false,
+                            });
+                        }
+                    }
+                } else {
+                    body.push(DialogItem::Label {
+                        text: "Listen with friends anywhere.".to_string(),
+                        muted: true,
+                        accent: false,
+                    });
+                    body.push(DialogItem::ButtonRow(vec![
+                        DialogButton::new("jam:start", "START A JAM").with_accent(true),
+                        DialogButton::new("jam:join_clipboard", "PASTE & JOIN"),
+                    ]));
+                }
+                body.push(DialogItem::TextInput {
+                    id: "jam_link".to_string(),
+                    placeholder: "Paste Jam link or code...".to_string(),
+                    value: state.jam_link_input.clone(),
+                    focused: state.jam_link_focused,
+                    masked: false,
+                    submit_id: "jam:join_input".to_string(),
+                    submit_label: "JOIN JAM".to_string(),
+                });
+            }
+
+            body.push(DialogItem::Divider);
+            body.push(row(
                 "sp:toggle_autoplay",
                 check_label(sp.autoplay_enabled, "Spotify Autoplay Similar"),
                 "",
                 sp.autoplay_enabled,
             ));
-            items.push(DialogItem::ButtonRow(vec![
+            body.push(DialogItem::ButtonRow(vec![
                 DialogButton::new("sp:start_dj", "AI DJ (DJ X)").with_active(sp.is_dj_active),
                 DialogButton::new("sp:dj_next_vibe", "SWITCH VIBE"),
             ]));
-            items.push(DialogItem::Divider);
+            body.push(DialogItem::Divider);
 
             // Inline Official Spotify Soloist Lossless Engine setup
             let status_line = match &sp.soloist_status {
@@ -477,7 +789,7 @@ pub fn build_options_window_spec(
                     format!("ACTIVE: {} {} kbps Lossless", sp.codec, sp.bitrate_kbps)
                 }
                 SoloistStatus::BuildExpired => "Build expired - click DOWNLOAD".to_string(),
-                SoloistStatus::Error(e) => format!("Err: {}", truncate_line(e, chars_cap)),
+                SoloistStatus::Error(e) => format!("Err: {}", truncate_line(e, body_chars)),
             };
             let bin_key_line = format!(
                 "Bin: {} | Key: {}",
@@ -492,16 +804,16 @@ pub fn build_options_window_spec(
                     "Not set"
                 }
             );
-            items.push(DialogItem::Header {
+            body.push(DialogItem::Header {
                 text: "SOLOIST LOSSLESS ENGINE".to_string(),
                 right_button: Some(("solo:docs".to_string(), "DOCS".to_string())),
             });
-            items.push(DialogItem::Label {
-                text: format!("{}\n{}", truncate_line(&status_line, chars_cap), bin_key_line),
+            body.push(DialogItem::Label {
+                text: format!("{}\n{}", truncate_line(&status_line, body_chars), bin_key_line),
                 muted: false,
                 accent: sp.soloist_is_active || sp.audio_key_blocked,
             });
-            items.push(DialogItem::ButtonRow(vec![
+            body.push(DialogItem::ButtonRow(vec![
                 DialogButton::new("solo:download", "DOWNLOAD")
                     .with_accent(!sp.soloist_binary_installed),
                 DialogButton::new("solo:browse", "LOCATE EXE"),
@@ -512,7 +824,7 @@ pub fn build_options_window_spec(
                         .with_accent(sp.soloist_binary_installed && sp.soloist_has_api_key)
                 },
             ]));
-            items.push(DialogItem::TextInput {
+            body.push(DialogItem::TextInput {
                 id: "soloist_key".to_string(),
                 placeholder: "Paste Soloist API key + Save...".to_string(),
                 value: state.soloist_key_input.clone(),
@@ -522,11 +834,19 @@ pub fn build_options_window_spec(
                 submit_label: "SAVE".to_string(),
             });
             if sp.soloist_has_api_key {
-                items.push(DialogItem::ButtonRow(vec![DialogButton::new(
+                body.push(DialogItem::ButtonRow(vec![DialogButton::new(
                     "solo:clear_key",
                     "CLEAR SAVED KEY",
                 )]));
             }
+
+            let scroll_h = interior_h.saturating_sub(28).max(80);
+            items.push(DialogItem::ScrollRegion {
+                id: "opt_spotify_scroll".to_string(),
+                height: scroll_h,
+                scroll_offset: state.spotify_scroll,
+                rows: body,
+            });
         }
         OptionsTab::Skins => {
             items.push(DialogItem::ButtonRow(vec![
@@ -826,7 +1146,7 @@ fn build_main_menu(sub: &MainSubmenu, ctx: &MenuBuildContext<'_>) -> DialogSpec 
                     });
                     items.push(DialogItem::Divider);
                     items.push(row("sp:soloist_setup", "Soloist Lossless Setup...", "", false));
-                    items.push(row("sp:tab_devices", "Connect Devices...", ">", false));
+                    items.push(row("sp:tab_devices", "Connect & Jam...", "C+S+D", false));
                     items.push(row("sp:start_dj", "Start Spotify AI DJ", "", ctx.spotify.is_dj_active));
                     items.push(row("sp:dj_next_vibe", "Switch AI DJ Vibe", "", false));
                     items.push(row(
@@ -1428,7 +1748,7 @@ fn build_options_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
         ),
         row(
             "optwin:tab:spotify",
-            check_label(ctx.options_tab == OptionsTab::Spotify, "Spotify & Soloist"),
+            check_label(ctx.options_tab == OptionsTab::Spotify, "Spotify, Connect & Jam"),
             "",
             ctx.options_tab == OptionsTab::Spotify,
         ),
@@ -1553,7 +1873,7 @@ fn build_pl_misc_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
             "Alt+L",
             false,
         ),
-        row("sp:tab_devices", "Connect Devices...", ">", false),
+        row("sp:tab_devices", "Connect & Jam...", "C+S+D", false),
     ];
     if ctx.has_now_playing_spotify {
         items.push(row("sp:copy_now_link", "Copy Now Playing Link", "", false));
@@ -1595,36 +1915,150 @@ fn build_pl_list_opts_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
 }
 
 fn build_devices_menu(ctx: &MenuBuildContext<'_>) -> DialogSpec {
+    let sp = ctx.spotify;
     let mut items = vec![
         DialogItem::Label {
-            text: "SPOTIFY CONNECT DEVICES".to_string(),
+            text: "SPOTIFY CONNECT & JAM".to_string(),
             muted: false,
             accent: true,
         },
         DialogItem::Divider,
     ];
-    if !matches!(ctx.spotify.auth, SpotifyAuthState::Connected { .. }) {
+
+    if !matches!(sp.auth, SpotifyAuthState::Connected { .. }) {
         items.push(accent_row("sp:sign_in", "Sign In to Spotify...", ""));
-    } else if ctx.spotify.devices.is_empty() {
+    } else {
+        // Active Device header + optional remote volume controls
+        let active_dev = sp.devices.iter().find(|d| d.is_active);
+        if let Some(dev) = active_dev {
+            let disp = format_connect_device_name(dev, sp.soloist_is_active);
+            let vol_suffix = effective_device_volume(dev, ctx.remote_volume_override)
+                .map(|v| format!(" [{v}%]"))
+                .unwrap_or_default();
+            let cap = 31usize.saturating_sub(vol_suffix.len()).max(10);
+            items.push(DialogItem::Label {
+                text: format!("Active: {}{}", truncate_line(&disp, cap), vol_suffix),
+                muted: false,
+                accent: true,
+            });
+            if is_external_connect_device(dev) {
+                items.push(DialogItem::ButtonRow(vec![
+                    DialogButton::new("dev:vol_down", "VOL -10%"),
+                    DialogButton::new("dev:vol_up", "VOL +10%"),
+                ]));
+            }
+        } else if sp.soloist_is_active {
+            items.push(DialogItem::Label {
+                text: "Active: Astoria (Soloist)".to_string(),
+                muted: false,
+                accent: true,
+            });
+        } else {
+            items.push(DialogItem::Label {
+                text: "Active: No active device".to_string(),
+                muted: true,
+                accent: false,
+            });
+        }
+
+        items.push(DialogItem::Divider);
+
+        // Spotify Jam section right under the active device
+        if sp.jam_loading {
+            items.push(DialogItem::Label {
+                text: "Syncing Spotify Jam...".to_string(),
+                muted: false,
+                accent: true,
+            });
+        }
+        if let Some(ref jam) = sp.jam {
+            items.push(DialogItem::Label {
+                text: truncate_line(&format_jam_status(jam), 38),
+                muted: false,
+                accent: true,
+            });
+            items.push(accent_row("jam:copy_link", "Copy Jam Invite Link", "COPY"));
+            if jam.is_owner {
+                let guests_can_ctrl = !jam.queue_only_mode;
+                items.push(row(
+                    "jam:toggle_guest_ctrl",
+                    format!(
+                        "Allow Guests to Control: {}",
+                        if guests_can_ctrl { "ON" } else { "OFF" }
+                    ),
+                    "",
+                    guests_can_ctrl,
+                ));
+                for member in jam.members.iter().filter(|m| !m.is_owner) {
+                    let mname = jam_member_display(member);
+                    items.push(row(
+                        &format!("jam:kick:{}", member.id),
+                        format!("Kick {}", truncate_line(mname, 24)),
+                        "KICK",
+                        false,
+                    ));
+                }
+                items.push(row("jam:end", "End Jam", "", false));
+            } else {
+                items.push(row("jam:leave", "Leave Jam", "", false));
+            }
+        } else {
+            items.push(DialogItem::Label {
+                text: "Spotify Jam - Listen with friends".to_string(),
+                muted: true,
+                accent: false,
+            });
+            items.push(accent_row("jam:start", "Start a Jam", "COPY LINK"));
+            items.push(row(
+                "jam:join_clipboard",
+                "Join Jam from Clipboard",
+                "PASTE",
+                false,
+            ));
+        }
+
+        items.push(DialogItem::Divider);
+
+        // Connect Devices list with type tags and 1-click transfer
         items.push(DialogItem::Label {
-            text: "No active Connect devices found.".to_string(),
+            text: "CONNECT DEVICES".to_string(),
             muted: true,
             accent: false,
         });
-    } else {
-        for dev in &ctx.spotify.devices {
-            items.push(row(
-                &format!("dev:pick:{}", dev.id),
-                check_label(dev.is_active, &truncate_line(&dev.name, 22)),
-                dev.device_type.to_ascii_uppercase(),
-                dev.is_active,
-            ));
+        if sp.devices.is_empty() {
+            items.push(DialogItem::Label {
+                text: "No active Connect devices found.".to_string(),
+                muted: true,
+                accent: false,
+            });
+        } else {
+            for dev in &sp.devices {
+                let disp = format_connect_device_name(dev, sp.soloist_is_active);
+                items.push(row(
+                    &format!("dev:pick:{}", dev.id),
+                    check_label(dev.is_active, &truncate_line(&disp, 25)),
+                    connect_device_tag(dev),
+                    dev.is_active,
+                ));
+            }
         }
     }
+
     items.push(DialogItem::Divider);
-    items.push(row("dev:refresh", "Refresh Devices", "", false));
-    items.push(row("win:open_options:spotify", "Soloist Lossless Setup...", "", false));
-    DialogSpec::context_menu(214).with_items(items)
+    items.push(row("dev:refresh", "Refresh Devices & Jam", "", false));
+    items.push(row(
+        "win:open_options:audio",
+        "Local Audio Output...",
+        "",
+        false,
+    ));
+    items.push(row(
+        "win:open_options:spotify",
+        "Soloist Lossless Setup...",
+        "",
+        false,
+    ));
+    DialogSpec::context_menu(244).with_items(items)
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {

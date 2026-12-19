@@ -24,12 +24,12 @@ Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) 
   - Supports standard Winamp 2.x `.wsz` skins. Fetches `base-2.91.wsz` into local app data on first launch (with built-in `Astoria Slate` offline fallback), supports drag-and-drop `.wsz` loading, and includes an Archive.org Winamp Skin Museum browser inside **Preferences (`Ctrl+P`) -> `SKINS`**.
   - Context-aware `.wsz`-sampled right-click menus for each window and control region.
 - **Spotify Premium (`crates/astoria-spotify`):**
-  - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs (batched metadata loading with local disk cache and virtualized scrolling for large libraries), Recently Played, global Spotify catalog Search (`SEARCH` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic personalized Song Radio (`RADIO`, seed track first, with Spotify steering pills), Likes and playlist add/remove writes with confirmation feedback, Shuffle and Repeat controls (reflecting active Smart Shuffle state from Spotify), Spotify Connect device switching, AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
+  - OAuth 2.0 PKCE browser sign-in, live Queue (with previous, current, and upcoming tracks), Playlists, Liked Songs (batched metadata loading with local disk cache and virtualized scrolling for large libraries), Recently Played, global Spotify catalog Search (`SEARCH` / `Ctrl+K`), instant in-list Filter (`Ctrl+F` / `/`), dynamic personalized Song Radio (`RADIO`, seed track first, with Spotify steering pills), Likes and playlist add/remove writes with confirmation feedback, Shuffle and Repeat controls (reflecting active Smart Shuffle state from Spotify), Spotify Connect device switching (with active output labels and remote device volume controls), Spotify Jam sessions (start a Jam with clipboard invite link, join from an invite link or code, toggle guest playback control, remove listeners, end or leave a Jam), AI DJ (`DJ X`) with official Connect vibe-switch signals, and click-to-seek Synced Lyrics.
   - Four streaming quality tiers (`Highest`, `High`, `Medium`, `Data Saver`, defaulting to `Highest`): under Official Soloist these select 24-bit/44.1 kHz FLAC / `320k` / `160k` / `96k`; under `librespot` they map to `320k` / `160k` / `96k` / `96k`.
   - Supports **Official Spotify Soloist** (24-bit/44.1 kHz Lossless FLAC playback using your personal Soloist API key and the official `soloist.exe` binary, downloadable in-app from **Preferences -> `SPOTIFY`**) as well as built-in `librespot` playback (`320 kbps` Ogg Vorbis) and Connect receiver support.
 - **Local Audio & DSP (`crates/astoria-audio`):**
   - Plays FLAC (`.flac`), MP3 (`.mp3`), Ogg Vorbis (`.ogg`, `.oga`), WAV (`.wav`), M4A (`.m4a`, including AAC and ALAC), AAC (`.aac`), ALAC (`.alac`), and AIFF (`.aif`, `.aiff`) files via drag-and-drop, file picker (`L`), menus, or command-line arguments (and folders via drag-and-drop, menus, or command-line arguments).
-  - 10-band biquad Equalizer (`EQ`), balance, and mono downmix for local files and `librespot` playback; Auto-Level volume normalization (`EQ AUTO` / ReplayGain) across local, `librespot`, and Soloist playback; 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback); Windows Taskbar hover transport buttons (`ITaskbarList3`); and OS media keys (`souvlaki`).
+  - 10-band biquad Equalizer (`EQ`), balance, and mono downmix for local files and `librespot` playback; selectable local audio output device in **Preferences (`Ctrl+P`) -> `AUDIO`** for local files and `librespot` (Official Soloist uses the Windows default audio output); Auto-Level volume normalization (`EQ AUTO` / ReplayGain) across local, `librespot`, and Soloist playback; 2048-point FFT spectrum and oscilloscope visualizer (with Windows WASAPI Process Loopback capture during Soloist playback); Windows Taskbar hover transport buttons (`ITaskbarList3`); and OS media controls with album cover art (`souvlaki`).
 
 ## Everyday Controls
 
@@ -45,6 +45,7 @@ Astoria includes a built-in GitHub Releases updater in **Preferences (`Ctrl+P`) 
 | Global Spotify Search | `Ctrl+K` (`SEARCH` tab) |
 | Filter Current Playlist View | `Ctrl+F` or `/` |
 | Open Preferences (`DISPLAY` / `AUDIO` / `SPOTIFY` / `SKINS`) | `Ctrl+P` or Clutterbar `O` |
+| Spotify Connect & Jam | `Ctrl+Shift+D`, `MIS` -> `Connect & Jam...`, or **Preferences -> `SPOTIFY`** |
 | Pin Always on Top | `Ctrl+A` or Clutterbar `A` |
 | Toggle EQ / Playlist / Lyrics | `Alt+G` / `Alt+E` / `Alt+L` |
 | Open Winamp Skin Museum | `Alt+S` |
@@ -108,7 +109,7 @@ Positional `.wsz` paths load the skin on startup; positional audio files or fold
 | `crates/astoria-wsz` | Winamp 2.x `.wsz` skin archive parser, pixel renderer, hit-tester, palette sampler, and built-in `Astoria Slate` skin |
 | `crates/astoria-audio` | `symphonia` decoder, `cpal` output, 10-band EQ, ReplayGain, 2048-pt FFT visualizer, WASAPI loopback tap, and OS media controls |
 | `crates/astoria-providers` | Shared track, quality tier, and local audio folder scanner types |
-| `crates/astoria-spotify` | Spotify OAuth PKCE, native `spclient` / Web API library & Connect, synced lyrics, `librespot` playback, and official Soloist bridge |
+| `crates/astoria-spotify` | Spotify OAuth PKCE, native `spclient` / Web API library, Connect & Jam, synced lyrics, `librespot` playback, and official Soloist bridge |
 | `crates/astoria-youtube` | Pure-Rust YouTube / YouTube Music audio extraction and TV Device OAuth library (UI integration planned) |
 
 ## Platform Status

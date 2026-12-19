@@ -66,6 +66,10 @@ pub struct AppSettings {
     pub eq_enabled: bool,
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; 10],
+    /// Preferred local audio output device name (`None` = System Default).
+    /// Applies to local audio files and `librespot`; Official Soloist uses the Windows default output.
+    #[serde(default)]
+    pub output_device: Option<String>,
     pub quality: QualityTier,
     pub shuffle: bool,
     pub smart_shuffle: bool,
@@ -98,6 +102,7 @@ impl Default for AppSettings {
             eq_enabled: true,
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; 10],
+            output_device: None,
             quality: QualityTier::Highest,
             shuffle: false,
             smart_shuffle: false,
@@ -122,6 +127,10 @@ impl AppSettings {
         for band in &mut self.eq_bands_db {
             *band = band.clamp(-12.0, 12.0);
         }
+        self.output_device = self
+            .output_device
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -389,6 +398,7 @@ mod tests {
         assert!(!cfg.smart_shuffle);
         assert_eq!(cfg.quality, QualityTier::Highest);
         assert!(cfg.normalize);
+        assert_eq!(cfg.output_device, None);
 
         cfg.ui_mode = UiMode::Modernized;
         cfg.scale_percent = 137;
@@ -400,6 +410,7 @@ mod tests {
         cfg.balance = -0.25;
         cfg.eq_preamp_db = 3.5;
         cfg.eq_bands_db[0] = 6.0;
+        cfg.output_device = Some("Headphones (USB DAC)".to_string());
         cfg.shuffle = true;
         cfg.smart_shuffle = true;
         cfg.repeat = true;
@@ -417,6 +428,10 @@ mod tests {
         assert!((loaded.balance + 0.25).abs() < 1e-5);
         assert!((loaded.eq_preamp_db - 3.5).abs() < 1e-5);
         assert!((loaded.eq_bands_db[0] - 6.0).abs() < 1e-5);
+        assert_eq!(
+            loaded.output_device.as_deref(),
+            Some("Headphones (USB DAC)")
+        );
         assert!(loaded.shuffle);
         assert!(loaded.smart_shuffle);
         assert!(loaded.repeat);
@@ -434,6 +449,7 @@ mod tests {
         assert_eq!(migrated.pl_height, PL_HEIGHT);
         assert!(!migrated.repeat_track);
         assert!(!migrated.smart_shuffle);
+        assert_eq!(migrated.output_device, None);
 
         let clamped_hi = AppSettings {
             scale_percent: 999,
@@ -441,6 +457,7 @@ mod tests {
             volume: 2.5,
             balance: -3.0,
             eq_preamp_db: 25.0,
+            output_device: Some("   ".to_string()),
             ..AppSettings::default()
         }
         .sanitized();
@@ -449,6 +466,7 @@ mod tests {
         assert_eq!(clamped_hi.volume, 1.0);
         assert_eq!(clamped_hi.balance, -1.0);
         assert_eq!(clamped_hi.eq_preamp_db, 12.0);
+        assert_eq!(clamped_hi.output_device, None);
 
         let clamped_lo = AppSettings {
             scale_percent: 10,
