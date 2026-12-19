@@ -1501,3 +1501,59 @@ fn track_id_extraction_and_synced_lyrics_parsing() {
     assert_eq!(active_lyric_line_index(&lines, true, 15000), Some(2));
     assert_eq!(active_lyric_line_index(&lines, false, 7000), None);
 }
+
+#[test]
+fn connect_context_track_playback_radio_list_and_official_dj_signals() {
+    use astoria_spotify::{
+        build_connect_context_play_track_cmd, build_connect_track_list_play_cmd,
+        order_dj_signal_candidates, parse_connect_cluster_with_signals,
+    };
+
+    let ctx_cmd = build_connect_context_play_track_cmd(
+        "spotify:user:alice:collection",
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+    );
+    assert_eq!(ctx_cmd["endpoint"], "play");
+    assert_eq!(ctx_cmd["context"]["uri"], "spotify:user:alice:collection");
+    assert_eq!(
+        ctx_cmd["options"]["skip_to"]["track_uri"],
+        "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+    );
+
+    let list_cmd = build_connect_track_list_play_cmd(
+        "spotify:station:track:abc",
+        &[
+            "spotify:track:111".to_string(),
+            "spotify:track:222".to_string(),
+        ],
+        "spotify:track:222",
+    );
+    assert_eq!(list_cmd["endpoint"], "play");
+    assert_eq!(list_cmd["context"]["pages"][0]["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(list_cmd["options"]["skip_to"]["track_uri"], "spotify:track:222");
+
+    let cluster = r#"{
+        "active_device_id": "dev_soloist",
+        "devices": {
+            "dev_soloist": {
+                "device_id": "dev_soloist",
+                "name": "Astoria",
+                "device_type": "COMPUTER",
+                "volume": 65535,
+                "can_play": true
+            }
+        },
+        "player_state": {
+            "signals": ["fade", "dj-switch-set", "jump"]
+        }
+    }"#;
+    let (devices, active_id, signals) =
+        parse_connect_cluster_with_signals(cluster).expect("cluster with signals");
+    assert_eq!(active_id.as_deref(), Some("dev_soloist"));
+    assert_eq!(devices.len(), 1);
+    assert_eq!(signals, vec!["fade", "dj-switch-set", "jump"]);
+
+    let ordered = order_dj_signal_candidates(&signals);
+    assert_eq!(ordered, vec!["dj-switch-set", "jump", "fade"]);
+    assert_eq!(order_dj_signal_candidates(&[]), vec!["jump", "dj-next-set"]);
+}

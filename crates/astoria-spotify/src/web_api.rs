@@ -393,11 +393,19 @@ pub fn extract_spotify_uris(raw: &[u8], kind: &str, limit: usize) -> Vec<String>
 }
 
 #[derive(Deserialize, Default)]
+struct SpClusterPlayerState {
+    #[serde(default)]
+    signals: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct SpClusterResp {
     #[serde(default)]
     active_device_id: Option<String>,
     #[serde(default)]
     devices: std::collections::HashMap<String, SpClusterDevice>,
+    #[serde(default)]
+    player_state: Option<SpClusterPlayerState>,
 }
 
 #[derive(Deserialize, Default)]
@@ -415,16 +423,26 @@ struct SpClusterDevice {
 }
 
 /// Parses a native `spclient` `/connect-state/v1/cluster` JSON payload into
-/// `(devices, active_device_id)`.
-pub fn parse_connect_cluster_json(
+/// `(devices, active_device_id, player_state_signals)`.
+pub fn parse_connect_cluster_with_signals(
     raw: &str,
-) -> Result<(Vec<SpotifyDevice>, Option<String>), String> {
+) -> Result<(Vec<SpotifyDevice>, Option<String>, Vec<String>), String> {
     let cluster: SpClusterResp =
         serde_json::from_str(raw).map_err(|e| format!("cluster JSON parse failed: {e}"))?;
     let active_id = cluster
         .active_device_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let signals: Vec<String> = cluster
+        .player_state
+        .map(|ps| {
+            ps.signals
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut devices: Vec<SpotifyDevice> = cluster
         .devices
@@ -471,5 +489,14 @@ pub fn parse_connect_cluster_json(
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
 
+    Ok((devices, active_id, signals))
+}
+
+/// Parses a native `spclient` `/connect-state/v1/cluster` JSON payload into
+/// `(devices, active_device_id)`.
+pub fn parse_connect_cluster_json(
+    raw: &str,
+) -> Result<(Vec<SpotifyDevice>, Option<String>), String> {
+    let (devices, active_id, _signals) = parse_connect_cluster_with_signals(raw)?;
     Ok((devices, active_id))
 }

@@ -54,9 +54,10 @@ pub use soloist::{
     SoloistConfigInfo, SoloistQueueEntry, SoloistStatus, SoloistTrackMeta, SOLOIST_DOCS_URL,
 };
 pub use web_api::{
-    extract_radio_track_uris, extract_spotify_uris, parse_connect_cluster_json, parse_devices_json,
-    parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
-    parse_track_wrapper_page_json, SpotifyDevice,
+    extract_radio_track_uris, extract_spotify_uris, parse_connect_cluster_json,
+    parse_connect_cluster_with_signals, parse_devices_json, parse_playlists_json,
+    parse_retry_after_secs, parse_search_tracks_json, parse_track_wrapper_page_json,
+    SpotifyDevice,
 };
 
 /// Canonical Spotify AI DJ ("DJ X") personalized playlist context URI.
@@ -84,7 +85,7 @@ const OAUTH_SCOPES: &[&str] = &[
 
 const MAX_PLAYLIST_COUNT: usize = 80;
 const MAX_PLAYLIST_TRACKS: usize = 80;
-const MAX_LIKED_TRACKS: usize = 60;
+const MAX_LIKED_TRACKS: usize = 250;
 const MAX_SEARCH_TRACKS: usize = 25;
 const MAX_RECENT_TRACKS: usize = 25;
 const METADATA_CONCURRENCY: usize = 10;
@@ -148,8 +149,16 @@ pub struct SpotifySnapshot {
     pub active_playlist_id: Option<String>,
     pub active_tracks_label: String,
     pub active_tracks: Vec<Track>,
+    pub liked_tracks: Vec<Track>,
+    pub recent_tracks: Vec<Track>,
+    pub search_query: String,
+    pub search_results: Vec<Track>,
+    pub radio_label: Option<String>,
+    pub radio_tracks: Vec<Track>,
     pub liked_uris: HashSet<String>,
     pub busy_message: Option<String>,
+    pub action_feedback_seq: u64,
+    pub action_feedback: Option<String>,
     pub track_finished_seq: u64,
     // Official Spotify Soloist (Lossless 24-bit/44.1 kHz FLAC) state
     pub soloist_status: SoloistStatus,
@@ -164,6 +173,7 @@ pub struct SpotifySnapshot {
     pub devices: Vec<SpotifyDevice>,
     pub active_device_id: Option<String>,
     pub active_device_name: Option<String>,
+    pub active_signals: Vec<String>,
     pub shuffle: bool,
     pub smart_shuffle: bool,
     pub repeat_context: bool,
@@ -196,8 +206,16 @@ impl Default for SpotifySnapshot {
             active_playlist_id: None,
             active_tracks_label: "Library".to_string(),
             active_tracks: Vec::new(),
+            liked_tracks: Vec::new(),
+            recent_tracks: Vec::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            radio_label: None,
+            radio_tracks: Vec::new(),
             liked_uris: HashSet::new(),
             busy_message: None,
+            action_feedback_seq: 0,
+            action_feedback: None,
             track_finished_seq: 0,
             soloist_status: SoloistStatus::NotConfigured,
             soloist_binary_installed: false,
@@ -210,6 +228,7 @@ impl Default for SpotifySnapshot {
             devices: Vec::new(),
             active_device_id: None,
             active_device_name: None,
+            active_signals: Vec::new(),
             shuffle: false,
             smart_shuffle: false,
             repeat_context: false,
@@ -234,6 +253,15 @@ enum SpotifyCmd {
     SignOut,
     PlayUri(String),
     PlayContextUri(String),
+    PlayTrackInContext {
+        context_uri: String,
+        track_uri: String,
+    },
+    PlayTrackList {
+        context_uri: String,
+        track_uris: Vec<String>,
+        start_uri: String,
+    },
     StartDj,
     DjSwitchVibe,
     Play,
@@ -560,6 +588,24 @@ impl SpotifyManager {
         let _ = self.control.tx.send(SpotifyCmd::PlayContextUri(context_uri));
     }
 
+    /// Plays a specific track inside a Spotify context (`spotify:user:<user>:collection` for Liked Songs,
+    /// `spotify:playlist:<id>` for playlists, etc.) so Shuffle and Queue stay inside that context.
+    pub fn play_track_in_context(&self, context_uri: String, track_uri: String) {
+        let _ = self.control.tx.send(SpotifyCmd::PlayTrackInContext {
+            context_uri,
+            track_uri,
+        });
+    }
+
+    /// Plays a custom ordered list of Spotify tracks (such as a Song Radio session) starting at `start_uri`.
+    pub fn play_track_list(&self, context_uri: String, track_uris: Vec<String>, start_uri: String) {
+        let _ = self.control.tx.send(SpotifyCmd::PlayTrackList {
+            context_uri,
+            track_uris,
+            start_uri,
+        });
+    }
+
     /// Starts Spotify AI DJ ("DJ X") via Official Soloist or the active external Connect device.
     pub fn start_dj(&self) {
         let _ = self.control.tx.send(SpotifyCmd::StartDj);
@@ -730,9 +776,6 @@ impl SpotifyManager {
 
     pub fn load_liked_songs(&self) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
-            s.active_playlist_id = None;
-            s.active_tracks.clear();
-            s.active_tracks_label = "Loading Liked Songs...".to_string();
             s.busy_message = Some("Loading Liked Songs...".to_string());
         });
         let _ = self.control.tx.send(SpotifyCmd::LoadLikedSongs);
@@ -740,9 +783,6 @@ impl SpotifyManager {
 
     pub fn load_recently_played(&self) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
-            s.active_playlist_id = None;
-            s.active_tracks.clear();
-            s.active_tracks_label = "Loading Recently Played...".to_string();
             s.busy_message = Some("Loading Recently Played...".to_string());
         });
         let _ = self.control.tx.send(SpotifyCmd::LoadRecentlyPlayed);
@@ -752,9 +792,8 @@ impl SpotifyManager {
         let trimmed = query.trim();
         if !trimmed.is_empty() {
             mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
-                s.active_playlist_id = None;
-                s.active_tracks.clear();
-                s.active_tracks_label = format!("Search: {trimmed}");
+                s.search_query = trimmed.to_string();
+                s.search_results.clear();
                 s.busy_message = Some(format!("Searching Spotify: {trimmed}..."));
             });
         }
@@ -792,12 +831,18 @@ impl SpotifyManager {
 
     pub fn start_track_radio(&self, uri: String, title: String) {
         mutate_snap_if_connected(&self.snap, &self.update_tx, |s| {
-            s.active_playlist_id = None;
-            s.active_tracks.clear();
-            s.active_tracks_label = format!("Radio: {title}");
+            s.radio_label = Some(format!("Radio: {title}"));
+            s.radio_tracks.clear();
             s.busy_message = Some(format!("Starting Radio for {title}..."));
         });
         let _ = self.control.tx.send(SpotifyCmd::StartTrackRadio { uri, title });
+    }
+
+    pub fn clear_radio(&self) {
+        mutate_snap(&self.snap, &self.update_tx, |s| {
+            s.radio_label = None;
+            s.radio_tracks.clear();
+        });
     }
 
     /// Resolves autoplay continuation tracks for `context_uri` (track, album, or playlist URI)
@@ -1246,6 +1291,81 @@ fn build_connect_context_play_cmd(context_uri: &str) -> serde_json::Value {
             "url": format!("context://{context_uri}")
         }
     })
+}
+
+pub fn build_connect_context_play_track_cmd(
+    context_uri: &str,
+    track_uri: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "endpoint": "play",
+        "context": {
+            "uri": context_uri,
+            "url": format!("context://{context_uri}")
+        },
+        "options": {
+            "skip_to": {
+                "track_uri": track_uri
+            }
+        }
+    })
+}
+
+pub fn build_connect_track_list_play_cmd(
+    context_uri: &str,
+    track_uris: &[String],
+    start_uri: &str,
+) -> serde_json::Value {
+    let tracks: Vec<serde_json::Value> = track_uris
+        .iter()
+        .map(|u| serde_json::json!({ "uri": u }))
+        .collect();
+    serde_json::json!({
+        "endpoint": "play",
+        "context": {
+            "uri": context_uri,
+            "url": format!("context://{context_uri}"),
+            "pages": [{ "tracks": tracks }]
+        },
+        "options": {
+            "skip_to": {
+                "track_uri": start_uri
+            }
+        }
+    })
+}
+
+/// Orders Spotify Connect `player_state.signals` candidates for AI DJ vibe switching.
+/// Prefers live signals advertised by Spotify's cluster state (`jump`, `dj-*`, `next-*`,
+/// `switch-*`, `vibe-*`, followed by any remaining advertised signal), falling back to
+/// `["jump", "dj-next-set"]` only if Spotify reported no active signals.
+pub fn order_dj_signal_candidates(advertised: &[String]) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, s: &str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for s in advertised {
+        let low = s.to_ascii_lowercase();
+        if low.contains("jump")
+            || low.contains("dj")
+            || low.contains("next")
+            || low.contains("switch")
+            || low.contains("vibe")
+        {
+            push_unique(&mut out, s);
+        }
+    }
+    for s in advertised {
+        push_unique(&mut out, s);
+    }
+    if out.is_empty() {
+        push_unique(&mut out, "jump");
+        push_unique(&mut out, "dj-next-set");
+    }
+    out
 }
 
 fn quality_to_bitrate(tier: QualityTier) -> (Bitrate, u32) {
@@ -1886,8 +2006,8 @@ async fn refresh_devices_into(
     {
         Ok(bytes) => {
             let raw = String::from_utf8_lossy(&bytes);
-            match parse_connect_cluster_json(&raw) {
-                Ok((devices, active_id)) => {
+            match parse_connect_cluster_with_signals(&raw) {
+                Ok((devices, active_id, signals)) => {
                     let active_name = active_id.as_ref().and_then(|aid| {
                         devices
                             .iter()
@@ -1899,9 +2019,12 @@ async fn refresh_devices_into(
                     // external routing is only activated on explicit user TransferPlayback.
                     mutate_snap_if_connected(&snap, &update_tx, |s| {
                         s.devices = devices;
-                        if active_id.is_some() && !s.soloist_is_active {
+                        s.active_signals = signals;
+                        if active_id.is_some() {
                             s.active_device_id = active_id;
-                            s.active_device_name = active_name;
+                            if !s.soloist_is_active {
+                                s.active_device_name = active_name;
+                            }
                         }
                         if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
                             s.busy_message = None;
@@ -2002,9 +2125,7 @@ async fn load_liked_tracks_into(
             }
             let tracks = resolve_track_uris_concurrent(&session, &uris, MAX_LIKED_TRACKS).await;
             mutate_snap_if_connected(&snap, &update_tx, |s| {
-                s.active_playlist_id = None;
-                s.active_tracks_label = "Liked Songs".to_string();
-                s.active_tracks = tracks;
+                s.liked_tracks = tracks;
                 s.liked_uris = all_liked;
                 if s.soloist_status != SoloistStatus::NeedsPairing && !s.audio_key_blocked {
                     s.busy_message = None;
@@ -3363,13 +3484,242 @@ async fn run_spotify_worker_loop(
                         }
                         mutate_snap(&snap, &update_tx, |s| {
                             s.busy_message = Some(if is_dj {
-                                "Spotify AI DJ requires Official Soloist (set up in SP -> ENG) or a Connect device."
+                                "Spotify AI DJ requires Official Soloist (set up in Preferences) or a Connect device."
                                     .to_string()
                             } else {
-                                "Native context playback requires Official Soloist (set up in SP -> ENG) or a Connect device."
+                                "Native context playback requires Official Soloist (set up in Preferences) or a Connect device."
                                     .to_string()
                             });
                         });
+                    }
+                    SpotifyCmd::PlayTrackInContext {
+                        context_uri,
+                        track_uri,
+                    } => {
+                        let ctx_trimmed = context_uri.trim().to_string();
+                        let trk_trimmed = track_uri.trim().to_string();
+                        if ctx_trimmed.is_empty() || trk_trimmed.is_empty() {
+                            continue;
+                        }
+                        if soloist.downloading {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Downloading Spotify Soloist...".to_string());
+                            });
+                            continue;
+                        }
+                        if soloist.active_spawn_id.is_some() {
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.busy_message = Some("Spotify Soloist is starting...".to_string());
+                            });
+                            continue;
+                        }
+                        let using_soloist = soloist.running.is_some() && soloist.logged_in;
+                        if using_soloist {
+                            if let Some(ref sol) = soloist.running {
+                                soloist.manual_stop = true;
+                                soloist.stopped_at_zero = false;
+                                if !soloist.is_active {
+                                    sol.send(soloist::SoloistWsCmd::Activate);
+                                }
+                            }
+                        }
+                        let pick_target = |snap: &Arc<Mutex<SpotifySnapshot>>| {
+                            snap.lock().ok().and_then(|s| {
+                                if using_soloist {
+                                    s.devices
+                                        .iter()
+                                        .find(|d| d.name.eq_ignore_ascii_case("Astoria"))
+                                        .map(|d| d.id.clone())
+                                        .or_else(|| s.active_device_id.clone())
+                                        .or_else(|| {
+                                            s.devices
+                                                .iter()
+                                                .find(|d| d.is_active)
+                                                .map(|d| d.id.clone())
+                                        })
+                                } else {
+                                    s.active_device_id.clone().or_else(|| {
+                                        s.devices
+                                            .iter()
+                                            .find(|d| d.is_active)
+                                            .or_else(|| {
+                                                s.devices.iter().find(|d| {
+                                                    d.name.eq_ignore_ascii_case("Astoria")
+                                                })
+                                            })
+                                            .map(|d| d.id.clone())
+                                    })
+                                }
+                            })
+                        };
+                        let mut target_connect_id = live
+                            .as_ref()
+                            .and_then(|l| l.active_external_device())
+                            .or_else(|| pick_target(&snap));
+                        if target_connect_id.is_none() {
+                            if let Some(l) = live.as_ref() {
+                                refresh_devices_into(
+                                    l.session.clone(),
+                                    Arc::clone(&snap),
+                                    update_tx.clone(),
+                                )
+                                .await;
+                                target_connect_id = pick_target(&snap);
+                            }
+                        }
+                        let mut sent_context = false;
+                        if let (Some(l), Some(dev_id)) =
+                            (live.as_ref(), target_connect_id.as_deref())
+                        {
+                            let cmd = build_connect_context_play_track_cmd(
+                                &ctx_trimmed,
+                                &trk_trimmed,
+                            );
+                            if l.send_connect_command(dev_id, cmd).await.is_ok() {
+                                sent_context = true;
+                            }
+                        }
+                        if sent_context {
+                            if let Some(ref sol) = soloist.running {
+                                if soloist.logged_in {
+                                    sol.send(soloist::SoloistWsCmd::GetQueue);
+                                }
+                            }
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.context_uri = Some(ctx_trimmed);
+                                s.is_dj_active = false;
+                                s.audio_key_blocked = false;
+                                s.busy_message = None;
+                            });
+                            continue;
+                        }
+                        // Fallback if Connect target was unavailable: start track directly.
+                        if let Some(ref sol) = soloist.running {
+                            if soloist.logged_in {
+                                sol.send(soloist::SoloistWsCmd::Play {
+                                    uri: Some(trk_trimmed),
+                                });
+                                sol.send(soloist::SoloistWsCmd::GetQueue);
+                                mutate_snap(&snap, &update_tx, |s| {
+                                    s.context_uri = Some(ctx_trimmed);
+                                    s.is_dj_active = false;
+                                    s.busy_message = None;
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some(l) = live.as_mut() {
+                            if let Ok(sp_uri) = SpotifyUri::from_uri(&trk_trimmed) {
+                                l.last_loaded_uri = Some(trk_trimmed);
+                                l.stopped_at_zero = false;
+                                l.player.load(sp_uri, true, 0);
+                            }
+                        }
+                    }
+                    SpotifyCmd::PlayTrackList {
+                        context_uri,
+                        track_uris,
+                        start_uri,
+                    } => {
+                        if track_uris.is_empty() {
+                            continue;
+                        }
+                        let using_soloist = soloist.running.is_some() && soloist.logged_in;
+                        if using_soloist {
+                            if let Some(ref sol) = soloist.running {
+                                soloist.manual_stop = true;
+                                soloist.stopped_at_zero = false;
+                                if !soloist.is_active {
+                                    sol.send(soloist::SoloistWsCmd::Activate);
+                                }
+                            }
+                        }
+                        let pick_target = |snap: &Arc<Mutex<SpotifySnapshot>>| {
+                            snap.lock().ok().and_then(|s| {
+                                if using_soloist {
+                                    s.devices
+                                        .iter()
+                                        .find(|d| d.name.eq_ignore_ascii_case("Astoria"))
+                                        .map(|d| d.id.clone())
+                                        .or_else(|| s.active_device_id.clone())
+                                        .or_else(|| {
+                                            s.devices
+                                                .iter()
+                                                .find(|d| d.is_active)
+                                                .map(|d| d.id.clone())
+                                        })
+                                } else {
+                                    s.active_device_id.clone().or_else(|| {
+                                        s.devices
+                                            .iter()
+                                            .find(|d| d.is_active)
+                                            .or_else(|| {
+                                                s.devices.iter().find(|d| {
+                                                    d.name.eq_ignore_ascii_case("Astoria")
+                                                })
+                                            })
+                                            .map(|d| d.id.clone())
+                                    })
+                                }
+                            })
+                        };
+                        let mut target_connect_id = live
+                            .as_ref()
+                            .and_then(|l| l.active_external_device())
+                            .or_else(|| pick_target(&snap));
+                        if target_connect_id.is_none() {
+                            if let Some(l) = live.as_ref() {
+                                refresh_devices_into(
+                                    l.session.clone(),
+                                    Arc::clone(&snap),
+                                    update_tx.clone(),
+                                )
+                                .await;
+                                target_connect_id = pick_target(&snap);
+                            }
+                        }
+                        let mut sent = false;
+                        if let (Some(l), Some(dev_id)) =
+                            (live.as_ref(), target_connect_id.as_deref())
+                        {
+                            let cmd = build_connect_track_list_play_cmd(
+                                &context_uri,
+                                &track_uris,
+                                &start_uri,
+                            );
+                            if l.send_connect_command(dev_id, cmd).await.is_ok() {
+                                sent = true;
+                            }
+                        }
+                        if sent {
+                            if let Some(ref sol) = soloist.running {
+                                if soloist.logged_in {
+                                    sol.send(soloist::SoloistWsCmd::GetQueue);
+                                }
+                            }
+                            mutate_snap(&snap, &update_tx, |s| {
+                                s.context_uri = Some(context_uri);
+                                s.is_dj_active = false;
+                                s.busy_message = None;
+                            });
+                            continue;
+                        }
+                        if let Some(ref sol) = soloist.running {
+                            if soloist.logged_in {
+                                sol.send(soloist::SoloistWsCmd::Play {
+                                    uri: Some(start_uri),
+                                });
+                                sol.send(soloist::SoloistWsCmd::GetQueue);
+                                continue;
+                            }
+                        }
+                        if let Some(l) = live.as_mut() {
+                            if let Ok(sp_uri) = SpotifyUri::from_uri(&start_uri) {
+                                l.last_loaded_uri = Some(start_uri);
+                                l.stopped_at_zero = false;
+                                l.player.load(sp_uri, true, 0);
+                            }
+                        }
                     }
                     SpotifyCmd::StartDj => {
                         if let Some(ext_id) = live.as_ref().and_then(|l| l.active_external_device()) {
@@ -3462,7 +3812,9 @@ async fn run_spotify_worker_loop(
                                     })
                                 })
                             });
-                        if dj_active && target_connect_id.is_none() {
+                        if dj_active {
+                            // Refresh live Connect cluster state so we use the exact official
+                            // `player_state.signals` identifier advertised by Spotify's DJ session.
                             if let Some(l) = live.as_ref() {
                                 refresh_devices_into(
                                     l.session.clone(),
@@ -3470,28 +3822,33 @@ async fn run_spotify_worker_loop(
                                     update_tx.clone(),
                                 )
                                 .await;
-                                target_connect_id = snap.lock().ok().and_then(|s| {
-                                    s.active_device_id.clone().or_else(|| {
-                                        s.devices
-                                            .iter()
-                                            .find(|d| d.is_active)
-                                            .or_else(|| {
-                                                s.devices.iter().find(|d| {
-                                                    d.name.eq_ignore_ascii_case("Astoria")
+                                if target_connect_id.is_none() {
+                                    target_connect_id = snap.lock().ok().and_then(|s| {
+                                        s.active_device_id.clone().or_else(|| {
+                                            s.devices
+                                                .iter()
+                                                .find(|d| d.is_active)
+                                                .or_else(|| {
+                                                    s.devices.iter().find(|d| {
+                                                        d.name.eq_ignore_ascii_case("Astoria")
+                                                    })
                                                 })
-                                            })
-                                            .map(|d| d.id.clone())
-                                    })
-                                });
+                                                .map(|d| d.id.clone())
+                                        })
+                                    });
+                                }
                             }
-                        }
-
-                        if dj_active {
+                            let advertised_signals = snap
+                                .lock()
+                                .map(|s| s.active_signals.clone())
+                                .unwrap_or_default();
+                            let signal_candidates =
+                                order_dj_signal_candidates(&advertised_signals);
                             let mut signal_ok = false;
                             if let (Some(l), Some(dev_id)) =
                                 (live.as_ref(), target_connect_id.as_deref())
                             {
-                                for sig in ["jump", "dj-next-set"] {
+                                for sig in &signal_candidates {
                                     let signal_cmd = serde_json::json!({
                                         "endpoint": "signal",
                                         "signal_id": sig
@@ -4164,14 +4521,7 @@ async fn run_spotify_worker_loop(
 
                         match persist_liked_track(&l.session, &trimmed, is_removed).await {
                             Ok(_) => {
-                                let viewing_liked = snap
-                                    .lock()
-                                    .map(|s| {
-                                        s.active_playlist_id.is_none()
-                                            && s.active_tracks_label == "Liked Songs"
-                                    })
-                                    .unwrap_or(false);
-                                let added_track = if !is_removed && viewing_liked {
+                                let added_track = if !is_removed {
                                     resolve_track_uris_concurrent(
                                         &l.session,
                                         std::slice::from_ref(&trimmed),
@@ -4186,14 +4536,25 @@ async fn run_spotify_worker_loop(
                                 mutate_snap_if_connected(&snap, &update_tx, |s| {
                                     if is_removed {
                                         s.liked_uris.remove(&trimmed);
+                                        s.liked_tracks.retain(|t| t.id != trimmed);
                                         if s.active_playlist_id.is_none()
                                             && s.active_tracks_label == "Liked Songs"
                                         {
                                             s.active_tracks.retain(|t| t.id != trimmed);
                                         }
+                                        s.action_feedback =
+                                            Some("- REMOVED FROM LIKED SONGS".to_string());
+                                        s.action_feedback_seq =
+                                            s.action_feedback_seq.wrapping_add(1);
                                     } else {
                                         s.liked_uris.insert(trimmed.clone());
+                                        let added_title = added_track
+                                            .as_ref()
+                                            .map(|t| t.title.clone());
                                         if let Some(tr) = added_track {
+                                            if !s.liked_tracks.iter().any(|t| t.id == tr.id) {
+                                                s.liked_tracks.insert(0, tr.clone());
+                                            }
                                             if s.active_playlist_id.is_none()
                                                 && s.active_tracks_label == "Liked Songs"
                                                 && !s.active_tracks.iter().any(|t| t.id == tr.id)
@@ -4201,6 +4562,12 @@ async fn run_spotify_worker_loop(
                                                 s.active_tracks.insert(0, tr);
                                             }
                                         }
+                                        s.action_feedback = Some(match added_title {
+                                            Some(title) => format!("+ SAVED TO LIKED: {title}"),
+                                            None => "+ SAVED TO LIKED SONGS".to_string(),
+                                        });
+                                        s.action_feedback_seq =
+                                            s.action_feedback_seq.wrapping_add(1);
                                     }
                                     if s.soloist_status != SoloistStatus::NeedsPairing
                                         && !s.audio_key_blocked
@@ -4217,6 +4584,10 @@ async fn run_spotify_worker_loop(
                                         s.liked_uris.remove(&trimmed);
                                     }
                                     s.busy_message = Some(format!("Liked Songs update failed: {e}"));
+                                    s.action_feedback =
+                                        Some(format!("! LIKED SONGS FAILED: {e}"));
+                                    s.action_feedback_seq =
+                                        s.action_feedback_seq.wrapping_add(1);
                                 });
                             }
                         }
@@ -4330,9 +4701,11 @@ async fn run_spotify_worker_loop(
                                     None
                                 };
                                 mutate_snap_if_connected(&snap, &update_tx, |s| {
+                                    let mut pl_name = "PLAYLIST".to_string();
                                     if let Some(pl) =
                                         s.playlists.iter_mut().find(|p| p.id == clean_pl_id)
                                     {
+                                        pl_name = pl.name.clone();
                                         if is_remove {
                                             pl.track_count = pl.track_count.saturating_sub(1);
                                         } else {
@@ -4348,6 +4721,13 @@ async fn run_spotify_worker_loop(
                                             s.active_tracks.push(tr);
                                         }
                                     }
+                                    s.action_feedback = Some(if is_remove {
+                                        format!("- REMOVED FROM \"{pl_name}\"")
+                                    } else {
+                                        format!("+ ADDED TO \"{pl_name}\"")
+                                    });
+                                    s.action_feedback_seq =
+                                        s.action_feedback_seq.wrapping_add(1);
                                     if s.soloist_status != SoloistStatus::NeedsPairing
                                         && !s.audio_key_blocked
                                     {
@@ -4358,6 +4738,10 @@ async fn run_spotify_worker_loop(
                             Err(e) => {
                                 mutate_snap(&snap, &update_tx, |s| {
                                     s.busy_message = Some(format!("Playlist update failed: {e}"));
+                                    s.action_feedback =
+                                        Some(format!("! PLAYLIST UPDATE FAILED: {e}"));
+                                    s.action_feedback_seq =
+                                        s.action_feedback_seq.wrapping_add(1);
                                 });
                             }
                         }
@@ -4495,9 +4879,6 @@ async fn run_spotify_worker_loop(
                     SpotifyCmd::LoadLikedSongs => {
                         if let Some(l) = live.as_ref() {
                             mutate_snap(&snap, &update_tx, |s| {
-                                s.active_playlist_id = None;
-                                s.active_tracks.clear();
-                                s.active_tracks_label = "Loading Liked Songs...".to_string();
                                 s.busy_message = Some("Loading Liked Songs...".to_string());
                             });
                             load_liked_tracks_into(l.session.clone(), Arc::clone(&snap), update_tx.clone()).await;
@@ -4506,9 +4887,6 @@ async fn run_spotify_worker_loop(
                     SpotifyCmd::LoadRecentlyPlayed => {
                         let Some(l) = live.as_ref() else { continue };
                         mutate_snap(&snap, &update_tx, |s| {
-                            s.active_playlist_id = None;
-                            s.active_tracks.clear();
-                            s.active_tracks_label = "Loading Recently Played...".to_string();
                             s.busy_message = Some("Loading Recently Played...".to_string());
                         });
                         let user = l.session.username();
@@ -4565,9 +4943,7 @@ async fn run_spotify_worker_loop(
                                 )
                                 .await;
                                 mutate_snap(&snap, &update_tx, |s| {
-                                    s.active_playlist_id = None;
-                                    s.active_tracks_label = "Recently Played".to_string();
-                                    s.active_tracks = tracks;
+                                    s.recent_tracks = tracks;
                                     s.busy_message = None;
                                 });
                             }
@@ -4585,9 +4961,8 @@ async fn run_spotify_worker_loop(
                             continue;
                         }
                         mutate_snap(&snap, &update_tx, |s| {
-                            s.active_playlist_id = None;
-                            s.active_tracks.clear();
-                            s.active_tracks_label = format!("Search: {trimmed}");
+                            s.search_query = trimmed.to_string();
+                            s.search_results.clear();
                             s.busy_message = Some(format!("Searching Spotify: {trimmed}..."));
                         });
                         let encoded = encode_query_component(trimmed);
@@ -4619,9 +4994,8 @@ async fn run_spotify_worker_loop(
                                 )
                                 .await;
                                 mutate_snap(&snap, &update_tx, |s| {
-                                    s.active_playlist_id = None;
-                                    s.active_tracks_label = format!("Search: {trimmed}");
-                                    s.active_tracks = tracks;
+                                    s.search_query = trimmed.to_string();
+                                    s.search_results = tracks;
                                     s.busy_message = None;
                                 });
                             }
@@ -4710,9 +5084,8 @@ async fn run_spotify_worker_loop(
                     SpotifyCmd::StartTrackRadio { uri, title } => {
                         let Some(l) = live.as_ref() else { continue };
                         mutate_snap(&snap, &update_tx, |s| {
-                            s.active_playlist_id = None;
-                            s.active_tracks.clear();
-                            s.active_tracks_label = format!("Radio: {title}");
+                            s.radio_label = Some(format!("Radio: {title}"));
+                            s.radio_tracks.clear();
                             s.busy_message = Some(format!("Starting Radio for {title}..."));
                         });
                         let Ok(seed_uri) = SpotifyUri::from_uri(&uri) else {
@@ -4737,9 +5110,8 @@ async fn run_spotify_worker_loop(
                             if tracks.is_empty() {
                                 s.busy_message = Some("No Radio recommendations returned.".to_string());
                             } else {
-                                s.active_playlist_id = None;
-                                s.active_tracks_label = format!("Radio: {title}");
-                                s.active_tracks = tracks;
+                                s.radio_label = Some(format!("Radio: {title}"));
+                                s.radio_tracks = tracks;
                                 s.busy_message = None;
                             }
                         });
