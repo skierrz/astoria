@@ -582,11 +582,13 @@ mod imp {
     const VK_RWIN: i32 = 0x5C;
     const VK_ADD: u32 = 0x6B;
     const VK_SUBTRACT: u32 = 0x6D;
+    const VK_DIVIDE: u32 = 0x6F;
     const VK_F1: u32 = 0x70;
     const VK_F4: u32 = 0x73;
     const VK_F12: u32 = 0x7B;
     const VK_OEM_PLUS: u32 = 0xBB;
     const VK_OEM_MINUS: u32 = 0xBD;
+    const VK_OEM_2: u32 = 0xBF;
 
     const CLASS_MAIN: &str = "AstoriaMainWnd";
     const CLASS_TOOL: &str = "AstoriaToolWnd";
@@ -985,6 +987,7 @@ mod imp {
             VK_F1..=VK_F12 => KeyCode::F((vk - VK_F1 + 1) as u8),
             VK_OEM_PLUS | VK_ADD => KeyCode::Char('='),
             VK_OEM_MINUS | VK_SUBTRACT => KeyCode::Char('-'),
+            VK_OEM_2 | VK_DIVIDE => KeyCode::Char('/'),
             0x30..=0x39 => KeyCode::Char(vk as u8 as char),
             0x41..=0x5A => KeyCode::Char((vk as u8 as char).to_ascii_lowercase()),
             other => KeyCode::Unknown(other),
