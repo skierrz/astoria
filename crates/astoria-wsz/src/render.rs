@@ -101,10 +101,36 @@ pub fn playlist_visible_rows(pl_height: u32) -> usize {
 /// Returns the number of visible 10px playlist rows for a given Playlist window height
 /// and navigation/search strip mode.
 pub fn playlist_visible_rows_for(pl_height: u32, nav_enabled: bool) -> usize {
+    playlist_visible_rows_for_state(pl_height, nav_enabled, false)
+}
+
+/// Returns the number of visible 10px playlist rows accounting for both the top/bottom
+/// nav/search strips and the optional 12px Radio steering chip bar.
+pub fn playlist_visible_rows_for_state(
+    pl_height: u32,
+    nav_enabled: bool,
+    has_radio_chips: bool,
+) -> usize {
     if !nav_enabled {
         return playlist_visible_rows(pl_height);
     }
-    ((pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT).saturating_sub(83)) / 10).max(3) as usize
+    let chrome = if has_radio_chips { 95 } else { 83 };
+    ((pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT).saturating_sub(chrome)) / 10).max(2) as usize
+}
+
+/// Returns `true` when the skin-native Radio steering chip bar is visible below the tab strip.
+pub fn pl_radio_chips_visible(st: &ClassicRenderState) -> bool {
+    st.pl_nav_enabled
+        && st.pl_breadcrumb.is_none()
+        && st.pl_active_tab == ClassicPlTab::Radio
+        && !st.pl_radio_chips.is_empty()
+}
+
+/// One Spotify Song Radio steering pill (e.g. "Make it non-personalized", "More discovery tracks").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassicRadioChip {
+    pub label: String,
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,9 +146,13 @@ pub enum ClassicPlTab {
     Devices,
 }
 
-/// Computes the responsive Playlist navigation tab layout `(tab, label, x0, x1)`
-/// spanning the interior `12..(pl_width - 20)` without truncated single-letter labels.
-/// Includes the `RAD` / `RADIO` tab dynamically when `has_radio` is true.
+/// Computes the balanced, abbreviation-free Playlist navigation tab layout
+/// `(tab, label, x0, x1)` spanning `12..(pl_width - 20)`:
+/// - Default 5 tabs: `QUEUE | LIKED | LISTS | RECENT | SEARCH` (`PLAYLISTS` at `>= 350px`)
+/// - With active Song Radio (6 tabs): `QUEUE | LIKED | LISTS | RECENT | RADIO | SEARCH`
+///
+/// Each tab receives its measured label width plus identical horizontal padding so every
+/// label sits centered with uniform breathing room and zero cramped abbreviations.
 pub fn pl_tab_layout_for(
     pl_width: u32,
     has_radio: bool,
@@ -133,47 +163,32 @@ pub fn pl_tab_layout_for(
     let inner_w = (x_end - x_start).max(140);
 
     let wide = pl_w >= 350;
-    let mut specs: Vec<(ClassicPlTab, &'static str, i32)> = if wide {
-        vec![
-            (ClassicPlTab::Queue, "QUEUE", 42),
-            (ClassicPlTab::Search, "SEARCH", 48),
-            (ClassicPlTab::Playlists, if has_radio { "LISTS" } else { "PLAYLISTS" }, if has_radio { 42 } else { 62 }),
-            (ClassicPlTab::Liked, "LIKED", 42),
-            (ClassicPlTab::Recent, "RECENT", 46),
-        ]
-    } else {
-        vec![
-            (ClassicPlTab::Queue, "QUEUE", 36),
-            (ClassicPlTab::Search, "FIND", 30),
-            (ClassicPlTab::Playlists, "LISTS", 35),
-            (ClassicPlTab::Liked, "LIKED", 35),
-            (ClassicPlTab::Recent, "REC", 26),
-        ]
-    };
+    let mut tabs: Vec<(ClassicPlTab, &'static str)> = vec![
+        (ClassicPlTab::Queue, "QUEUE"),
+        (ClassicPlTab::Liked, "LIKED"),
+        (ClassicPlTab::Playlists, if wide { "PLAYLISTS" } else { "LISTS" }),
+        (ClassicPlTab::Recent, "RECENT"),
+    ];
     if has_radio {
-        specs.push((
-            ClassicPlTab::Radio,
-            if wide { "RADIO" } else { "RAD" },
-            if wide { 42 } else { 26 },
-        ));
+        tabs.push((ClassicPlTab::Radio, "RADIO"));
     }
-    specs.push((
-        ClassicPlTab::Dj,
-        if wide { if has_radio { "DJ" } else { "AI DJ" } } else { "DJ" },
-        if wide { if has_radio { 26 } else { 40 } } else { 21 },
-    ));
-    specs.push((
-        ClassicPlTab::Devices,
-        if wide { "DEVICES" } else { "DEV" },
-        if wide { 50 } else { 28 },
-    ));
+    tabs.push((ClassicPlTab::Search, "SEARCH"));
 
-    let weight_sum: i32 = specs.iter().map(|&(_, _, w)| w).sum();
-    let len = specs.len();
+    let text_widths: Vec<i32> = tabs
+        .iter()
+        .map(|&(_, label)| measure_playlist_text(label).max(10))
+        .collect();
+    let total_text: i32 = text_widths.iter().sum();
+    let count = tabs.len() as i32;
+    let pad_each = ((inner_w - total_text).max(0)) / count;
+    let weights: Vec<i32> = text_widths.iter().map(|&tw| tw + pad_each.max(4)).collect();
+    let weight_sum: i32 = weights.iter().sum::<i32>().max(1);
+
+    let len = tabs.len();
     let mut out = Vec::with_capacity(len);
     let mut cur_x = x_start;
     let mut acc_w = 0i32;
-    for (i, (tab, label, wt)) in specs.into_iter().enumerate() {
+    for (i, ((tab, label), wt)) in tabs.into_iter().zip(weights).enumerate() {
         acc_w += wt;
         let next_x = if i + 1 == len {
             x_end
@@ -186,7 +201,108 @@ pub fn pl_tab_layout_for(
     out
 }
 
-/// Computes the default 7-tab Playlist navigation layout (without Radio).
+/// Computes the compact uppercase display text for a Radio steering pill at the current width.
+fn compact_radio_chip_label(raw: &str, pl_width: u32) -> String {
+    let upper = to_playlist_upper(raw.trim());
+    if pl_width >= 400 {
+        return upper;
+    }
+    for prefix in [
+        "MAKE IT MORE ",
+        "MAKE IT ",
+        "LEAN INTO ",
+        "GIVE ME MORE ",
+        "GIVE ME ",
+        "MORE ",
+    ] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                if prefix == "MORE " && trimmed.ends_with(" TRACKS") {
+                    return format!("+{}", trimmed.trim_end_matches(" TRACKS"));
+                }
+                if prefix == "MORE " || prefix == "MAKE IT MORE " || prefix == "GIVE ME MORE " {
+                    return format!("+{trimmed}");
+                }
+                return trimmed.to_string();
+            }
+        }
+    }
+    upper
+}
+
+/// Computes the horizontal layout of visible Radio steering pills `(hit, text, selected, x0, x1)`
+/// inside `x=12..(pl_width - 20)`, `py=31..43`. Adds compact `[<]` / `[>]` scroll arrows at the
+/// right edge whenever the chips overflow the available Playlist width.
+pub fn pl_radio_chip_layout(
+    pl_width: u32,
+    chips: &[ClassicRadioChip],
+    scroll: usize,
+) -> Vec<(ClassicHit, String, bool, i32, i32)> {
+    if chips.is_empty() {
+        return Vec::new();
+    }
+    let pl_w = snap_pl_width(pl_width) as i32;
+    let x_start = 12i32;
+    let x_end = pl_w - 20;
+    let start_idx = scroll.min(chips.len().saturating_sub(1));
+
+    let mut all_w = 0i32;
+    for (i, chip) in chips.iter().enumerate() {
+        let lbl = compact_radio_chip_label(&chip.label, pl_width);
+        let cw = (measure_playlist_text(&lbl) + 8).min(126).max(26);
+        all_w += cw + if i > 0 { 2 } else { 0 };
+    }
+    let need_arrows = start_idx > 0 || all_w > (x_end - x_start);
+    let pills_max_x = if need_arrows { x_end - 22 } else { x_end };
+
+    let mut out = Vec::new();
+    let mut cx = x_start;
+    for (idx, chip) in chips.iter().enumerate().skip(start_idx) {
+        let lbl = compact_radio_chip_label(&chip.label, pl_width);
+        let max_pill_w = (pills_max_x - cx).min(126);
+        let want_w = (measure_playlist_text(&lbl) + 8).max(26);
+        let w = if out.is_empty() {
+            want_w.min((pills_max_x - cx).max(24))
+        } else if want_w <= max_pill_w {
+            want_w
+        } else {
+            break;
+        };
+        if cx + w > pills_max_x && !out.is_empty() {
+            break;
+        }
+        out.push((ClassicHit::PlRadioChip(idx), lbl, chip.selected, cx, cx + w));
+        cx += w + 2;
+    }
+
+    if need_arrows {
+        let prev_x0 = x_end - 20;
+        let next_x0 = x_end - 10;
+        out.push((
+            ClassicHit::PlRadioChipScroll(-1),
+            "<".to_string(),
+            start_idx > 0,
+            prev_x0,
+            prev_x0 + 9,
+        ));
+        let shown_pills = out
+            .iter()
+            .filter(|(h, ..)| matches!(h, ClassicHit::PlRadioChip(_)))
+            .count();
+        let has_more = start_idx + shown_pills < chips.len();
+        out.push((
+            ClassicHit::PlRadioChipScroll(1),
+            ">".to_string(),
+            has_more,
+            next_x0,
+            x_end,
+        ));
+    }
+    out
+}
+
+/// Computes the default 5-tab Playlist navigation layout (without Radio).
 pub fn pl_tab_layout(pl_width: u32) -> Vec<(ClassicPlTab, &'static str, i32, i32)> {
     pl_tab_layout_for(pl_width, false)
 }
@@ -286,12 +402,21 @@ pub struct ClassicRenderState {
     pub spectrum_peaks: [f32; 19],
     pub oscilloscope: [f32; 76],
     pub playlist_rows: Vec<ClassicTrackRow>,
+    /// Total number of logical rows in the active playlist/tab (enables O(1) virtualized
+    /// viewport rendering for 100k-1M+ tracks). When `0`, defaults to `playlist_rows.len()`.
+    pub playlist_total_rows: usize,
+    /// Starting logical index corresponding to `playlist_rows[0]`.
+    pub playlist_window_start: usize,
+    /// Optional precomputed total playlist duration in seconds (avoids O(N) scan on repaint).
+    pub playlist_total_secs: Option<u32>,
     pub playlist_scroll: usize,
     pub playlist_selected: Option<usize>,
     pub pl_nav_enabled: bool,
     pub pl_has_radio: bool,
     pub pl_active_tab: ClassicPlTab,
     pub pl_breadcrumb: Option<String>,
+    pub pl_radio_chips: Vec<ClassicRadioChip>,
+    pub pl_radio_chip_scroll: usize,
     pub pl_search_text: String,
     pub pl_search_focused: bool,
     pub pl_status_flash: Option<String>,
@@ -346,12 +471,17 @@ impl Default for ClassicRenderState {
             spectrum_peaks: [0.0; 19],
             oscilloscope: [0.0; 76],
             playlist_rows: Vec::new(),
+            playlist_total_rows: 0,
+            playlist_window_start: 0,
+            playlist_total_secs: None,
             playlist_scroll: 0,
             playlist_selected: None,
             pl_nav_enabled: true,
             pl_has_radio: false,
             pl_active_tab: ClassicPlTab::Queue,
             pl_breadcrumb: None,
+            pl_radio_chips: Vec::new(),
+            pl_radio_chip_scroll: 0,
             pl_search_text: String::new(),
             pl_search_focused: false,
             pl_status_flash: None,
@@ -403,6 +533,8 @@ pub enum ClassicHit {
     PlaylistRow(usize),
     PlaylistScroll(i32),
     PlTab(ClassicPlTab),
+    PlRadioChip(usize),
+    PlRadioChipScroll(i32),
     PlBreadcrumbBack,
     PlBreadcrumbPlayAll,
     PlSearchBox,
@@ -712,9 +844,15 @@ fn format_short_time(secs: u32) -> String {
     }
 }
 
-fn playlist_thumb_y(row_count: usize, scroll: usize, pl_height: u32, nav_enabled: bool) -> i32 {
+fn playlist_thumb_y(
+    row_count: usize,
+    scroll: usize,
+    pl_height: u32,
+    nav_enabled: bool,
+    has_radio_chips: bool,
+) -> i32 {
     let clamped_h = pl_height.clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT);
-    let visible_rows = playlist_visible_rows_for(clamped_h, nav_enabled);
+    let visible_rows = playlist_visible_rows_for_state(clamped_h, nav_enabled, has_radio_chips);
     let max_scroll = row_count.saturating_sub(visible_rows);
     let frac = if max_scroll == 0 {
         0.0
@@ -1682,8 +1820,15 @@ impl WszSkin {
         }
 
         // Authentic PLEDIT.BMP scrollbar thumb (8x18 at normal x=52, pressed x=61, y=53..71)
-        let thumb_y =
-            playlist_thumb_y(st.playlist_rows.len(), st.playlist_scroll, pl_h, st.pl_nav_enabled);
+        let has_radio_chips = pl_radio_chips_visible(st);
+        let total_rows = st.playlist_total_rows.max(st.playlist_rows.len());
+        let thumb_y = playlist_thumb_y(
+            total_rows,
+            st.playlist_scroll,
+            pl_h,
+            st.pl_nav_enabled,
+            has_radio_chips,
+        );
         let thumb_sx = if matches!(st.pressed, Some(ClassicHit::PlaylistScroll(_)))
             && self.pledit.width >= 69
         {
@@ -1714,20 +1859,37 @@ impl WszSkin {
 
         // Track list area: x=12..(pl_w - 20), y=20..bot_y (mid_h tall -> 10px per row)
         pl.fill_rect(inner_x0, 20, inner_w, mid_h as i32, self.pledit_config.normal_bg);
-        let mut total_pl_secs = 0u32;
         let mut current_row_secs = st.duration_secs;
-        for row in &st.playlist_rows {
-            let s = parse_duration_secs(&row.duration_text);
-            total_pl_secs = total_pl_secs.saturating_add(s);
-            if row.is_current && s > 0 {
-                current_row_secs = s;
+        let mut total_pl_secs = match st.playlist_total_secs {
+            Some(precomputed) => {
+                for row in &st.playlist_rows {
+                    if row.is_current {
+                        let s = parse_duration_secs(&row.duration_text);
+                        if s > 0 {
+                            current_row_secs = s;
+                        }
+                        break;
+                    }
+                }
+                precomputed
             }
-        }
+            None => {
+                let mut sum = 0u32;
+                for row in &st.playlist_rows {
+                    let s = parse_duration_secs(&row.duration_text);
+                    sum = sum.saturating_add(s);
+                    if row.is_current && s > 0 {
+                        current_row_secs = s;
+                    }
+                }
+                sum
+            }
+        };
         if total_pl_secs == 0 {
             total_pl_secs = st.duration_secs;
         }
 
-        let visible_rows = playlist_visible_rows_for(pl_h, st.pl_nav_enabled);
+        let visible_rows = playlist_visible_rows_for_state(pl_h, st.pl_nav_enabled, has_radio_chips);
         if st.pl_nav_enabled {
             let normal_bg = self.pledit_config.normal_bg;
             let normal_text = self.pledit_config.normal;
@@ -1774,14 +1936,62 @@ impl WszSkin {
                 }
             }
 
-            // Middle Track / List Rows (py=32..(pl_h - 51))
+            // Optional Radio Steering Chips strip (py=31..43, 12px tall)
+            let rows_top = if has_radio_chips {
+                let chip_y = 31i32;
+                let pill_bg_idle = blend_rgba(normal_bg, normal_text, 14, 100);
+                let pill_border_idle = blend_rgba(normal_bg, normal_text, 34, 100);
+                pl.fill_rect(inner_x0, chip_y, inner_w, 12, normal_bg);
+                pl.fill_rect(inner_x0, chip_y + 11, inner_w, 1, sep_col);
+                let chips_layout = pl_radio_chip_layout(pl_w, &st.pl_radio_chips, st.pl_radio_chip_scroll);
+                for (hit, label, active, x0, x1) in chips_layout {
+                    let w = (x1 - x0).max(6);
+                    let is_arrow = matches!(hit, ClassicHit::PlRadioChipScroll(_));
+                    let bg = if active && !is_arrow {
+                        selected_bg
+                    } else {
+                        pill_bg_idle
+                    };
+                    let border = if active && !is_arrow {
+                        current_text
+                    } else {
+                        pill_border_idle
+                    };
+                    let fg = if active {
+                        current_text
+                    } else if is_arrow {
+                        blend_rgba(normal_text, normal_bg, 45, 100)
+                    } else {
+                        normal_text
+                    };
+                    pl.fill_rect(x0, chip_y + 1, w, 9, border);
+                    if w > 2 {
+                        pl.fill_rect(x0 + 1, chip_y + 2, w - 2, 7, bg);
+                    }
+                    let lw = measure_playlist_text(&label);
+                    let tx = if lw + 4 <= w {
+                        x0 + (w - lw) / 2
+                    } else {
+                        x0 + 2
+                    };
+                    draw_playlist_text_ellipsized(&mut pl, &label, tx, chip_y + 3, x1 - 1, fg);
+                }
+                44i32
+            } else {
+                32i32
+            };
+
+            // Middle Track / List Rows (py=rows_top..(pl_h - 51))
             let rows_bot = (pl_h - 51) as i32;
             for vis_row in 0..visible_rows {
                 let idx = st.playlist_scroll + vis_row;
-                let Some(row) = st.playlist_rows.get(idx) else {
+                let Some(local_idx) = idx.checked_sub(st.playlist_window_start) else {
+                    continue;
+                };
+                let Some(row) = st.playlist_rows.get(local_idx) else {
                     break;
                 };
-                let row_y = 32 + (vis_row as i32) * 10;
+                let row_y = rows_top + (vis_row as i32) * 10;
                 if row_y + 10 > rows_bot {
                     break;
                 }
@@ -1898,7 +2108,10 @@ impl WszSkin {
         } else {
             for vis_row in 0..visible_rows {
                 let idx = st.playlist_scroll + vis_row;
-                let Some(row) = st.playlist_rows.get(idx) else {
+                let Some(local_idx) = idx.checked_sub(st.playlist_window_start) else {
+                    continue;
+                };
+                let Some(row) = st.playlist_rows.get(local_idx) else {
                     break;
                 };
                 let ry = 22 + (vis_row as i32) * 10;
@@ -3141,12 +3354,15 @@ impl WszSkin {
             ));
         }
         // Playlist scrollbar track + thumb
+        let has_radio_chips = pl_radio_chips_visible(st);
+        let total_rows = st.playlist_total_rows.max(st.playlist_rows.len());
         if xi >= pl_w_i - 17 && xi <= pl_w_i - 5 && py >= 20 && py < bot_y {
             let thumb_y = playlist_thumb_y(
-                st.playlist_rows.len(),
+                total_rows,
                 st.playlist_scroll,
                 pl_h,
                 st.pl_nav_enabled,
+                has_radio_chips,
             );
             let delta = if py < thumb_y {
                 -3
@@ -3263,16 +3479,33 @@ impl WszSkin {
                         (inner_x0 as f32, sy, (go_x0 - inner_x0) as f32, 12.0),
                     ));
                 }
-                // Middle Track / List Rows (py=32..(pl_h - 51))
+                // Optional Radio Steering Chips strip (py=31..43)
+                if has_radio_chips && py >= 31 && py < 43 {
+                    let chips_layout =
+                        pl_radio_chip_layout(pl_w, &st.pl_radio_chips, st.pl_radio_chip_scroll);
+                    for (hit, _, _, x0, x1) in chips_layout {
+                        if xi >= x0 && xi < x1 {
+                            return Some((hit, (x0 as f32, 31.0, (x1 - x0) as f32, 12.0)));
+                        }
+                    }
+                    return None;
+                }
+                // Middle Track / List Rows (py=rows_top..(pl_h - 51))
+                let rows_top = if has_radio_chips { 44 } else { 32 };
                 let rows_bot = pl_h_i - 51;
-                if py >= 32 && py < rows_bot {
-                    let vis_row = ((py - 32) / 10) as usize;
-                    if vis_row < playlist_visible_rows_for(pl_h, true) {
+                if py >= rows_top && py < rows_bot {
+                    let vis_row = ((py - rows_top) / 10) as usize;
+                    if vis_row < playlist_visible_rows_for_state(pl_h, true, has_radio_chips) {
                         let idx = st.playlist_scroll + vis_row;
-                        if idx < st.playlist_rows.len() {
+                        if idx < total_rows {
                             return Some((
                                 ClassicHit::PlaylistRow(idx),
-                                (inner_x0 as f32, 32.0 + (vis_row as f32) * 10.0, inner_w_f, 10.0),
+                                (
+                                    inner_x0 as f32,
+                                    rows_top as f32 + (vis_row as f32) * 10.0,
+                                    inner_w_f,
+                                    10.0,
+                                ),
                             ));
                         }
                     }
@@ -3281,7 +3514,7 @@ impl WszSkin {
                 let vis_row = ((py - 21) / 10) as usize;
                 if vis_row < playlist_visible_rows(pl_h) {
                     let idx = st.playlist_scroll + vis_row;
-                    if idx < st.playlist_rows.len() {
+                    if idx < total_rows {
                         return Some((
                             ClassicHit::PlaylistRow(idx),
                             (inner_x0 as f32, 21.0 + (vis_row as f32) * 10.0, inner_w_f, 10.0),
@@ -3539,6 +3772,18 @@ impl WszSkin {
                     .into_iter()
                     .find(|&(t, _, _, _)| t == target)
                     .map(|(_, _, x0, x1)| (x0 as f32, pl_y + 20.0, (x1 - x0) as f32, 11.0))
+            }
+            ClassicHit::PlRadioChip(idx) if st.show_pl && pl_radio_chips_visible(st) => {
+                pl_radio_chip_layout(st.pl_width, &st.pl_radio_chips, st.pl_radio_chip_scroll)
+                    .into_iter()
+                    .find(|(h, ..)| *h == ClassicHit::PlRadioChip(idx))
+                    .map(|(_, _, _, x0, x1)| (x0 as f32, pl_y + 31.0, (x1 - x0) as f32, 12.0))
+            }
+            ClassicHit::PlRadioChipScroll(d) if st.show_pl && pl_radio_chips_visible(st) => {
+                pl_radio_chip_layout(st.pl_width, &st.pl_radio_chips, st.pl_radio_chip_scroll)
+                    .into_iter()
+                    .find(|(h, ..)| *h == ClassicHit::PlRadioChipScroll(d))
+                    .map(|(_, _, _, x0, x1)| (x0 as f32, pl_y + 31.0, (x1 - x0) as f32, 12.0))
             }
             ClassicHit::PlBreadcrumbBack
                 if st.show_pl && st.pl_nav_enabled && st.pl_breadcrumb.is_some() =>

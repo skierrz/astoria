@@ -861,17 +861,15 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
     let pl_y = (MAIN_HEIGHT + EQ_HEIGHT) as f32;
     let expected_order = [
         ClassicPlTab::Queue,
-        ClassicPlTab::Search,
-        ClassicPlTab::Playlists,
         ClassicPlTab::Liked,
+        ClassicPlTab::Playlists,
         ClassicPlTab::Recent,
-        ClassicPlTab::Dj,
-        ClassicPlTab::Devices,
+        ClassicPlTab::Search,
     ];
 
     for py in 20..31 {
         let mut seen: Vec<ClassicPlTab> = Vec::new();
-        let mut counts = [0usize; 7];
+        let mut counts = [0usize; 5];
         for xi in 12..=255 {
             let hit = skin.hit_test(&st, xi as f32, pl_y + py as f32);
             let Some(ClassicHit::PlTab(tab)) = hit else {
@@ -887,7 +885,7 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
             let tab_idx = expected_order
                 .iter()
                 .position(|&t| t == tab)
-                .expect("tab should be one of the 7 default ClassicPlTab variants");
+                .expect("tab should be one of the 5 default ClassicPlTab variants");
             counts[tab_idx] += 1;
         }
         assert_eq!(seen, expected_order, "tab order mismatch at py={py}");
@@ -1564,11 +1562,10 @@ fn hit_rect_matches_hit_test_across_main_shade_eq_and_playlist() {
             ClassicHit::EqBand(9, 0.0),
             ClassicHit::PlaylistScroll(1),
             ClassicHit::PlTab(ClassicPlTab::Queue),
-            ClassicHit::PlTab(ClassicPlTab::Playlists),
             ClassicHit::PlTab(ClassicPlTab::Liked),
+            ClassicHit::PlTab(ClassicPlTab::Playlists),
             ClassicHit::PlTab(ClassicPlTab::Recent),
-            ClassicHit::PlTab(ClassicPlTab::Dj),
-            ClassicHit::PlTab(ClassicPlTab::Devices),
+            ClassicHit::PlTab(ClassicPlTab::Search),
             ClassicHit::PlSearchBox,
             ClassicHit::PlSearchSubmit,
             ClassicHit::PlAdd,
@@ -2077,8 +2074,8 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
         Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)))
     );
     let tabs = astoria_wsz::pl_tab_layout(WINAMP_WIDTH);
-    assert_eq!(tabs.len(), 7);
-    assert_eq!(tabs[1].0, ClassicPlTab::Search);
+    assert_eq!(tabs.len(), 5);
+    assert_eq!(tabs[1].0, ClassicPlTab::Liked);
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[0].2 + 4) as f32, 24.0),
         Some((
@@ -2089,7 +2086,7 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[4].2 + 4) as f32, 24.0),
         Some((
-            ClassicHit::PlTab(ClassicPlTab::Recent),
+            ClassicHit::PlTab(ClassicPlTab::Search),
             (tabs[4].2 as f32, 20.0, (tabs[4].3 - tabs[4].2) as f32, 11.0)
         ))
     );
@@ -2227,14 +2224,24 @@ fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
     st.pl_width = 375;
     st.pl_height = 203;
     let wide_tabs = astoria_wsz::pl_tab_layout(375);
-    assert_eq!(wide_tabs[1].1, "SEARCH");
+    assert_eq!(wide_tabs.len(), 5);
+    assert_eq!(wide_tabs[0].1, "QUEUE");
+    assert_eq!(wide_tabs[1].1, "LIKED");
     assert_eq!(wide_tabs[2].1, "PLAYLISTS");
-    assert_eq!(wide_tabs[3].1, "LIKED");
-    assert_eq!(wide_tabs[5].1, "AI DJ");
+    assert_eq!(wide_tabs[3].1, "RECENT");
+    assert_eq!(wide_tabs[4].1, "SEARCH");
 
     let radio_tabs = astoria_wsz::pl_tab_layout_for(375, true);
-    assert_eq!(radio_tabs.len(), 8);
-    assert!(radio_tabs.iter().any(|t| t.0 == ClassicPlTab::Radio && t.1 == "RADIO"));
+    assert_eq!(radio_tabs.len(), 6);
+    assert_eq!(radio_tabs[4].0, ClassicPlTab::Radio);
+    assert_eq!(radio_tabs[4].1, "RADIO");
+
+    // Compact 275px also uses zero abbreviations even with RADIO active
+    let compact_radio = astoria_wsz::pl_tab_layout_for(WINAMP_WIDTH, true);
+    assert_eq!(compact_radio.len(), 6);
+    assert_eq!(compact_radio[3].1, "RECENT");
+    assert_eq!(compact_radio[4].1, "RADIO");
+    assert_eq!(compact_radio[5].1, "SEARCH");
     let pl_wide = skin.render_playlist_window(&st);
     assert_eq!((pl_wide.width, pl_wide.height), (375, 203));
     assert_eq!(
@@ -2352,4 +2359,87 @@ fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
     let pl_plain = skin.render_playlist_window(&ClassicRenderState::default());
     let pl_flash = skin.render_playlist_window(&st_flash);
     assert!(region_differs(&pl_plain, &pl_flash, 12, PL_HEIGHT - 50, 243, 12));
+}
+
+#[test]
+fn virtualized_million_row_playlist_and_radio_steering_chips_render_and_hit_test() {
+    let skin = WszSkin::default_clean_room();
+
+    // 1. Virtualized 1,000,000-row playlist viewport (only 8 visible rows materialized at offset 500,000)
+    let mut st = ClassicRenderState::default();
+    st.pl_height = 203;
+    st.playlist_total_rows = 1_000_000;
+    st.playlist_window_start = 500_000;
+    st.playlist_scroll = 500_000;
+    st.playlist_total_secs = Some(200_000_000);
+    st.playlist_rows = (0..12)
+        .map(|i| ClassicTrackRow {
+            label: format!("Artist - Track {}", 500_000 + i),
+            duration_text: "03:20".to_string(),
+            is_current: i == 2,
+        })
+        .collect();
+    let img = skin.render_playlist_window(&st);
+    assert_eq!((img.width, img.height), (WINAMP_WIDTH, 203));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 40.0, 35.0),
+        Some(ClassicHit::PlaylistRow(500_000))
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st, 40.0, 55.0),
+        Some(ClassicHit::PlaylistRow(500_002))
+    );
+
+    // 2. Radio steering chips render below tab strip and shift row hit-testing down by 12px
+    let mut st_rad = ClassicRenderState::default();
+    st_rad.pl_height = 203;
+    st_rad.pl_has_radio = true;
+    st_rad.pl_active_tab = ClassicPlTab::Radio;
+    st_rad.pl_radio_chips = vec![
+        astoria_wsz::ClassicRadioChip {
+            label: "Make it non-personalized".to_string(),
+            selected: false,
+        },
+        astoria_wsz::ClassicRadioChip {
+            label: "More discovery tracks".to_string(),
+            selected: true,
+        },
+        astoria_wsz::ClassicRadioChip {
+            label: "Lean into bedroom pop".to_string(),
+            selected: false,
+        },
+        astoria_wsz::ClassicRadioChip {
+            label: "Make it more bubblegum pop".to_string(),
+            selected: false,
+        },
+    ];
+    st_rad.playlist_rows = vec![
+        ClassicTrackRow {
+            label: "Seed Track".to_string(),
+            duration_text: "03:32".to_string(),
+            is_current: true,
+        },
+        ClassicTrackRow {
+            label: "Radio Track 2".to_string(),
+            duration_text: "03:45".to_string(),
+            is_current: false,
+        },
+    ];
+    let chips = astoria_wsz::pl_radio_chip_layout(WINAMP_WIDTH, &st_rad.pl_radio_chips, 0);
+    assert!(chips.iter().any(|(h, ..)| *h == ClassicHit::PlRadioChip(0)));
+    assert!(chips.iter().any(|(h, ..)| *h == ClassicHit::PlRadioChipScroll(1)));
+    let rad_img = skin.render_playlist_window(&st_rad);
+    assert_eq!((rad_img.width, rad_img.height), (WINAMP_WIDTH, 203));
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st_rad, 20.0, 36.0),
+        Some(ClassicHit::PlRadioChip(0))
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st_rad, 40.0, 47.0),
+        Some(ClassicHit::PlaylistRow(0))
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Playlist, &st_rad, 40.0, 57.0),
+        Some(ClassicHit::PlaylistRow(1))
+    );
 }
