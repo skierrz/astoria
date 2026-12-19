@@ -196,6 +196,7 @@ struct AstoriaController {
     global_search_text: String,
     list_filter_text: String,
     search_focused: bool,
+    swallow_next_slash_char: bool,
     playlist_scroll: usize,
     playlist_selected: Option<usize>,
     pending_slam_to_current: bool,
@@ -313,6 +314,7 @@ impl AstoriaController {
             global_search_text: String::new(),
             list_filter_text: String::new(),
             search_focused: false,
+            swallow_next_slash_char: false,
             playlist_scroll: 0,
             playlist_selected: None,
             pending_slam_to_current: true,
@@ -3391,8 +3393,23 @@ impl NativeAppController for AstoriaController {
             }
             EngineAction::PlSearchFocusChanged(focused) => {
                 self.search_focused = focused;
+                if !focused {
+                    self.swallow_next_slash_char = false;
+                }
             }
             EngineAction::PlSearchChar(ch) => {
+                if self.swallow_next_slash_char {
+                    self.swallow_next_slash_char = false;
+                    if ch == '/' {
+                        // Ignore the WM_CHAR paired with the '/' shortcut KeyDown.
+                        let dock_copy = ctx.dock_layout().clone();
+                        self.rebuild_render_snapshot(
+                            Some(&dock_copy),
+                            Some((ctx.scale_quality(), ctx.move_resize_mode())),
+                        );
+                        return self.should_quit;
+                    }
+                }
                 if self.is_global_search_bar() {
                     if self.global_search_text.len() < 120 {
                         self.global_search_text.push(ch);
@@ -3739,7 +3756,12 @@ impl NativeAppController for AstoriaController {
                         }
                         KeyCode::Space => self.cmd_pause(),
                         KeyCode::Char('h') => self.cmd_toggle_like_now_playing(),
-                        KeyCode::Char('/') => self.search_focused = true,
+                        KeyCode::Char('/') => {
+                            if !self.search_focused {
+                                self.search_focused = true;
+                                self.swallow_next_slash_char = true;
+                            }
+                        }
                         KeyCode::Char('z') => self.cmd_prev(),
                         KeyCode::Char('x') => self.cmd_play(),
                         KeyCode::Char('c') => self.cmd_pause(),
