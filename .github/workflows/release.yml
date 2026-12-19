@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach assets to (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Windows (x86_64) Portable & Setup Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v', 'V')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Astoria release tag=$tag version=$ver"
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build static-CRT Windows binary (zero VC++ runtime dependency)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --bin astoria
+
+      - name: Verify PE GUI subsystem and zero dynamic CRT imports
+        shell: pwsh
+        run: |
+          @'
+          import struct, sys
+
+          exe = "target/release/astoria.exe"
+          data = open(exe, "rb").read()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe:pe+4] == b"PE\0\0"
+          num_sec = struct.unpack_from("<H", data, pe + 6)[0]
+          opt_sz = struct.unpack_from("<H", data, pe + 20)[0]
+          opt_off = pe + 24
+          subsys = struct.unpack_from("<H", data, opt_off + 68)[0]
+          assert subsys == 2, f"expected GUI subsystem 2, got {subsys}"
+
+          imp_rva, _ = struct.unpack_from("<II", data, opt_off + 112 + 8)
+          sec_off = opt_off + opt_sz
+          secs = [struct.unpack_from("<IIII", data, sec_off + i * 40 + 8) for i in range(num_sec)]
+          def rva_to_off(rva):
+              for vsz, vrva, rsz, rptr in secs:
+                  if vrva <= rva < vrva + max(vsz, rsz):
+                      return rptr + (rva - vrva)
+              return None
+
+          dlls = []
+          off = rva_to_off(imp_rva)
+          while off is not None:
+              name_rva = struct.unpack_from("<I", data, off + 12)[0]
+              if name_rva == 0:
+                  break
+              noff = rva_to_off(name_rva)
+              dlls.append(data[noff:data.index(b"\0", noff)].decode("ascii", "replace"))
+              off += 20
+
+          bad = [d for d in dlls if "vcruntime" in d.lower() or "msvcp" in d.lower() or "api-ms-win-crt" in d.lower()]
+          print(f"PE Subsystem={subsys}, Size={len(data)} bytes, Imported DLLs={len(dlls)}")
+          print("DLLs:", ", ".join(dlls))
+          assert not bad, f"unexpected dynamic CRT imports: {bad}"
+          '@ | python -
+
+      - name: Smoke test compiled executable
+        shell: pwsh
+        run: |
+          .\target\release\astoria.exe --exit-after-ms 1200
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test exited with $LASTEXITCODE" }
+
+      - name: Stage portable executable and compile Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\astoria.exe dist\Astoria-Windows-x64.exe -Force
+
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DSourceExe=..\..\target\release\astoria.exe" `
+            "/DLicenseFile=..\..\LICENSE" `
+            "/DOutDir=..\..\dist" `
+            packaging\windows\astoria.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = @()
+          foreach ($name in @("Astoria-Windows-x64.exe", "Astoria-Setup-x64.exe")) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path "dist\$name").Hash.ToLowerInvariant()
+            $lines += "$hash  $name"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "dist\SHA256SUMS.txt"),
+            ($lines -join "`n") + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Publish GitHub Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag `
+              dist\Astoria-Windows-x64.exe `
+              dist\Astoria-Setup-x64.exe `
+              dist\SHA256SUMS.txt `
+              --clobber
+          } else {
+            gh release create $tag `
+              dist\Astoria-Windows-x64.exe `
+              dist\Astoria-Setup-x64.exe `
+              dist\SHA256SUMS.txt `
+              --title "Astoria $tag" `
+              --generate-notes
+          }

@@ -19,7 +19,7 @@ jobs:
           - name: Linux (x86_64)
             os: ubuntu-latest
           - name: macOS (arm64)
-            os: macos-14
+            os: macos-15
           - name: Windows (x86_64)
             os: windows-latest
 
@@ -27,7 +27,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
