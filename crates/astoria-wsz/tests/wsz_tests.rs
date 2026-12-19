@@ -221,9 +221,10 @@ fn hit_tests_clutterbar_clock_menu_and_playlist_scrollbar() {
     assert_eq!(skin.hit_test(&st, 65.0, 32.0), Some(ClassicHit::ToggleTimeMode));
     assert_eq!(skin.hit_test(&st, 95.0, 30.0), Some(ClassicHit::ToggleTimeMode));
 
-    // Clutterbar D (Double Size) and O (MainMenu)
+    // Clutterbar D (Double Size), O (Options), and A (Always on Top)
     assert_eq!(skin.hit_test(&st, 13.0, 50.0), Some(ClassicHit::ClutterDoubleSize));
-    assert_eq!(skin.hit_test(&st, 13.0, 26.0), Some(ClassicHit::MainMenu));
+    assert_eq!(skin.hit_test(&st, 13.0, 26.0), Some(ClassicHit::ClutterOptions));
+    assert_eq!(skin.hit_test(&st, 13.0, 34.0), Some(ClassicHit::ClutterAlwaysOnTop));
 
     // Top-left O button and bottom-right logo both open MainMenu
     assert_eq!(skin.hit_test(&st, 10.0, 6.0), Some(ClassicHit::MainMenu));
@@ -860,6 +861,7 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
     let pl_y = (MAIN_HEIGHT + EQ_HEIGHT) as f32;
     let expected_order = [
         ClassicPlTab::Queue,
+        ClassicPlTab::Search,
         ClassicPlTab::Playlists,
         ClassicPlTab::Liked,
         ClassicPlTab::Recent,
@@ -869,7 +871,7 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
 
     for py in 20..31 {
         let mut seen: Vec<ClassicPlTab> = Vec::new();
-        let mut counts = [0usize; 6];
+        let mut counts = [0usize; 7];
         for xi in 12..=255 {
             let hit = skin.hit_test(&st, xi as f32, pl_y + py as f32);
             let Some(ClassicHit::PlTab(tab)) = hit else {
@@ -885,14 +887,18 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
             let tab_idx = expected_order
                 .iter()
                 .position(|&t| t == tab)
-                .expect("tab should be one of the 6 ClassicPlTab variants");
+                .expect("tab should be one of the 7 default ClassicPlTab variants");
             counts[tab_idx] += 1;
         }
         assert_eq!(seen, expected_order, "tab order mismatch at py={py}");
         let expected_layout = astoria_wsz::pl_tab_layout(astoria_wsz::PL_MIN_WIDTH);
         for (i, &w) in counts.iter().enumerate() {
             let expected_w = (expected_layout[i].3 - expected_layout[i].2) as usize;
-            let expected_w = if i == 5 { expected_w + 1 } else { expected_w };
+            let expected_w = if i == expected_order.len() - 1 {
+                expected_w + 1
+            } else {
+                expected_w
+            };
             assert_eq!(
                 w, expected_w,
                 "tab {i} width {w} at py={py} should match pl_tab_layout"
@@ -1674,12 +1680,12 @@ fn hit_test_with_rect_returns_distinct_exact_rects_for_duplicate_controls() {
     assert_ne!(r_main_pl, r_pl_x);
     assert_eq!(r_pl_x, (264.0, pl_y + 3.0, 10.0, 9.0));
 
-    // 4. Main top-left O, Clutterbar O, and Main bottom-right lightning bolt all return distinct MainMenu rects
+    // 4. Main top-left O, Clutterbar O (Options), and Main bottom-right lightning bolt return distinct rects
     let (h_tb_menu, r_tb_menu) = skin.hit_test_with_rect(&st, 10.0, 6.0).unwrap();
     let (h_cl_menu, r_cl_menu) = skin.hit_test_with_rect(&st, 13.0, 26.0).unwrap();
     let (h_bolt_menu, r_bolt_menu) = skin.hit_test_with_rect(&st, 258.0, 96.0).unwrap();
     assert_eq!(h_tb_menu, ClassicHit::MainMenu);
-    assert_eq!(h_cl_menu, ClassicHit::MainMenu);
+    assert_eq!(h_cl_menu, ClassicHit::ClutterOptions);
     assert_eq!(h_bolt_menu, ClassicHit::MainMenu);
     assert_eq!(r_tb_menu, (6.0, 3.0, 10.0, 9.0));
     assert_eq!(r_cl_menu, (10.0, 22.0, 8.0, 9.0));
@@ -2071,18 +2077,20 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
         Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)))
     );
     let tabs = astoria_wsz::pl_tab_layout(WINAMP_WIDTH);
+    assert_eq!(tabs.len(), 7);
+    assert_eq!(tabs[1].0, ClassicPlTab::Search);
     assert_eq!(
-        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 40.0, 24.0),
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[0].2 + 4) as f32, 24.0),
         Some((
             ClassicHit::PlTab(ClassicPlTab::Queue),
             (tabs[0].2 as f32, 20.0, (tabs[0].3 - tabs[0].2) as f32, 11.0)
         ))
     );
     assert_eq!(
-        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 150.0, 24.0),
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[4].2 + 4) as f32, 24.0),
         Some((
             ClassicHit::PlTab(ClassicPlTab::Recent),
-            (tabs[3].2 as f32, 20.0, (tabs[3].3 - tabs[3].2) as f32, 11.0)
+            (tabs[4].2 as f32, 20.0, (tabs[4].3 - tabs[4].2) as f32, 11.0)
         ))
     );
     assert_eq!(
@@ -2219,9 +2227,14 @@ fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
     st.pl_width = 375;
     st.pl_height = 203;
     let wide_tabs = astoria_wsz::pl_tab_layout(375);
-    assert_eq!(wide_tabs[1].1, "PLAYLISTS");
-    assert_eq!(wide_tabs[2].1, "LIKED SONGS");
-    assert_eq!(wide_tabs[4].1, "AI DJ");
+    assert_eq!(wide_tabs[1].1, "SEARCH");
+    assert_eq!(wide_tabs[2].1, "PLAYLISTS");
+    assert_eq!(wide_tabs[3].1, "LIKED");
+    assert_eq!(wide_tabs[5].1, "AI DJ");
+
+    let radio_tabs = astoria_wsz::pl_tab_layout_for(375, true);
+    assert_eq!(radio_tabs.len(), 8);
+    assert!(radio_tabs.iter().any(|t| t.0 == ClassicPlTab::Radio && t.1 == "RADIO"));
     let pl_wide = skin.render_playlist_window(&st);
     assert_eq!((pl_wide.width, pl_wide.height), (375, 203));
     assert_eq!(
@@ -2287,4 +2300,56 @@ fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
         skin.hit_test_window(WinampWindowKind::Lyrics, &st, 308.0, 6.0),
         Some(ClassicHit::ToggleLyricsShade)
     );
+
+    // 4. 5th dockable Options window (GEN.BMP / PLEDIT fallback, [+/-], [=], [X], resize, shade)
+    st.show_options = true;
+    st.options_width = 400;
+    st.options_height = 319;
+    st.options_shaded = false;
+    let (opt_img, opt_rect) = skin.render_options_frame(&st);
+    assert_eq!((opt_img.width, opt_img.height), (400, 319));
+    assert!(opt_rect.2 > 300 && opt_rect.3 > 200);
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Options, &st, 372.0, 6.0),
+        Some(ClassicHit::ToggleOptionsExpand)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Options, &st, 383.0, 6.0),
+        Some(ClassicHit::ToggleOptionsShade)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Options, &st, 393.0, 6.0),
+        Some(ClassicHit::CloseOptions)
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Options, &st, 395.0, 314.0),
+        Some(ClassicHit::ResizeOptionsCorner)
+    );
+    st.options_shaded = true;
+    let (opt_sh, opt_sh_rect) = skin.render_options_frame(&st);
+    assert_eq!((opt_sh.width, opt_sh.height), (400, SHADE_HEIGHT));
+    assert_eq!(opt_sh_rect.3, 0);
+
+    // 5. ClassicVisMode::Off clears visualizer well cleanly (only bg/dot-grid pixels, zero bars)
+    let mut st_off = ClassicRenderState::default();
+    st_off.vis_mode = ClassicVisMode::Off;
+    st_off.spectrum_bars = [1.0; 19];
+    let img_off = skin.render_main_window(&st_off);
+    let vis_bg = skin.vis_colors.colors[0];
+    let vis_dot = skin.vis_colors.colors[1];
+    for vy in VIS_Y..(VIS_Y + VIS_HEIGHT) {
+        for vx in VIS_X..(VIS_X + VIS_WIDTH) {
+            let px = img_off.get_pixel(vx, vy);
+            assert!(
+                px == vis_bg || px == vis_dot,
+                "ClassicVisMode::Off drew non-bg pixel {px:?} at ({vx},{vy})"
+            );
+        }
+    }
+
+    let mut st_flash = ClassicRenderState::default();
+    st_flash.pl_status_flash = Some("+ SAVED TO LIKED: TEST".to_string());
+    let pl_plain = skin.render_playlist_window(&ClassicRenderState::default());
+    let pl_flash = skin.render_playlist_window(&st_flash);
+    assert!(region_differs(&pl_plain, &pl_flash, 12, PL_HEIGHT - 50, 243, 12));
 }
