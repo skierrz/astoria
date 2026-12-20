@@ -808,6 +808,7 @@ impl AstoriaController {
                 self.active_source = ActiveSource::Local;
                 self.local_index = Some(idx);
                 self.playlist_selected = Some(idx);
+                self.pending_slam_to_current = true;
                 self.stopped_by_user = false;
                 self.paused_position_secs = None;
                 if self.sp_snap.play_state == PlayState::Playing {
@@ -2138,8 +2139,12 @@ impl AstoriaController {
             if !self.pl_view_cache.is_placeholder {
                 if let Some(cur_idx) = self.find_current_pl_row() {
                     self.playlist_selected = Some(cur_idx);
-                    self.playlist_scroll =
-                        cur_idx.saturating_sub(vis_rows / 3).min(max_pl_scroll);
+                    self.playlist_scroll = minimal_scroll_into_view(
+                        self.playlist_scroll,
+                        cur_idx,
+                        vis_rows,
+                        max_pl_scroll,
+                    );
                     self.pending_slam_to_current = false;
                 } else {
                     // Keep slam armed while huge Liked/Playlist lists are still streaming waves.
@@ -5157,6 +5162,35 @@ fn spotify_track_web_url(uri: &str) -> Option<String> {
     Some(format!("https://open.spotify.com/track/{id}"))
 }
 
+/// Minimal viewport-tracking scroll ("scroll-into-view" / edge-follow reveal):
+/// - If `target_idx` is already inside `[scroll, scroll + vis_rows)`, keeps `scroll` unchanged so
+///   the page never jumps while the selector moves through visible rows.
+/// - If `target_idx` moves past the bottom edge (`>= scroll + vis_rows`), scrolls just enough so
+///   `target_idx` lands as the last visible entry at the bottom of the viewport.
+/// - If `target_idx` moves above the top edge (`< scroll`), scrolls just enough so `target_idx`
+///   lands as the first visible entry at the top of the viewport.
+fn minimal_scroll_into_view(
+    scroll: usize,
+    target_idx: usize,
+    vis_rows: usize,
+    max_scroll: usize,
+) -> usize {
+    if vis_rows == 0 {
+        return 0;
+    }
+    let clamped = scroll.min(max_scroll);
+    if target_idx < clamped {
+        target_idx.min(max_scroll)
+    } else if target_idx >= clamped.saturating_add(vis_rows) {
+        target_idx
+            .saturating_add(1)
+            .saturating_sub(vis_rows)
+            .min(max_scroll)
+    } else {
+        clamped
+    }
+}
+
 fn fmt_mmss(total_secs: u32) -> String {
     let m = total_secs / 60;
     let s = total_secs % 60;
@@ -5251,6 +5285,23 @@ mod tests {
         assert_eq!(spotify_track_web_url("spotify:track:bad/id"), None);
         assert_eq!(fmt_mmss(0), "00:00");
         assert_eq!(fmt_mmss(185), "03:05");
+
+        // Minimal scroll-into-view (edge-follow reveal):
+        // 1. Inside viewport [0..9): page never moves as selector walks down 0..=8.
+        for idx in 0..9 {
+            assert_eq!(minimal_scroll_into_view(0, idx, 9, 91), 0);
+        }
+        // 2. Stepping past bottom edge (idx=9) makes idx=9 the last visible entry (scroll=1 -> 1..10).
+        assert_eq!(minimal_scroll_into_view(0, 9, 9, 91), 1);
+        assert_eq!(minimal_scroll_into_view(1, 10, 9, 91), 2);
+        // 3. Large downward jump (e.g. shuffle to idx=50) lands idx=50 as last visible entry (scroll=42).
+        assert_eq!(minimal_scroll_into_view(0, 50, 9, 91), 42);
+        // 4. Moving above top edge brings target to top visible row.
+        assert_eq!(minimal_scroll_into_view(42, 41, 9, 91), 41);
+        assert_eq!(minimal_scroll_into_view(42, 3, 9, 91), 3);
+        // 5. Clamps safely at max_scroll and vis_rows == 0.
+        assert_eq!(minimal_scroll_into_view(0, 99, 9, 91), 91);
+        assert_eq!(minimal_scroll_into_view(10, 5, 0, 91), 0);
 
         let dir =
             std::env::temp_dir().join(format!("astoria_hotswap_test_{}", std::process::id()));
