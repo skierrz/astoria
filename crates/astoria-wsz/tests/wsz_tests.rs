@@ -864,12 +864,13 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
         ClassicPlTab::Liked,
         ClassicPlTab::Playlists,
         ClassicPlTab::Recent,
+        ClassicPlTab::Dj,
         ClassicPlTab::Search,
     ];
 
     for py in 20..31 {
         let mut seen: Vec<ClassicPlTab> = Vec::new();
-        let mut counts = [0usize; 5];
+        let mut counts = [0usize; 6];
         for xi in 12..=255 {
             let hit = skin.hit_test(&st, xi as f32, pl_y + py as f32);
             let Some(ClassicHit::PlTab(tab)) = hit else {
@@ -885,7 +886,7 @@ fn pl_nav_tabs_hit_test_contiguously_with_zero_gaps_or_overlaps() {
             let tab_idx = expected_order
                 .iter()
                 .position(|&t| t == tab)
-                .expect("tab should be one of the 5 default ClassicPlTab variants");
+                .expect("tab should be one of the 6 default ClassicPlTab variants");
             counts[tab_idx] += 1;
         }
         assert_eq!(seen, expected_order, "tab order mismatch at py={py}");
@@ -1022,18 +1023,26 @@ fn pl_search_bar_hit_tests_at_default_and_stretched_heights() {
         let search_top = pl_h - 50;
         let search_bot = pl_h - 38;
         for py in search_top..search_bot {
-            for xi in 12..236 {
+            // Non-Search tab with empty filter: [FILTER... (12..205)] [LYR (206..230)] [DEV (231..255)]
+            for xi in 12..206 {
                 assert_eq!(
                     skin.hit_test(&st, xi as f32, pl_y + py as f32),
                     Some(ClassicHit::PlSearchBox),
                     "expected PlSearchBox at pl_h={pl_h}, ({xi}, py={py})"
                 );
             }
-            for xi in 236..=255 {
+            for xi in 206..231 {
                 assert_eq!(
                     skin.hit_test(&st, xi as f32, pl_y + py as f32),
-                    Some(ClassicHit::PlSearchSubmit),
-                    "expected PlSearchSubmit at pl_h={pl_h}, ({xi}, py={py})"
+                    Some(ClassicHit::PlQuickLyrics),
+                    "expected PlQuickLyrics at pl_h={pl_h}, ({xi}, py={py})"
+                );
+            }
+            for xi in 231..=255 {
+                assert_eq!(
+                    skin.hit_test(&st, xi as f32, pl_y + py as f32),
+                    Some(ClassicHit::PlQuickConnect),
+                    "expected PlQuickConnect at pl_h={pl_h}, ({xi}, py={py})"
                 );
             }
         }
@@ -1208,25 +1217,47 @@ fn pl_search_bar_renders_focused_text_cursor_and_prevents_row_overlap() {
             "focused search bar at pl_h={pl_h} must draw a solid 4x7 pixel cursor inside x=12..235"
         );
 
-        // Active GO chip lights up with selected_bg + current text
+        // Active [X] clear chip (x=192..205) lights up with selected_bg + current text
         assert!(region_contains_color(
             &img_focus,
-            236,
+            192,
             search_top + 1,
-            19,
+            13,
             10,
             skin.pledit_config.selected_bg
         ));
         assert!(region_contains_color(
             &img_focus,
-            236,
+            192,
             search_top + 1,
-            19,
+            13,
             10,
             skin.pledit_config.current
         ));
 
-        // Very long query scrolls to trailing visible slice and keeps 4x7 cursor inside x=12..235
+        // Active [LYR] (x=206..230) and [JAM]/[DEV] (x=231..255) pills highlight cleanly
+        let mut st_pills = st_focus.clone();
+        st_pills.show_lyrics = true;
+        st_pills.pl_jam_active = true;
+        let img_pills = skin.render_composite(&st_pills);
+        assert!(region_contains_color(
+            &img_pills,
+            206,
+            search_top + 1,
+            24,
+            10,
+            skin.pledit_config.selected_bg
+        ));
+        assert!(region_contains_color(
+            &img_pills,
+            231,
+            search_top + 1,
+            24,
+            10,
+            skin.pledit_config.selected_bg
+        ));
+
+        // Very long query scrolls to trailing visible slice inside x=39..190
         let mut st_long_a = st_focus.clone();
         st_long_a.pl_search_text =
             "A VERY LONG SPOTIFY PLAYLIST SEARCH QUERY THAT OVERFLOWS THE INPUT WELL ALPHA"
@@ -1238,7 +1269,7 @@ fn pl_search_bar_renders_focused_text_cursor_and_prevents_row_overlap() {
         let img_long_a = skin.render_composite(&st_long_a);
         let img_long_b = skin.render_composite(&st_long_b);
         assert!(
-            region_differs(&img_long_a, &img_long_b, 39, search_top + 1, 196, 11),
+            region_differs(&img_long_a, &img_long_b, 39, search_top + 1, 150, 11),
             "long search query must display its trailing visible slice"
         );
     }
@@ -1565,9 +1596,11 @@ fn hit_rect_matches_hit_test_across_main_shade_eq_and_playlist() {
             ClassicHit::PlTab(ClassicPlTab::Liked),
             ClassicHit::PlTab(ClassicPlTab::Playlists),
             ClassicHit::PlTab(ClassicPlTab::Recent),
+            ClassicHit::PlTab(ClassicPlTab::Dj),
             ClassicHit::PlTab(ClassicPlTab::Search),
             ClassicHit::PlSearchBox,
-            ClassicHit::PlSearchSubmit,
+            ClassicHit::PlQuickLyrics,
+            ClassicHit::PlQuickConnect,
             ClassicHit::PlAdd,
             ClassicHit::PlRem,
             ClassicHit::PlSel,
@@ -1582,6 +1615,7 @@ fn hit_rect_matches_hit_test_across_main_shade_eq_and_playlist() {
     let mut st_crumb = st.clone();
     st_crumb.pl_height = 260;
     st_crumb.pl_breadcrumb = Some("DISCOVER WEEKLY".to_string());
+    st_crumb.pl_search_text = "djo".to_string();
     assert_eq!(skin.hit_rect(&st_crumb, ClassicHit::PlTab(ClassicPlTab::Queue)), None);
     check_roundtrip(
         &st_crumb,
@@ -1590,6 +1624,8 @@ fn hit_rect_matches_hit_test_across_main_shade_eq_and_playlist() {
             ClassicHit::PlBreadcrumbPlayAll,
             ClassicHit::PlSearchBox,
             ClassicHit::PlSearchSubmit,
+            ClassicHit::PlQuickLyrics,
+            ClassicHit::PlQuickConnect,
             ClassicHit::PlAdd,
             ClassicHit::ResizePlHeight,
             ClassicHit::ResizeGrip,
@@ -2074,8 +2110,10 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
         Some((ClassicHit::TogglePl, (264.0, 3.0, 10.0, 9.0)))
     );
     let tabs = astoria_wsz::pl_tab_layout(WINAMP_WIDTH);
-    assert_eq!(tabs.len(), 5);
+    assert_eq!(tabs.len(), 6);
     assert_eq!(tabs[1].0, ClassicPlTab::Liked);
+    assert_eq!(tabs[4].0, ClassicPlTab::Dj);
+    assert_eq!(tabs[5].0, ClassicPlTab::Search);
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[0].2 + 4) as f32, 24.0),
         Some((
@@ -2084,10 +2122,10 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
         ))
     );
     assert_eq!(
-        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[4].2 + 4) as f32, 24.0),
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, (tabs[5].2 + 4) as f32, 24.0),
         Some((
             ClassicHit::PlTab(ClassicPlTab::Search),
-            (tabs[4].2 as f32, 20.0, (tabs[4].3 - tabs[4].2) as f32, 11.0)
+            (tabs[5].2 as f32, 20.0, (tabs[5].3 - tabs[5].2) as f32, 11.0)
         ))
     );
     assert_eq!(
@@ -2097,11 +2135,21 @@ fn hit_test_window_with_rect_covers_main_eq_and_playlist_independently() {
     let search_y = (232 - 50) as f32;
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 80.0, search_y + 4.0),
-        Some((ClassicHit::PlSearchBox, (12.0, search_y, 224.0, 12.0)))
+        Some((ClassicHit::PlSearchBox, (12.0, search_y, 193.0, 12.0)))
+    );
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 215.0, search_y + 4.0),
+        Some((ClassicHit::PlQuickLyrics, (206.0, search_y, 24.0, 12.0)))
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 245.0, search_y + 4.0),
-        Some((ClassicHit::PlSearchSubmit, (236.0, search_y, 19.0, 12.0)))
+        Some((ClassicHit::PlQuickConnect, (231.0, search_y, 24.0, 12.0)))
+    );
+    let mut st_search = st.clone();
+    st_search.pl_active_tab = ClassicPlTab::Search;
+    assert_eq!(
+        skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st_search, 195.0, search_y + 4.0),
+        Some((ClassicHit::PlSearchSubmit, (186.0, search_y, 19.0, 12.0)))
     );
     assert_eq!(
         skin.hit_test_window_with_rect(WinampWindowKind::Playlist, &st, 265.0, 232.0 - 8.0),
@@ -2224,24 +2272,28 @@ fn eq_pl_windowshade_wide_playlist_and_lyrics_window_render_and_hit_test() {
     st.pl_width = 375;
     st.pl_height = 203;
     let wide_tabs = astoria_wsz::pl_tab_layout(375);
-    assert_eq!(wide_tabs.len(), 5);
+    assert_eq!(wide_tabs.len(), 6);
     assert_eq!(wide_tabs[0].1, "QUEUE");
     assert_eq!(wide_tabs[1].1, "LIKED");
     assert_eq!(wide_tabs[2].1, "PLAYLISTS");
     assert_eq!(wide_tabs[3].1, "RECENT");
-    assert_eq!(wide_tabs[4].1, "SEARCH");
+    assert_eq!(wide_tabs[4].1, "DJ");
+    assert_eq!(wide_tabs[5].1, "SEARCH");
 
     let radio_tabs = astoria_wsz::pl_tab_layout_for(375, true);
-    assert_eq!(radio_tabs.len(), 6);
+    assert_eq!(radio_tabs.len(), 7);
     assert_eq!(radio_tabs[4].0, ClassicPlTab::Radio);
     assert_eq!(radio_tabs[4].1, "RADIO");
+    assert_eq!(radio_tabs[5].0, ClassicPlTab::Dj);
+    assert_eq!(radio_tabs[5].1, "DJ");
 
-    // Compact 275px also uses zero abbreviations even with RADIO active
+    // Compact 275px also uses zero abbreviations even with RADIO + DJ active
     let compact_radio = astoria_wsz::pl_tab_layout_for(WINAMP_WIDTH, true);
-    assert_eq!(compact_radio.len(), 6);
+    assert_eq!(compact_radio.len(), 7);
     assert_eq!(compact_radio[3].1, "RECENT");
     assert_eq!(compact_radio[4].1, "RADIO");
-    assert_eq!(compact_radio[5].1, "SEARCH");
+    assert_eq!(compact_radio[5].1, "DJ");
+    assert_eq!(compact_radio[6].1, "SEARCH");
     let pl_wide = skin.render_playlist_window(&st);
     assert_eq!((pl_wide.width, pl_wide.height), (375, 203));
     assert_eq!(

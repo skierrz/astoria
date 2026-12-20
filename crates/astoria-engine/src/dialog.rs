@@ -643,10 +643,17 @@ impl DialogLayout {
                 } => {
                     let is_hovered =
                         hovered_id == Some(id.as_str()) || pressed_id == Some(id.as_str());
-                    if *active || is_hovered {
+                    // Borderless context menus follow strict native hover-only selection purity
+                    // (checked items use `* ` gutter rather than permanent selection bars).
+                    let show_selected = if self.spec.borderless_menu {
+                        is_hovered
+                    } else {
+                        *active || is_hovered
+                    };
+                    if show_selected {
                         surface.fill_rect(rect.x, rect.y, rect.w, rect.h, colors.selected_bg);
                     }
-                    let text_col = if *active || is_hovered {
+                    let text_col = if show_selected {
                         colors.selected_text
                     } else if *accent {
                         colors.accent
@@ -671,8 +678,8 @@ impl DialogLayout {
                             .map(|(ar, _, _, _)| ar.x)
                             .min()
                             .unwrap_or(rect.right() - 2);
-                        let rx = (actions_left - rw as i32 - 3).max(*text_max_x);
-                        let rcol = if *active || is_hovered {
+                        let rx = (actions_left - rw as i32 - 3).max(*text_max_x + 4);
+                        let rcol = if show_selected {
                             colors.selected_text
                         } else {
                             colors.well_text_muted
@@ -1005,7 +1012,7 @@ fn layout_item_slice(
                 let right_lbl_w = if right_label.is_empty() {
                     0
                 } else {
-                    measure_text_5x7(right_label, 1).0 as i32 + 6
+                    measure_text_5x7(right_label, 1).0 as i32 + 10
                 };
                 let text_max_x = (right_cursor - right_lbl_w).max(rect.x + 12);
 

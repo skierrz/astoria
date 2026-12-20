@@ -148,8 +148,8 @@ pub enum ClassicPlTab {
 
 /// Computes the balanced, abbreviation-free Playlist navigation tab layout
 /// `(tab, label, x0, x1)` spanning `12..(pl_width - 20)`:
-/// - Default 5 tabs: `QUEUE | LIKED | LISTS | RECENT | SEARCH` (`PLAYLISTS` at `>= 350px`)
-/// - With active Song Radio (6 tabs): `QUEUE | LIKED | LISTS | RECENT | RADIO | SEARCH`
+/// - Default 6 tabs: `QUEUE | LIKED | LISTS | RECENT | DJ | SEARCH` (`PLAYLISTS` at `>= 350px`)
+/// - With active Song Radio (7 tabs): `QUEUE | LIKED | LISTS | RECENT | RADIO | DJ | SEARCH`
 ///
 /// Each tab receives its measured label width plus identical horizontal padding so every
 /// label sits centered with uniform breathing room and zero cramped abbreviations.
@@ -172,6 +172,7 @@ pub fn pl_tab_layout_for(
     if has_radio {
         tabs.push((ClassicPlTab::Radio, "RADIO"));
     }
+    tabs.push((ClassicPlTab::Dj, "DJ"));
     tabs.push((ClassicPlTab::Search, "SEARCH"));
 
     let text_widths: Vec<i32> = tabs
@@ -303,6 +304,46 @@ pub fn pl_radio_chip_layout(
 }
 
 /// Computes the default 5-tab Playlist navigation layout (without Radio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlSearchBarLayout {
+    field_x0: i32,
+    field_x1: i32,
+    action_chip: Option<(i32, i32, &'static str)>,
+    lyr_x0: i32,
+    lyr_x1: i32,
+    dev_x0: i32,
+    dev_x1: i32,
+}
+
+fn pl_search_bar_layout(
+    inner_x0: i32,
+    inner_x1: i32,
+    is_global_search: bool,
+    has_search_text: bool,
+) -> PlSearchBarLayout {
+    let dev_x1 = inner_x1;
+    let dev_x0 = (dev_x1 - 24).max(inner_x0 + 60);
+    let lyr_x1 = dev_x0 - 1;
+    let lyr_x0 = (lyr_x1 - 24).max(inner_x0 + 36);
+    let action_chip = if is_global_search {
+        Some((lyr_x0 - 20, lyr_x0 - 1, "GO"))
+    } else if has_search_text {
+        Some((lyr_x0 - 14, lyr_x0 - 1, "X"))
+    } else {
+        None
+    };
+    let field_x1 = action_chip.map(|(x0, ..)| x0 - 1).unwrap_or(lyr_x0 - 1);
+    PlSearchBarLayout {
+        field_x0: inner_x0,
+        field_x1,
+        action_chip,
+        lyr_x0,
+        lyr_x1,
+        dev_x0,
+        dev_x1,
+    }
+}
+
 pub fn pl_tab_layout(pl_width: u32) -> Vec<(ClassicPlTab, &'static str, i32, i32)> {
     pl_tab_layout_for(pl_width, false)
 }
@@ -421,6 +462,8 @@ pub struct ClassicRenderState {
     pub pl_search_focused: bool,
     pub pl_status_flash: Option<String>,
     pub now_playing_liked: bool,
+    pub pl_jam_active: bool,
+    pub pl_external_device_active: bool,
 }
 
 impl Default for ClassicRenderState {
@@ -486,6 +529,8 @@ impl Default for ClassicRenderState {
             pl_search_focused: false,
             pl_status_flash: None,
             now_playing_liked: false,
+            pl_jam_active: false,
+            pl_external_device_active: false,
         }
     }
 }
@@ -539,6 +584,8 @@ pub enum ClassicHit {
     PlBreadcrumbPlayAll,
     PlSearchBox,
     PlSearchSubmit,
+    PlQuickLyrics,
+    PlQuickConnect,
     PlAdd,
     PlRem,
     PlSel,
@@ -2008,11 +2055,17 @@ impl WszSkin {
                 draw_playlist_text(&mut pl, &row.duration_text, dur_x, row_y + 2, inner_x1 - 1, col);
             }
 
-            // Bottom Inline Skin-Styled Search/Filter Bar (x=12..inner_x1, py=(pl_h - 50)..(pl_h - 38))
+            // Bottom Inline Skin-Styled Search/Filter Bar + persistent [LYR] and [DEV]/[JAM] pills
+            // (x=12..inner_x1, py=(pl_h - 50)..(pl_h - 38))
             let search_top = (pl_h - 50) as i32;
-            let go_x0 = inner_x1 - 19;
             let is_global_search =
                 st.pl_active_tab == ClassicPlTab::Search && st.pl_breadcrumb.is_none();
+            let bar = pl_search_bar_layout(
+                inner_x0,
+                inner_x1,
+                is_global_search,
+                !st.pl_search_text.is_empty(),
+            );
             let show_flash = !st.pl_search_focused && st.pl_status_flash.is_some();
             let border_col = if st.pl_search_focused || show_flash {
                 current_text
@@ -2029,7 +2082,7 @@ impl WszSkin {
             );
 
             let text_y = search_top + 3;
-            let field_max_x = go_x0 - 2;
+            let field_max_x = bar.field_x1 - 2;
             if let Some(ref flash_msg) = st.pl_status_flash.as_ref().filter(|_| show_flash) {
                 draw_playlist_text_ellipsized(
                     &mut pl,
@@ -2039,72 +2092,119 @@ impl WszSkin {
                     inner_x1 - 3,
                     current_text,
                 );
-            } else if st.pl_search_text.is_empty() && !st.pl_search_focused {
-                let muted = blend_rgba(normal_text, normal_bg, 55, 100);
-                let placeholder = if is_global_search {
-                    "SPOTIFY SEARCH: CLICK OR CTRL+K..."
-                } else {
-                    "FILTER LIST: CLICK OR CTRL+F..."
-                };
-                draw_playlist_text(
-                    &mut pl,
-                    placeholder,
-                    inner_x0 + 3,
-                    text_y,
-                    field_max_x,
-                    muted,
-                );
             } else {
-                let prefix = if is_global_search {
-                    "SEARCH: "
-                } else {
-                    "FILTER: "
-                };
-                draw_playlist_text(&mut pl, prefix, inner_x0 + 3, text_y, field_max_x, current_text);
-                let query_x = inner_x0 + 3 + measure_playlist_text(prefix) + 1;
-                let query_upper = to_playlist_upper(&st.pl_search_text);
-                let cursor_reserve = if st.pl_search_focused { 5 } else { 0 };
-                let max_text_x = field_max_x - cursor_reserve;
-                let avail_w = (max_text_x - query_x).max(0);
-                let visible_q = trailing_visible_slice(&query_upper, avail_w);
-                if !visible_q.is_empty() {
+                if st.pl_search_text.is_empty() && !st.pl_search_focused {
+                    let muted = blend_rgba(normal_text, normal_bg, 55, 100);
+                    let placeholder = if is_global_search {
+                        "SEARCH SPOTIFY..."
+                    } else {
+                        "FILTER... (CTRL+F)"
+                    };
                     draw_playlist_text(
                         &mut pl,
-                        visible_q,
-                        query_x,
+                        placeholder,
+                        inner_x0 + 3,
                         text_y,
-                        max_text_x,
-                        normal_text,
+                        field_max_x,
+                        muted,
                     );
-                }
-                if st.pl_search_focused {
-                    let cursor_x = if visible_q.is_empty() {
-                        query_x
+                } else {
+                    let prefix = if is_global_search {
+                        "SEARCH: "
                     } else {
-                        query_x + measure_playlist_text(visible_q) + 1
+                        "FILTER: "
                     };
-                    if cursor_x + 4 <= go_x0 - 1 {
-                        pl.fill_rect(cursor_x, text_y, 4, 7, current_text);
+                    draw_playlist_text(&mut pl, prefix, inner_x0 + 3, text_y, field_max_x, current_text);
+                    let query_x = inner_x0 + 3 + measure_playlist_text(prefix) + 1;
+                    let query_upper = to_playlist_upper(&st.pl_search_text);
+                    let cursor_reserve = if st.pl_search_focused { 5 } else { 0 };
+                    let max_text_x = field_max_x - cursor_reserve;
+                    let avail_w = (max_text_x - query_x).max(0);
+                    let visible_q = trailing_visible_slice(&query_upper, avail_w);
+                    if !visible_q.is_empty() {
+                        draw_playlist_text(
+                            &mut pl,
+                            visible_q,
+                            query_x,
+                            text_y,
+                            max_text_x,
+                            normal_text,
+                        );
+                    }
+                    if st.pl_search_focused {
+                        let cursor_x = if visible_q.is_empty() {
+                            query_x
+                        } else {
+                            query_x + measure_playlist_text(visible_q) + 1
+                        };
+                        if cursor_x + 4 <= bar.field_x1 - 1 {
+                            pl.fill_rect(cursor_x, text_y, 4, 7, current_text);
+                        }
                     }
                 }
-            }
 
-            // Right-side [GO] / [X] action chip anchored at go_x0..inner_x1
-            let go_active = !st.pl_search_text.is_empty() || st.pl_search_focused;
-            let go_bg = if go_active {
-                selected_bg
-            } else {
-                blend_rgba(normal_bg, normal_text, 18, 100)
-            };
-            let chip_label = if is_global_search || st.pl_search_text.is_empty() {
-                "GO"
-            } else {
-                "X"
-            };
-            pl.fill_rect(go_x0, search_top + 1, 19, 10, go_bg);
-            let go_w = measure_playlist_text(chip_label);
-            let go_tx = go_x0 + (19 - go_w) / 2;
-            draw_playlist_text(&mut pl, chip_label, go_tx, text_y, inner_x1, current_text);
+                let chip_idle_bg = blend_rgba(normal_bg, normal_text, 16, 100);
+                let chip_sep = blend_rgba(normal_bg, normal_text, 30, 100);
+                if let Some((ax0, ax1, chip_label)) = bar.action_chip {
+                    let go_active = !st.pl_search_text.is_empty() || st.pl_search_focused;
+                    let go_bg = if go_active { selected_bg } else { chip_idle_bg };
+                    let aw = (ax1 - ax0).max(1);
+                    pl.fill_rect(ax0, search_top + 1, aw, 10, go_bg);
+                    let tw = measure_playlist_text(chip_label);
+                    draw_playlist_text(
+                        &mut pl,
+                        chip_label,
+                        ax0 + (aw - tw) / 2,
+                        text_y,
+                        ax1,
+                        current_text,
+                    );
+                    pl.fill_rect(ax1, search_top + 1, 1, 10, chip_sep);
+                }
+
+                // Always-visible 1-click [LYR] toggle pill
+                let lyr_w = (bar.lyr_x1 - bar.lyr_x0).max(1);
+                let lyr_pressed = st.pressed == Some(ClassicHit::PlQuickLyrics);
+                let lyr_bg = if st.show_lyrics || lyr_pressed {
+                    selected_bg
+                } else {
+                    chip_idle_bg
+                };
+                let lyr_fg = if st.show_lyrics || lyr_pressed {
+                    current_text
+                } else {
+                    normal_text
+                };
+                pl.fill_rect(bar.lyr_x0, search_top + 1, lyr_w, 10, lyr_bg);
+                let lyr_tw = measure_playlist_text("LYR");
+                draw_playlist_text(
+                    &mut pl,
+                    "LYR",
+                    bar.lyr_x0 + (lyr_w - lyr_tw) / 2,
+                    text_y,
+                    bar.lyr_x1,
+                    lyr_fg,
+                );
+                pl.fill_rect(bar.lyr_x1, search_top + 1, 1, 10, chip_sep);
+
+                // Always-visible 1-click [DEV] / [JAM] Connect & Jam pill
+                let dev_w = (bar.dev_x1 - bar.dev_x0).max(1);
+                let dev_pressed = st.pressed == Some(ClassicHit::PlQuickConnect);
+                let dev_lit = st.pl_jam_active || st.pl_external_device_active || dev_pressed;
+                let dev_label = if st.pl_jam_active { "JAM" } else { "DEV" };
+                let dev_bg = if dev_lit { selected_bg } else { chip_idle_bg };
+                let dev_fg = if dev_lit { current_text } else { normal_text };
+                pl.fill_rect(bar.dev_x0, search_top + 1, dev_w, 10, dev_bg);
+                let dev_tw = measure_playlist_text(dev_label);
+                draw_playlist_text(
+                    &mut pl,
+                    dev_label,
+                    bar.dev_x0 + (dev_w - dev_tw) / 2,
+                    text_y,
+                    bar.dev_x1,
+                    dev_fg,
+                );
+            }
         } else {
             for vis_row in 0..visible_rows {
                 let idx = st.playlist_scroll + vis_row;
@@ -3466,17 +3566,46 @@ impl WszSkin {
                         (x0 as f32, 20.0, (x1 - x0) as f32, 11.0),
                     ));
                 }
-                // Bottom Inline Search Bar (py=(pl_h - 50)..(pl_h - 38))
+                // Bottom Inline Search/Filter Bar + [LYR] and [DEV]/[JAM] pills (py=(pl_h - 50)..(pl_h - 38))
                 let search_top = pl_h_i - 50;
                 if py >= search_top && py < bot_y {
                     let sy = search_top as f32;
-                    let go_x0 = inner_x1 - 19;
-                    if xi >= go_x0 {
-                        return Some((ClassicHit::PlSearchSubmit, (go_x0 as f32, sy, 19.0, 12.0)));
+                    let is_global_search =
+                        st.pl_active_tab == ClassicPlTab::Search && st.pl_breadcrumb.is_none();
+                    let bar = pl_search_bar_layout(
+                        inner_x0,
+                        inner_x1,
+                        is_global_search,
+                        !st.pl_search_text.is_empty(),
+                    );
+                    if xi >= bar.dev_x0 {
+                        return Some((
+                            ClassicHit::PlQuickConnect,
+                            (bar.dev_x0 as f32, sy, (bar.dev_x1 - bar.dev_x0) as f32, 12.0),
+                        ));
+                    }
+                    if xi >= bar.lyr_x0 {
+                        return Some((
+                            ClassicHit::PlQuickLyrics,
+                            (bar.lyr_x0 as f32, sy, (bar.lyr_x1 - bar.lyr_x0) as f32, 12.0),
+                        ));
+                    }
+                    if let Some((ax0, ax1, _)) = bar.action_chip {
+                        if xi >= ax0 {
+                            return Some((
+                                ClassicHit::PlSearchSubmit,
+                                (ax0 as f32, sy, (ax1 - ax0) as f32, 12.0),
+                            ));
+                        }
                     }
                     return Some((
                         ClassicHit::PlSearchBox,
-                        (inner_x0 as f32, sy, (go_x0 - inner_x0) as f32, 12.0),
+                        (
+                            bar.field_x0 as f32,
+                            sy,
+                            (bar.field_x1 - bar.field_x0) as f32,
+                            12.0,
+                        ),
                     ));
                 }
                 // Optional Radio Steering Chips strip (py=31..43)
@@ -3796,10 +3925,55 @@ impl WszSkin {
                 Some((223.0, pl_y + 20.0, 32.0, 11.0))
             }
             ClassicHit::PlSearchBox if st.show_pl && st.pl_nav_enabled => {
-                Some((12.0, pl_y + (pl_h - 50.0), 224.0, 12.0))
+                let inner_x1 = snap_pl_width(st.pl_width) as i32 - 20;
+                let is_global_search =
+                    st.pl_active_tab == ClassicPlTab::Search && st.pl_breadcrumb.is_none();
+                let bar = pl_search_bar_layout(
+                    12,
+                    inner_x1,
+                    is_global_search,
+                    !st.pl_search_text.is_empty(),
+                );
+                Some((
+                    bar.field_x0 as f32,
+                    pl_y + (pl_h - 50.0),
+                    (bar.field_x1 - bar.field_x0) as f32,
+                    12.0,
+                ))
             }
             ClassicHit::PlSearchSubmit if st.show_pl && st.pl_nav_enabled => {
-                Some((236.0, pl_y + (pl_h - 50.0), 19.0, 12.0))
+                let inner_x1 = snap_pl_width(st.pl_width) as i32 - 20;
+                let is_global_search =
+                    st.pl_active_tab == ClassicPlTab::Search && st.pl_breadcrumb.is_none();
+                let bar = pl_search_bar_layout(
+                    12,
+                    inner_x1,
+                    is_global_search,
+                    !st.pl_search_text.is_empty(),
+                );
+                bar.action_chip.map(|(ax0, ax1, _)| {
+                    (ax0 as f32, pl_y + (pl_h - 50.0), (ax1 - ax0) as f32, 12.0)
+                })
+            }
+            ClassicHit::PlQuickLyrics if st.show_pl && st.pl_nav_enabled => {
+                let inner_x1 = snap_pl_width(st.pl_width) as i32 - 20;
+                let bar = pl_search_bar_layout(12, inner_x1, false, false);
+                Some((
+                    bar.lyr_x0 as f32,
+                    pl_y + (pl_h - 50.0),
+                    (bar.lyr_x1 - bar.lyr_x0) as f32,
+                    12.0,
+                ))
+            }
+            ClassicHit::PlQuickConnect if st.show_pl && st.pl_nav_enabled => {
+                let inner_x1 = snap_pl_width(st.pl_width) as i32 - 20;
+                let bar = pl_search_bar_layout(12, inner_x1, false, false);
+                Some((
+                    bar.dev_x0 as f32,
+                    pl_y + (pl_h - 50.0),
+                    (bar.dev_x1 - bar.dev_x0) as f32,
+                    12.0,
+                ))
             }
             ClassicHit::PlAdd if st.show_pl => Some((11.0, pl_bot_y + 8.0, 26.0, 22.0)),
             ClassicHit::PlRem if st.show_pl => Some((40.0, pl_bot_y + 8.0, 26.0, 22.0)),

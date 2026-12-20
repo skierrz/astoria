@@ -17,7 +17,6 @@ const LEGACY_APP_DIR: &str = "audia";
 pub const MIN_SCALE_PERCENT: u16 = 50;
 pub const MAX_SCALE_PERCENT: u16 = 300;
 pub const DEFAULT_SCALE_PERCENT: u16 = 100;
-pub const SCALE_PRESETS: &[u16] = &[75, 100, 125, 150, 175, 200, 250, 300];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

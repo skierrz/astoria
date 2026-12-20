@@ -105,6 +105,8 @@ pub enum EngineAction {
     PlSearchPaste(String),
     PlSearchSubmitted,
     PlSearchClear,
+    PlQuickLyrics,
+    PlQuickConnect,
     PlAdd,
     PlRem,
     PlSel,
@@ -609,6 +611,9 @@ struct PlVisualKey {
     pl_search_text: String,
     pl_search_focused: bool,
     pl_status_flash: Option<String>,
+    show_lyrics: bool,
+    pl_jam_active: bool,
+    pl_external_device_active: bool,
     rows: Vec<PlRowKey>,
 }
 
@@ -2645,12 +2650,30 @@ impl<C: NativeAppController> NativeAppDriver<C> {
 
         let next_hover = hit_res.and_then(|(hit, (rx, ry, rw, rh))| {
             tooltip_label_for(hit, &self.render_state)?;
-            let rect = ScreenRect::new(
-                rx.round() as i32,
-                ry.round() as i32,
-                rw.round().max(1.0) as i32,
-                rh.round().max(1.0) as i32,
-            );
+            // Only show the SEEK tooltip when actually hovering over the visible seek thumb
+            // (never over empty seek track or adjacent skin dials).
+            let rect = if matches!(hit, ClassicHit::Seek(_)) && !self.render_state.shade_mode {
+                if self.render_state.play_state == ClassicPlayState::Stopped
+                    || self.render_state.duration_secs == 0
+                {
+                    return None;
+                }
+                let frac = (self.render_state.elapsed_secs as f32
+                    / self.render_state.duration_secs as f32)
+                    .clamp(0.0, 1.0);
+                let thumb_x = 16.0 + (frac * 219.0).round();
+                if lx < thumb_x || lx >= thumb_x + 29.0 {
+                    return None;
+                }
+                ScreenRect::new(thumb_x as i32, 72, 29, 10)
+            } else {
+                ScreenRect::new(
+                    rx.round() as i32,
+                    ry.round() as i32,
+                    rw.round().max(1.0) as i32,
+                    rh.round().max(1.0) as i32,
+                )
+            };
             Some((hit, rect))
         });
 
@@ -2930,6 +2953,8 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     EngineAction::PlSearchClear
                 }
             }
+            ClassicHit::PlQuickLyrics => EngineAction::PlQuickLyrics,
+            ClassicHit::PlQuickConnect => EngineAction::PlQuickConnect,
             ClassicHit::PlAdd => EngineAction::PlAdd,
             ClassicHit::PlRem => EngineAction::PlRem,
             ClassicHit::PlSel => EngineAction::PlSel,
@@ -4350,6 +4375,9 @@ fn pl_visual_key_matches(
         && k.pl_search_text == s.pl_search_text
         && k.pl_search_focused == s.pl_search_focused
         && k.pl_status_flash == s.pl_status_flash
+        && k.show_lyrics == dock.lyrics.visible
+        && k.pl_jam_active == s.pl_jam_active
+        && k.pl_external_device_active == s.pl_external_device_active
         && k.rows.len() == s.playlist_rows.len()
         && k.rows
             .iter()
@@ -4459,6 +4487,9 @@ fn pl_visual_key(s: &ClassicRenderState) -> PlVisualKey {
         pl_search_text: s.pl_search_text.clone(),
         pl_search_focused: s.pl_search_focused,
         pl_status_flash: s.pl_status_flash.clone(),
+        show_lyrics: s.show_lyrics,
+        pl_jam_active: s.pl_jam_active,
+        pl_external_device_active: s.pl_external_device_active,
         rows: s.playlist_rows.iter().map(PlRowKey::from).collect(),
     }
 }
@@ -4539,7 +4570,7 @@ fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<String>
         ClassicHit::Pause => Some("PAUSE (SPACE)"),
         ClassicHit::Stop => Some("STOP"),
         ClassicHit::Next => Some("NEXT"),
-        ClassicHit::Eject => Some("OPEN / PLAY MENU"),
+        ClassicHit::Eject => Some("OPEN AUDIO FILES (L)"),
         ClassicHit::Shuffle => Some(match st.shuffle {
             ClassicShuffleMode::Off => "SHUFFLE: OFF",
             ClassicShuffleMode::On => "SHUFFLE: ON",
@@ -4598,9 +4629,26 @@ fn tooltip_label_for(hit: ClassicHit, st: &ClassicRenderState) -> Option<String>
         } else {
             "REMOVE / CLEAR MENU"
         }),
-        ClassicHit::PlSel => Some("EXPLORE / RADIO / DJ"),
-        ClassicHit::PlMisc => Some("LYRICS / DEVICES / SHARE"),
-        ClassicHit::PlListOpts => Some("OPTIONS / PREFERENCES"),
+        ClassicHit::PlSel => Some("EXPLORE (RADIO / ARTIST / ALBUM)"),
+        ClassicHit::PlMisc => Some("CONNECT / LYRICS / SHARE"),
+        ClassicHit::PlListOpts => Some("PLAYLIST & APP OPTIONS"),
+        ClassicHit::PlQuickLyrics => Some(if st.show_lyrics {
+            "HIDE LYRICS (ALT+L)"
+        } else {
+            "SYNCED LYRICS (ALT+L)"
+        }),
+        ClassicHit::PlQuickConnect => Some(if st.pl_jam_active {
+            "SPOTIFY JAM ACTIVE (CTRL+SHIFT+D)"
+        } else {
+            "CONNECT & JAM (CTRL+SHIFT+D)"
+        }),
+        ClassicHit::PlSearchSubmit => Some(
+            if st.pl_active_tab == ClassicPlTab::Search && st.pl_breadcrumb.is_none() {
+                "SEARCH SPOTIFY"
+            } else {
+                "CLEAR FILTER"
+            },
+        ),
         ClassicHit::PlRadioChipScroll(-1) => Some("PREV RADIO FILTERS"),
         ClassicHit::PlRadioChipScroll(1) => Some("MORE RADIO FILTERS"),
         ClassicHit::ResizeGrip => Some("DRAG TO SCALE"),

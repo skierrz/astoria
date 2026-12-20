@@ -53,7 +53,7 @@ use astoria_wsz::{
 
 use menus::{
     build_options_window_spec, build_popup_spec, effective_device_volume,
-    is_external_connect_device, jam_member_display, ActivePopup, MainSubmenu, MenuBuildContext,
+    is_external_connect_device, jam_member_display, ActivePopup, MenuBuildContext,
     OptionsSkinSubtab, OptionsTab, OptionsWindowState, UpdateUiState,
 };
 use settings::{
@@ -2401,6 +2401,12 @@ impl AstoriaController {
         rs.pl_search_focused = self.search_focused;
         rs.pl_status_flash = active_flash;
         rs.now_playing_liked = now_playing_liked;
+        rs.pl_jam_active = self.sp_snap.jam.is_some();
+        rs.pl_external_device_active = self
+            .sp_snap
+            .devices
+            .iter()
+            .any(is_external_connect_device);
         rs.lyrics_title = lyrics_title;
         rs.lyrics_lines = lyrics_lines;
         rs.lyrics_active_line = lyrics_active;
@@ -2439,7 +2445,6 @@ impl AstoriaController {
                     vis_mode: self.vis_mode,
                     active_tab: self.active_tab,
                     eq_preset_idx: self.eq_preset_idx,
-                    eq_preset_name: EQ_PRESETS[self.eq_preset_idx].0,
                     is_playing,
                     has_local_tracks: !self.local_tracks.is_empty(),
                     has_now_playing_spotify: self.sp_snap.now_playing.is_some(),
@@ -2449,6 +2454,8 @@ impl AstoriaController {
                     has_radio: self.has_radio_tab(),
                     drill_playlist_editable,
                     options_tab: self.options_state.tab,
+                    jam_link_input: &self.options_state.jam_link_input,
+                    jam_link_focused: self.options_state.jam_link_focused,
                     update_state: &self.update_state,
                     output_devices: &self.output_devices,
                     default_output_device: self.default_output_device.as_deref(),
@@ -2590,41 +2597,10 @@ impl AstoriaController {
             _ => {}
         }
 
-        // Submenu navigation inside Main Winamp context menu
+        // Root Main Winamp menu shortcut (from LIST OPTS) and app-level actions
         match id {
             "sub:root" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Root));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:play" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Play));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:windows" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Windows));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:spotify" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Spotify));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:skins" => {
-                self.cached_skins = discover_cached_skins();
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Skins { scroll: 0 }));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:scale" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Scale));
-                ctx.request_popup_repaint();
-                return false;
-            }
-            "sub:options" => {
-                self.active_popup = Some(ActivePopup::MainMenu(MainSubmenu::Options));
+                self.active_popup = Some(ActivePopup::MainMenu);
                 ctx.request_popup_repaint();
                 return false;
             }
@@ -3150,12 +3126,14 @@ impl AstoriaController {
             if !raw.is_empty() {
                 if parse_jam_invite_token(&raw).is_some() || is_short_jam_url(&raw) {
                     self.options_state.jam_link_input.clear();
+                    self.options_state.jam_link_focused = false;
                     self.spotify.join_jam_url(raw);
                     self.flash("JOINING SPOTIFY JAM...");
                 } else {
                     self.flash("INVALID SPOTIFY JAM LINK OR CODE");
                 }
             }
+            ctx.request_popup_repaint();
             ctx.request_options_repaint();
             return false;
         }
@@ -3873,12 +3851,12 @@ impl NativeAppController for AstoriaController {
             EngineAction::Stop => self.cmd_stop(),
             EngineAction::Next => self.cmd_next(),
             EngineAction::Eject => {
-                let pos = ctx.last_click_screen_pos();
-                self.open_popup(
-                    ActivePopup::MainMenu(MainSubmenu::Play),
-                    Some(Self::anchor_point(pos)),
-                    ctx,
-                );
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Audio Files", AUDIO_PICKER_EXTS)
+                    .pick_files()
+                {
+                    self.add_local_paths(files, true);
+                }
             }
             EngineAction::ToggleShuffle => self.cmd_cycle_shuffle(),
             EngineAction::ToggleRepeat => self.cmd_cycle_repeat(),
@@ -3933,11 +3911,7 @@ impl NativeAppController for AstoriaController {
             EngineAction::ClutterDoubleSize => {}
             EngineAction::MainMenu => {
                 let pos = ctx.last_click_screen_pos();
-                self.open_popup(
-                    ActivePopup::MainMenu(MainSubmenu::Root),
-                    Some(Self::anchor_point(pos)),
-                    ctx,
-                );
+                self.open_popup(ActivePopup::MainMenu, Some(Self::anchor_point(pos)), ctx);
             }
             EngineAction::WindowRightClick {
                 window,
@@ -3949,13 +3923,13 @@ impl NativeAppController for AstoriaController {
                     DockWindowId::Main => match hit {
                         Some(ClassicHit::ToggleVis) => ActivePopup::VisMenu,
                         Some(ClassicHit::ToggleTimeMode) => ActivePopup::ClockMenu,
+                        Some(ClassicHit::Eject) => ActivePopup::PlaySourceMenu,
                         Some(
                             ClassicHit::Prev
                             | ClassicHit::Play
                             | ClassicHit::Pause
                             | ClassicHit::Stop
                             | ClassicHit::Next
-                            | ClassicHit::Eject
                             | ClassicHit::Shuffle
                             | ClassicHit::Repeat,
                         ) => ActivePopup::TransportMenu,
@@ -3970,7 +3944,7 @@ impl NativeAppController for AstoriaController {
                             if in_marquee {
                                 ActivePopup::NowPlayingMenu
                             } else {
-                                ActivePopup::MainMenu(MainSubmenu::Root)
+                                ActivePopup::MainMenu
                             }
                         }
                     },
@@ -4275,6 +4249,26 @@ impl NativeAppController for AstoriaController {
                 self.playlist_selected = None;
                 self.search_focused = false;
             }
+            EngineAction::PlQuickLyrics => {
+                let next = !ctx.dock_layout().lyrics.visible;
+                ctx.set_lyrics_visible(next);
+                if next {
+                    if let Some(uri) = self.sp_snap.now_playing.as_ref().map(|n| n.uri.clone()) {
+                        self.last_lyrics_track_uri = uri.clone();
+                        self.spotify.load_lyrics(uri);
+                    }
+                }
+                ctx.request_options_repaint();
+            }
+            EngineAction::PlQuickConnect => {
+                let pos = ctx.last_click_screen_pos();
+                self.spotify.load_devices();
+                self.open_popup(
+                    ActivePopup::DevicesMenu,
+                    Some(Self::anchor_point(pos)),
+                    ctx,
+                );
+            }
             EngineAction::PlAdd => {
                 // Spotify Desktop `(+)` ergonomics:
                 // - If Spotify now-playing is NOT liked: 1-click immediately Likes it.
@@ -4378,6 +4372,9 @@ impl NativeAppController for AstoriaController {
                     self.options_state.soloist_key_focused = false;
                     self.options_state.jam_link_focused = false;
                 }
+                if id == "jam_link" {
+                    ctx.request_popup_repaint();
+                }
                 ctx.request_options_repaint();
             }
             EngineAction::DialogInputChar { id, ch } => {
@@ -4385,6 +4382,7 @@ impl NativeAppController for AstoriaController {
                     self.options_state.soloist_key_input.push(ch);
                 } else if id == "jam_link" && self.options_state.jam_link_input.len() < 256 {
                     self.options_state.jam_link_input.push(ch);
+                    ctx.request_popup_repaint();
                 } else if id == "museum_query" && self.options_state.museum_query.len() < 80 {
                     self.options_state.museum_query.push(ch);
                 }
@@ -4395,6 +4393,7 @@ impl NativeAppController for AstoriaController {
                     self.options_state.soloist_key_input.pop();
                 } else if id == "jam_link" {
                     self.options_state.jam_link_input.pop();
+                    ctx.request_popup_repaint();
                 } else if id == "museum_query" {
                     self.options_state.museum_query.pop();
                 }
@@ -4413,6 +4412,7 @@ impl NativeAppController for AstoriaController {
                             self.options_state.jam_link_input.push(ch);
                         }
                     }
+                    ctx.request_popup_repaint();
                 } else if id == "museum_query" {
                     for ch in text.chars() {
                         if !ch.is_control() && self.options_state.museum_query.len() < 80 {
@@ -4428,24 +4428,19 @@ impl NativeAppController for AstoriaController {
                 }
             }
             EngineAction::DialogScroll { id, delta } => {
-                if id.as_deref() == Some("opt_audio_scroll") {
+                if id.as_deref() == Some("opt_display_scroll") {
+                    self.options_state.display_scroll =
+                        ((self.options_state.display_scroll as i32) + delta).clamp(0, 18) as usize;
+                    ctx.request_options_repaint();
+                } else if id.as_deref() == Some("opt_audio_scroll") {
                     let max_sc = 18usize.saturating_add(self.output_devices.len());
                     self.options_state.audio_scroll =
                         ((self.options_state.audio_scroll as i32) + delta)
                             .clamp(0, max_sc as i32) as usize;
                     ctx.request_options_repaint();
                 } else if id.as_deref() == Some("opt_spotify_scroll") {
-                    let jam_rows = self
-                        .sp_snap
-                        .jam
-                        .as_ref()
-                        .map_or(2, |j| j.members.len() + 3);
-                    let max_sc = 18usize
-                        .saturating_add(self.sp_snap.devices.len())
-                        .saturating_add(jam_rows);
                     self.options_state.spotify_scroll =
-                        ((self.options_state.spotify_scroll as i32) + delta)
-                            .clamp(0, max_sc as i32) as usize;
+                        ((self.options_state.spotify_scroll as i32) + delta).clamp(0, 18) as usize;
                     ctx.request_options_repaint();
                 } else if id.as_deref() == Some("opt_skins_list") {
                     let max_sc = (self.cached_skins.len() + 1).saturating_sub(4);
@@ -4460,21 +4455,15 @@ impl NativeAppController for AstoriaController {
                             .clamp(0, max_sc as i32) as usize;
                     ctx.request_options_repaint();
                 } else {
-                    match self.active_popup.as_mut() {
-                        Some(ActivePopup::MainMenu(MainSubmenu::Skins { scroll })) => {
-                            let max_sc = self.cached_skins.len().saturating_sub(8);
-                            *scroll = ((*scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
-                        }
-                        Some(ActivePopup::TrackMenu {
-                            adding_to_playlist: true,
-                            pl_scroll,
-                            ..
-                        }) => {
-                            let max_sc = self.sp_snap.playlists.len().saturating_sub(8);
-                            *pl_scroll =
-                                ((*pl_scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
-                        }
-                        _ => {}
+                    if let Some(ActivePopup::TrackMenu {
+                        adding_to_playlist: true,
+                        pl_scroll,
+                        ..
+                    }) = self.active_popup.as_mut()
+                    {
+                        let max_sc = self.sp_snap.playlists.len().saturating_sub(8);
+                        *pl_scroll =
+                            ((*pl_scroll as i32) + delta).clamp(0, max_sc as i32) as usize;
                     }
                     ctx.request_popup_repaint();
                 }
@@ -5234,7 +5223,6 @@ mod tests {
             vis_mode: ClassicVisMode::Spectrum,
             active_tab: ClassicPlTab::Queue,
             eq_preset_idx: 0,
-            eq_preset_name: "FLAT",
             is_playing: false,
             has_local_tracks: false,
             has_now_playing_spotify: false,
@@ -5243,6 +5231,8 @@ mod tests {
             has_radio: false,
             drill_playlist_editable: false,
             options_tab: OptionsTab::Display,
+            jam_link_input: "",
+            jam_link_focused: false,
             update_state,
             output_devices: &[],
             default_output_device: None,
@@ -5282,24 +5272,100 @@ mod tests {
         let update_state = UpdateUiState::Idle;
         let mctx = test_menu_ctx(&settings, &dock, &spotify, &update_state);
 
-        let root = build_popup_spec(&ActivePopup::MainMenu(MainSubmenu::Root), &mctx);
-        assert!(root.borderless_menu);
-        assert!(root.transient);
+        let root = build_popup_spec(&ActivePopup::MainMenu, &mctx);
+        assert!(root.borderless_menu && root.transient);
+        assert_eq!(root.width, menus::MENU_W_STD);
+        // Flat MainMenu: zero nested submenu arrows and hover-only selection purity.
+        for it in &root.items {
+            if let astoria_engine::DialogItem::MenuRow { active, right_label, .. } = it {
+                assert!(!active, "transient context menu rows must use hover-only highlight");
+                assert!(!right_label.ends_with('>'), "MainMenu must stay flat without submenus");
+            }
+        }
+
+        let play_src = build_popup_spec(&ActivePopup::PlaySourceMenu, &mctx);
+        assert_eq!(play_src.width, menus::MENU_W_STD);
 
         let vis = build_popup_spec(&ActivePopup::VisMenu, &mctx);
-        assert!(vis.borderless_menu && vis.transient);
+        assert!(vis.borderless_menu && vis.transient && vis.width == menus::MENU_W_STD);
 
         let eq = build_popup_spec(&ActivePopup::EqMenu { presets_only: false }, &mctx);
-        assert!(eq.borderless_menu && eq.transient);
+        assert!(eq.borderless_menu && eq.transient && eq.width == menus::MENU_W_STD);
 
         let pl_empty = build_popup_spec(&ActivePopup::PlEmptyMenu, &mctx);
-        assert!(pl_empty.borderless_menu && pl_empty.transient);
+        assert!(pl_empty.borderless_menu && pl_empty.transient && pl_empty.width == menus::MENU_W_STD);
 
         let lyr = build_popup_spec(&ActivePopup::LyricsMenu, &mctx);
-        assert!(lyr.borderless_menu && lyr.transient);
+        assert!(lyr.borderless_menu && lyr.transient && lyr.width == menus::MENU_W_STD);
 
         let devices_menu = build_popup_spec(&ActivePopup::DevicesMenu, &mctx);
-        assert!(devices_menu.borderless_menu && devices_menu.transient);
+        assert!(devices_menu.borderless_menu && devices_menu.transient && devices_menu.width == menus::MENU_W_PANEL);
+
+        // Verify Spotify Human-Memory Track Ladder matches identically across TrackMenu & NowPlayingMenu
+        // with zero fake shortcut labels (no L on Like, no R on Radio, no Q on Queue).
+        let mut sp_trk = SpotifySnapshot::default();
+        sp_trk.now_playing = Some(astoria_spotify::SpotifyNowPlaying {
+            uri: "spotify:track:abc".to_string(),
+            title: "Sunrise".to_string(),
+            artist: "Higgo".to_string(),
+            album: "Horizon".to_string(),
+            duration_secs: 176.0,
+            cover_url: None,
+        });
+        let mut trk_ctx = test_menu_ctx(&settings, &dock, &sp_trk, &update_state);
+        trk_ctx.has_now_playing_spotify = true;
+        let np_menu = build_popup_spec(&ActivePopup::NowPlayingMenu, &trk_ctx);
+        let row_track = Track {
+            id: "spotify:track:abc".to_string(),
+            provider: ProviderId::Spotify,
+            title: "Sunrise".to_string(),
+            artist: "Higgo".to_string(),
+            album: "Horizon".to_string(),
+            duration_secs: Some(176),
+            source: TrackSource::RemoteUri {
+                provider: ProviderId::Spotify,
+                uri: "spotify:track:abc".to_string(),
+            },
+        };
+        let trk_menu = build_popup_spec(
+            &ActivePopup::TrackMenu {
+                track: row_track,
+                playlist_id: None,
+                adding_to_playlist: false,
+                pl_scroll: 0,
+                from_plus_button: false,
+            },
+            &trk_ctx,
+        );
+        assert_eq!(np_menu.width, menus::MENU_W_STD);
+        assert_eq!(trk_menu.width, menus::MENU_W_STD);
+        let extract_labels = |spec: &astoria_engine::DialogSpec| -> Vec<String> {
+            spec.items
+                .iter()
+                .filter_map(|it| match it {
+                    astoria_engine::DialogItem::MenuRow { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let np_labels = extract_labels(&np_menu);
+        let trk_labels = extract_labels(&trk_menu);
+        assert_eq!(np_labels, trk_labels, "NowPlayingMenu and TrackMenu must follow identical Spotify ladder");
+        for it in &trk_menu.items {
+            if let astoria_engine::DialogItem::MenuRow { id, right_label, active, .. } = it {
+                assert!(!active);
+                if id == "trk:toggle_like" || id == "trk:song_radio" || id == "trk:add_queue" {
+                    assert!(right_label.is_empty(), "must not display fake hotkey {right_label:?} on {id}");
+                }
+            }
+        }
+
+        // DISPLAY tab wraps content inside opt_display_scroll so nothing clips at 275x174.
+        let disp_spec = build_options_window_spec(&OptionsWindowState::default(), &mctx);
+        assert!(disp_spec.items.iter().any(|it| matches!(
+            it,
+            astoria_engine::DialogItem::ScrollRegion { id, .. } if id == "opt_display_scroll"
+        )));
 
         let mut sp_radio = SpotifySnapshot::default();
         sp_radio.radio_has_reset = true;
@@ -5469,22 +5535,22 @@ mod tests {
             sample_device("jam-1", "Party Box", "Speaker", false, Some(75), None, true),
         ];
 
-        // 1. Entry points expose Connect & Jam...
+        // 1. Entry points expose Connect & Jam... cleanly from flat MainMenu and MIS
         let mctx = test_menu_ctx(&settings, &dock, &sp, &update_state);
-        let sp_menu = build_popup_spec(&ActivePopup::MainMenu(MainSubmenu::Spotify), &mctx);
-        assert!(sp_menu.items.iter().any(|it| matches!(
+        let main_menu = build_popup_spec(&ActivePopup::MainMenu, &mctx);
+        assert!(main_menu.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "sp:tab_devices" && label == "Connect & Jam..."
+            astoria_engine::DialogItem::MenuRow { id, label, right_label, .. }
+                if id == "sp:tab_devices" && label == "Connect & Jam..." && right_label == "Ctrl+Shift+D"
         )));
         let misc_menu = build_popup_spec(&ActivePopup::PlMiscMenu, &mctx);
         assert!(misc_menu.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "sp:tab_devices" && label == "Connect & Jam..."
+            astoria_engine::DialogItem::MenuRow { id, label, right_label, .. }
+                if id == "sp:tab_devices" && label == "Connect & Jam..." && right_label == "Ctrl+Shift+D"
         )));
 
-        // 2. Connect & Jam popup when NOT in a Jam + external active device
+        // 2. Connect & Jam popup when NOT in a Jam + external active device + inline Jam TextInput
         let dev_popup = build_popup_spec(&ActivePopup::DevicesMenu, &mctx);
         assert!(dev_popup.items.iter().any(|it| matches!(
             it,
@@ -5499,13 +5565,18 @@ mod tests {
         )));
         assert!(dev_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "jam:start" && label == "Start a Jam"
+            astoria_engine::DialogItem::ButtonRow(btns)
+                if btns.iter().any(|b| b.id == "jam:start")
+                    && btns.iter().any(|b| b.id == "jam:join_clipboard")
         )));
         assert!(dev_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "jam:join_clipboard" && label == "Join Jam from Clipboard"
+            astoria_engine::DialogItem::TextInput {
+                id,
+                submit_id,
+                submit_label,
+                ..
+            } if id == "jam_link" && submit_id == "jam:join_input" && submit_label == "JOIN"
         )));
         assert!(dev_popup.items.iter().any(|it| matches!(
             it,
@@ -5553,28 +5624,23 @@ mod tests {
         )));
         assert!(host_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, .. } if id == "jam:copy_link"
+            astoria_engine::DialogItem::ButtonRow(btns)
+                if btns.iter().any(|b| b.id == "jam:copy_link")
+                    && btns.iter().any(|b| b.id == "jam:toggle_guest_ctrl")
+                    && btns.iter().any(|b| b.id == "jam:end")
         )));
         assert!(host_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "jam:toggle_guest_ctrl" && label == "Allow Guests to Control: ON"
-        )));
-        assert!(host_popup.items.iter().any(|it| matches!(
-            it,
-            astoria_engine::DialogItem::MenuRow { id, label, .. }
-                if id == "jam:kick:guest-1" && label == "Kick Alex"
-        )));
-        assert!(host_popup.items.iter().any(|it| matches!(
-            it,
-            astoria_engine::DialogItem::MenuRow { id, .. } if id == "jam:end"
+            astoria_engine::DialogItem::MenuRow { id, right_actions, .. }
+                if id == "jam:kick:guest-1"
+                    && right_actions.iter().any(|(aid, lbl, _)| aid == "jam:kick:guest-1" && lbl == "KICK")
         )));
         assert!(!host_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, .. } if id == "jam:leave"
+            astoria_engine::DialogItem::ButtonRow(btns) if btns.iter().any(|b| b.id == "jam:leave")
         )));
 
-        // 4. Options -> SPOTIFY drawer includes Connect, Jam controls, listener kick, and inline TextInput
+        // 4. Options -> SPOTIFY promotes Soloist Lossless setup directly under Account (no Connect/Jam wall)
         let mut opt_state = OptionsWindowState::default();
         opt_state.tab = OptionsTab::Spotify;
         let sp_opt_spec = build_options_window_spec(&opt_state, &host_ctx);
@@ -5582,16 +5648,12 @@ mod tests {
         collect_items_flat(&sp_opt_spec.items, &mut flat);
         assert!(flat.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::TextInput {
-                id,
-                submit_id,
-                submit_label,
-                ..
-            } if id == "jam_link" && submit_id == "jam:join_input" && submit_label == "JOIN JAM"
+            astoria_engine::DialogItem::Header { text, .. } if text == "SOLOIST LOSSLESS ENGINE"
         )));
         assert!(flat.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, .. } if id == "jam:kick:guest-1"
+            astoria_engine::DialogItem::TextInput { id, submit_id, .. }
+                if id == "soloist_key" && submit_id == "solo:save_key"
         )));
 
         // 5. Connect & Jam popup when IN a Jam as Guest (no Host-only controls)
@@ -5607,12 +5669,18 @@ mod tests {
         )));
         assert!(guest_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, .. } if id == "jam:leave"
+            astoria_engine::DialogItem::ButtonRow(btns)
+                if btns.iter().any(|b| b.id == "jam:copy_link")
+                    && btns.iter().any(|b| b.id == "jam:leave")
         )));
         assert!(!guest_popup.items.iter().any(|it| matches!(
             it,
-            astoria_engine::DialogItem::MenuRow { id, .. }
-                if id == "jam:end" || id == "jam:toggle_guest_ctrl" || id.starts_with("jam:kick:")
+            astoria_engine::DialogItem::MenuRow { id, .. } if id.starts_with("jam:kick:")
+        )));
+        assert!(!guest_popup.items.iter().any(|it| matches!(
+            it,
+            astoria_engine::DialogItem::ButtonRow(btns)
+                if btns.iter().any(|b| b.id == "jam:end" || b.id == "jam:toggle_guest_ctrl")
         )));
 
         // 6. Options -> AUDIO local output picker + candid Soloist default-output note
