@@ -1297,58 +1297,33 @@ pub fn active_lyric_line_index(
     active
 }
 
-/// Persists a Liked Songs add/remove mutation using official Spotify Web API (`/v1/me/tracks`)
-/// with native `spclient` `/collection/v2/write` fallback (`application/protobuf` and `application/x-protobuf`).
+/// Official vendor protobuf media type required by Spotify `POST /collection/v2/write`.
+pub const COLLECTION_V2_PROTO_MIME: &str = "application/vnd.collection-v2.spotify.proto";
+
+/// Formats a 64-bit update nonce as the exact 16-char lowercase hex `client_update_id` (`%016llx`)
+/// used by Spotify's native collection v2 writer.
+pub fn format_collection_update_id(seed: u64) -> String {
+    format!("{seed:016x}")
+}
+
+/// Persists a Liked Songs add/remove mutation using Spotify's native `spclient`
+/// `POST /collection/v2/write` (`application/vnd.collection-v2.spotify.proto`), falling back to
+/// official Web API `PUT/DELETE /v1/me/library` (and legacy `/v1/me/tracks`) if needed.
 async fn persist_liked_track(
     session: &Session,
     track_uri: &str,
     is_removed: bool,
 ) -> Result<(), String> {
     let mut last_err = String::new();
-    if let Some(track_id) = extract_spotify_track_id(track_uri) {
-        if let Ok(token) = session.login5().auth_token().await {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .pool_max_idle_per_host(0)
-                .build()
-                .map_err(|e| format!("http client: {e}"))?;
-            let method = if is_removed {
-                Method::DELETE
-            } else {
-                Method::PUT
-            };
-            let body = serde_json::json!({ "ids": [track_id] }).to_string();
-            let resp = client
-                .request(method, "https://api.spotify.com/v1/me/tracks")
-                .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
-                .header(CONTENT_TYPE, "application/json")
-                .header(ACCEPT, "application/json")
-                .body(body)
-                .send()
-                .await;
-            match resp {
-                Ok(r) if r.status().is_success() => return Ok(()),
-                Ok(r) => {
-                    let st = r.status();
-                    let msg = r.text().await.unwrap_or_default();
-                    last_err = format!(
-                        "Web API HTTP {}: {}",
-                        st.as_u16(),
-                        msg.chars().take(120).collect::<String>()
-                    );
-                }
-                Err(e) => {
-                    last_err = format!("Web API error: {e}");
-                }
-            }
-        }
-    }
 
+    // 1. Primary path: native spclient POST /collection/v2/write with exact vendor media type
+    //    and 16-hex client_update_id (matches official Spotify native client, zero extra TLS setup).
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let added_at_secs = now.as_secs().min(i32::MAX as u64) as i32;
-    let update_id = format!("astoria-{}", now.as_millis());
+    let update_seed = (now.as_nanos() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+    let update_id = format_collection_update_id(update_seed);
     let username = session.username();
     let body = encode_collection_write_request(
         &username,
@@ -1358,7 +1333,11 @@ async fn persist_liked_track(
         is_removed,
         &update_id,
     );
-    for ct in ["application/protobuf", "application/x-protobuf"] {
+    for ct in [
+        COLLECTION_V2_PROTO_MIME,
+        "application/protobuf",
+        "application/x-protobuf",
+    ] {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
         headers.insert(ACCEPT, HeaderValue::from_static(ct));
@@ -1373,6 +1352,65 @@ async fn persist_liked_track(
             }
         }
     }
+
+    // 2. Fallback: official Web API unified library endpoint (`PUT/DELETE /v1/me/library`)
+    //    and legacy `/v1/me/tracks`.
+    if let Some(track_id) = extract_spotify_track_id(track_uri) {
+        if let Ok(token) = session.login5().auth_token().await {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(0)
+                .build()
+                .map_err(|e| format!("http client: {e}"))?;
+            let method = if is_removed {
+                Method::DELETE
+            } else {
+                Method::PUT
+            };
+
+            let lib_body = serde_json::json!({ "uris": [track_uri] }).to_string();
+            let lib_url = format!(
+                "https://api.spotify.com/v1/me/library?uris={}",
+                encode_query_component(track_uri)
+            );
+            if let Ok(r) = client
+                .request(method.clone(), &lib_url)
+                .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
+                .body(lib_body)
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    return Ok(());
+                }
+                let st = r.status();
+                let msg = r.text().await.unwrap_or_default();
+                last_err = format!(
+                    "Web API /me/library HTTP {}: {}",
+                    st.as_u16(),
+                    msg.chars().take(120).collect::<String>()
+                );
+            }
+
+            let legacy_body = serde_json::json!({ "ids": [track_id] }).to_string();
+            if let Ok(r) = client
+                .request(method, "https://api.spotify.com/v1/me/tracks")
+                .header(AUTHORIZATION, format!("Bearer {}", token.access_token))
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
+                .body(legacy_body)
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     Err(if last_err.is_empty() {
         "failed to update Liked Songs".to_string()
     } else {

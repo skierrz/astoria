@@ -22,7 +22,8 @@ use astoria_spotify::{
     apply_context_uri_update, apply_shuffle_mode_to_snapshot, build_playlist_add_changes,
     build_playlist_remove_changes, connect_from_device_candidates, encode_collection_write_request,
     encode_query_component, extract_radio_track_uris, extract_spotify_uris,
-    format_shareable_jam_url, is_short_jam_url, normalize_playlist_id, parse_connect_cluster_json,
+    format_collection_update_id, format_shareable_jam_url, is_short_jam_url, normalize_playlist_id,
+    parse_connect_cluster_json, COLLECTION_V2_PROTO_MIME,
     parse_connect_cluster_with_signals, parse_devices_json, parse_jam_invite_token,
     parse_jam_session_json, parse_playlists_json, parse_retry_after_secs, parse_search_tracks_json,
     parse_track_wrapper_page_json, quality_to_bitrate_kbps, resolve_jam_redirect_url,
@@ -1083,6 +1084,13 @@ fn spclient_liked_collection_write_and_playlist_changes_builders() {
     );
     // Field 3 (is_removed = true -> tag 0x18, val 0x01) must appear inside the embedded item
     assert!(rem_bytes.windows(2).any(|w| w == [0x18, 0x01]));
+    assert_eq!(
+        COLLECTION_V2_PROTO_MIME,
+        "application/vnd.collection-v2.spotify.proto"
+    );
+    let hex_id = format_collection_update_id(0x0123_4567_89ab_cdef);
+    assert_eq!(hex_id, "0123456789abcdef");
+    assert_eq!(format_collection_update_id(42).len(), 16);
 
     // 2. Playlist ID normalization and validation
     assert_eq!(
