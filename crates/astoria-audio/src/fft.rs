@@ -24,15 +24,15 @@ pub const MIN_FREQ_HZ: f32 = 32.0;
 pub const MAX_FREQ_HZ: f32 = 16000.0;
 
 const TILT_REF_HZ: f32 = 250.0;
-const TILT_DB_PER_OCTAVE: f32 = 2.2;
+const TILT_DB_PER_OCTAVE: f32 = 1.2;
 const DB_FLOOR: f32 = -44.0;
-const DB_CEIL: f32 = -4.0;
-const DYNAMIC_GAMMA: f32 = 1.15;
-const PEAK_ENERGY_WEIGHT: f32 = 0.65;
-const RMS_ENERGY_WEIGHT: f32 = 0.35;
+const DB_CEIL: f32 = -5.0;
+const DYNAMIC_GAMMA: f32 = 1.05;
+const PEAK_ENERGY_WEIGHT: f32 = 0.45;
+const BAND_ENERGY_WEIGHT: f32 = 0.55;
 
-const BAR_ATTACK: f32 = 0.82;
-const BAR_FALLOFF: f32 = 0.74;
+const BAR_ATTACK: f32 = 0.85;
+const BAR_FALLOFF: f32 = 0.76;
 const PEAK_HOLD_FRAMES: u8 = 4;
 const PEAK_GRAVITY: f32 = 0.0055;
 const PEAK_MAX_VEL: f32 = 0.12;
@@ -183,11 +183,12 @@ impl SpectrumAnalyzer {
                 }
                 sum_sq += mag * mag;
             }
-            let count = (bin1 - bin0).max(1) as f32;
-            let rms_mag = (sum_sq / count).sqrt();
-            let energy = max_mag * PEAK_ENERGY_WEIGHT + rms_mag * RMS_ENERGY_WEIGHT;
+            // True Parseval band energy (`sum_sq.sqrt()`) avoids crushing wider mid/high
+            // logarithmic bands, blended with peak bin magnitude for sharp tonal peaks.
+            let band_rms = sum_sq.sqrt();
+            let energy = max_mag * PEAK_ENERGY_WEIGHT + band_rms * BAND_ENERGY_WEIGHT;
 
-            // Winamp perceptual high-frequency tilt (+2.2 dB/octave above 250 Hz)
+            // Gentle perceptual tilt (+1.0 dB/octave above 250 Hz)
             let center_hz = ((bin0 + bin1 - 1) as f32 * 0.5) * hz_per_bin;
             let tilt_db = if center_hz > TILT_REF_HZ {
                 TILT_DB_PER_OCTAVE * (center_hz / TILT_REF_HZ).log2()
@@ -195,7 +196,7 @@ impl SpectrumAnalyzer {
                 0.0
             };
 
-            // Punchy Winamp 2.91 dynamic mapping (-44 dB .. -4 dB with powf(1.15) curve)
+            // Punchy Winamp 2.91 dynamic mapping (-48 dB .. -12 dB)
             let db = 20.0 * energy.max(1e-6).log10() + tilt_db;
             let linear = ((db - DB_FLOOR) / db_span).clamp(0.0, 1.0);
             let norm = if linear > 0.0 {

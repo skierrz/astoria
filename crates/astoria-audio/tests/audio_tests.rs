@@ -984,3 +984,47 @@ fn audio_engine_lazy_worker_and_idle_buffer_release() {
     assert!(!frame.is_empty());
     assert!(dec.has_scratch_buffer());
 }
+
+#[test]
+fn loopback_vis_agc_recovers_low_volume_audio_and_keeps_silence_flat() {
+    let bus = SharedAudioBus::new();
+    bus.set_external_vis_volume(0.35);
+
+    // Simulate Soloist cubic/dB low-volume output (~-30 dBFS, amp = 0.03) with bass + mid + high tones.
+    let sr = 48000.0_f32;
+    let mut quiet_stereo = Vec::with_capacity(FFT_SIZE * 4);
+    for i in 0..(FFT_SIZE * 2) {
+        let t = i as f32 / sr;
+        let s = 0.014 * (2.0 * PI * 90.0 * t).sin()
+            + 0.012 * (2.0 * PI * 650.0 * t).sin()
+            + 0.010 * (2.0 * PI * 4200.0 * t).sin();
+        quiet_stereo.push(s);
+        quiet_stereo.push(s);
+    }
+    bus.push_vis_samples_with_rate(&quiet_stereo, 2, 48000);
+    let snap = bus.vis_snapshot();
+    let max_bar = snap
+        .spectrum_bars
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_bar > 0.55,
+        "expected strong loopback bars at low volume (~-30 dBFS), got max_bar={max_bar}"
+    );
+    let active_bars = snap.spectrum_bars.iter().filter(|&&v| v > 0.35).count();
+    assert!(
+        active_bars >= 3,
+        "expected bass, mid, and high bands to light up, got {active_bars} active bars"
+    );
+
+    // Pure silence must never be boosted by AGC.
+    bus.clear_vis();
+    let silence = vec![0.0_f32; FFT_SIZE * 4];
+    bus.push_vis_samples_with_rate(&silence, 2, 48000);
+    let silent_snap = bus.vis_snapshot();
+    assert!(
+        silent_snap.spectrum_bars.iter().all(|&v| v == 0.0),
+        "AGC must keep digital silence flat at 0.0"
+    );
+}

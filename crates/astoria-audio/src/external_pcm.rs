@@ -78,6 +78,7 @@ struct VisTapState {
     fft: Option<Box<SpectrumAnalyzer>>,
     pending_frames: usize,
     last_analyze: Option<Instant>,
+    agc_rms: f32,
 }
 
 impl Default for VisTapState {
@@ -86,6 +87,7 @@ impl Default for VisTapState {
             fft: None,
             pending_frames: 0,
             last_analyze: None,
+            agc_rms: 0.0,
         }
     }
 }
@@ -259,12 +261,75 @@ impl SharedAudioBus {
 
         let sr = sample_rate_hz.max(8000) as f32;
         let frame_cadence = ((sr as usize) / 30).max(512);
-        let gain = self.external_vis_compensation_gain();
+        let ext_vol = self.external_vis_volume();
+        let base_gain = self.external_vis_compensation_gain();
+
+        // Compute pre-gain mono RMS for the incoming loopback packet so we can recover true
+        // pre-volume Winamp visualizer levels even when Spotify/Soloist's non-linear cubic/dB
+        // volume curve, ReplayGain normalization, or Windows Volume Mixer attenuates the stream
+        // below linear `1/volume` compensation.
+        let mut raw_sum_sq = 0.0_f64;
+        match ch {
+            1 => {
+                for &s in interleaved_f32 {
+                    if s.is_finite() {
+                        let v = s as f64;
+                        raw_sum_sq += v * v;
+                    }
+                }
+            }
+            2 => {
+                for frame in interleaved_f32.chunks_exact(2) {
+                    let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                    let m = ((l + r) * 0.5) as f64;
+                    raw_sum_sq += m * m;
+                }
+            }
+            _ => {
+                let inv_ch = 1.0 / (ch as f64);
+                for frame in interleaved_f32.chunks_exact(ch) {
+                    let mut sum = 0.0_f64;
+                    for &s in frame {
+                        if s.is_finite() {
+                            sum += s as f64;
+                        }
+                    }
+                    let m = sum * inv_ch;
+                    raw_sum_sq += m * m;
+                }
+            }
+        }
+        let raw_rms = (raw_sum_sq / (frame_count as f64)).sqrt() as f32;
+        let scaled_rms = raw_rms * base_gain;
 
         let published = {
             let Ok(mut tap) = self.vis_tap.lock() else {
                 return;
             };
+            // Only engage adaptive recovery when unmuted (`ext_vol >= 0.01`), non-silent
+            // (`raw_rms > 1e-5`), and post-linear-compensation RMS is still attenuated below
+            // `-21 dBFS` (`0.09`) by cubic/log volume curves or Windows Volume Mixer.
+            let gain = if ext_vol.is_finite() && ext_vol >= 0.01 && raw_rms > 1e-5 {
+                if tap.agc_rms <= 1e-5 {
+                    tap.agc_rms = scaled_rms;
+                } else if scaled_rms > tap.agc_rms {
+                    tap.agc_rms = tap.agc_rms * 0.72 + scaled_rms * 0.28;
+                } else {
+                    tap.agc_rms = tap.agc_rms * 0.965 + scaled_rms * 0.035;
+                }
+                if tap.agc_rms < 0.09 {
+                    const TARGET_SCALED_RMS: f32 = 0.18;
+                    let agc_boost = (TARGET_SCALED_RMS / tap.agc_rms.max(1e-5)).clamp(1.0, 48.0);
+                    base_gain * agc_boost
+                } else {
+                    base_gain
+                }
+            } else {
+                tap.agc_rms *= 0.85;
+                base_gain
+            };
+
             let fft = tap
                 .fft
                 .get_or_insert_with(|| Box::new(SpectrumAnalyzer::new()));
@@ -352,6 +417,7 @@ impl SharedAudioBus {
                 // Release the FFT ring buffer once idle so 0 bytes stay allocated between sessions.
                 tap.fft = None;
                 tap.last_analyze = None;
+                tap.agc_rms = 0.0;
             } else {
                 tap.last_analyze = Some(Instant::now());
             }
@@ -372,6 +438,7 @@ impl SharedAudioBus {
             tap.fft = None;
             tap.pending_frames = 0;
             tap.last_analyze = None;
+            tap.agc_rms = 0.0;
         }
         if let Ok(mut v) = self.vis.lock() {
             v.active = false;
