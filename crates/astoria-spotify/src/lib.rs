@@ -221,6 +221,10 @@ pub struct SpotifySnapshot {
     pub autoplay_enabled: bool,
     pub autoplay_tracks: Vec<Track>,
     pub autoplay_seq: u64,
+    /// Live Soloist/Connect device volume (`0..=100`) reported by Soloist.
+    pub volume_pct: Option<u8>,
+    /// Monotonic counter bumped when Soloist reports a remote or initial volume change.
+    pub volume_seq: u64,
     pub queue_previous: Vec<Track>,
     pub queue_upcoming: Vec<Track>,
     pub queue_upcoming_sources: Vec<String>,
@@ -290,6 +294,8 @@ impl Default for SpotifySnapshot {
             autoplay_enabled: true,
             autoplay_tracks: Vec::new(),
             autoplay_seq: 0,
+            volume_pct: None,
+            volume_seq: 0,
             queue_previous: Vec::new(),
             queue_upcoming: Vec::new(),
             queue_upcoming_sources: Vec::new(),
@@ -4765,6 +4771,7 @@ async fn run_spotify_worker_loop(
                             if let Some(act) = is_active {
                                 soloist.is_active = act;
                             }
+                            let remote_vol_changed = vol_opt.is_some_and(|vp| vp != volume_pct);
                             if let Some(vp) = vol_opt {
                                 volume_pct = vp;
                                 audio_bus.set_external_vis_volume(vp as f32 / 100.0);
@@ -4783,6 +4790,13 @@ async fn run_spotify_worker_loop(
                                 s.position_secs = updated_pos;
                                 s.codec = codec.to_string();
                                 s.bitrate_kbps = kbps;
+                                if let Some(vp) = vol_opt {
+                                    let first_report = s.volume_pct.is_none();
+                                    s.volume_pct = Some(vp);
+                                    if remote_vol_changed || first_report {
+                                        s.volume_seq = s.volume_seq.wrapping_add(1);
+                                    }
+                                }
                                 if let Some(tr) = item {
                                     let prev_cover = s
                                         .now_playing
@@ -4908,8 +4922,17 @@ async fn run_spotify_worker_loop(
                             }
                         }
                         soloist::SoloistEvent::VolumeChanged(v) => {
-                            volume_pct = v;
-                            audio_bus.set_external_vis_volume(v as f32 / 100.0);
+                            let clamped = v.min(100);
+                            let changed = clamped != volume_pct;
+                            volume_pct = clamped;
+                            audio_bus.set_external_vis_volume(clamped as f32 / 100.0);
+                            mutate_snap(&snap, &update_tx, |s| {
+                                let first_report = s.volume_pct.is_none();
+                                s.volume_pct = Some(clamped);
+                                if changed || first_report {
+                                    s.volume_seq = s.volume_seq.wrapping_add(1);
+                                }
+                            });
                         }
                         soloist::SoloistEvent::DeviceChanged { is_active } => {
                             soloist.is_active = is_active;
@@ -6248,6 +6271,9 @@ async fn run_spotify_worker_loop(
                         audio_bus.set_external_vis_volume(clamped);
                         if new_pct != volume_pct {
                             volume_pct = new_pct;
+                            if let Ok(mut s) = snap.lock() {
+                                s.volume_pct = Some(volume_pct);
+                            }
                             if let Some(ref sol) = soloist.running {
                                 sol.send(soloist::SoloistWsCmd::SetVolume(volume_pct));
                             }

@@ -16,7 +16,8 @@
 use std::path::Path;
 
 use astoria_wsz::{
-    playlist_visible_rows_for, snap_options_width, snap_pl_width, ClassicHit, ClassicPlayState,
+    balance_slider_from_x, eq_slider_db_from_y, playlist_visible_rows_for, seek_slider_from_x,
+    snap_options_width, snap_pl_width, volume_slider_from_x, ClassicHit, ClassicPlayState,
     ClassicRenderState, ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode,
     SkinUiPalette, WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_DEFAULT_HEIGHT, LYRICS_MAX_HEIGHT,
     LYRICS_MIN_HEIGHT, LYRICS_MIN_WIDTH, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X,
@@ -1246,19 +1247,19 @@ impl NativeWinampSession {
                     let (lx, ly) = self.client_to_logical(s_win, x, y);
                     match target {
                         SliderTarget::Volume => {
-                            let v = ((lx - 107.0) / 68.0).clamp(0.0, 1.0);
+                            let v = volume_slider_from_x(lx);
                             self.render_state.volume = v;
                             self.render_state.pressed = Some(ClassicHit::Volume(v));
                             let _ = self.repaint_window(host, DockWindowId::Main);
                         }
                         SliderTarget::Balance => {
-                            let b = (((lx - 177.0) / 38.0).clamp(0.0, 1.0) * 2.0) - 1.0;
+                            let b = balance_slider_from_x(lx);
                             self.render_state.balance = b;
                             self.render_state.pressed = Some(ClassicHit::Balance(b));
                             let _ = self.repaint_window(host, DockWindowId::Main);
                         }
                         SliderTarget::Seek => {
-                            let frac = ((lx - 16.0) / 248.0).clamp(0.0, 1.0);
+                            let frac = seek_slider_from_x(lx);
                             if self.render_state.duration_secs > 0 {
                                 self.render_state.elapsed_secs =
                                     (frac * self.render_state.duration_secs as f32).round() as u32;
@@ -1267,15 +1268,13 @@ impl NativeWinampSession {
                             let _ = self.repaint_window(host, DockWindowId::Main);
                         }
                         SliderTarget::EqPreamp => {
-                            let db =
-                                (1.0 - ((ly - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+                            let db = eq_slider_db_from_y(ly);
                             self.render_state.eq_preamp_db = db;
                             self.render_state.pressed = Some(ClassicHit::EqPreamp(db));
                             let _ = self.repaint_window(host, DockWindowId::Eq);
                         }
                         SliderTarget::EqBand(band) if band < 10 => {
-                            let db =
-                                (1.0 - ((ly - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+                            let db = eq_slider_db_from_y(ly);
                             self.render_state.eq_bands_db[band] = db;
                             self.render_state.pressed = Some(ClassicHit::EqBand(band, db));
                             let _ = self.repaint_window(host, DockWindowId::Eq);

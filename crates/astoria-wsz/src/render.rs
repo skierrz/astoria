@@ -37,6 +37,52 @@ pub const VIS_Y: u32 = 43;
 pub const VIS_WIDTH: u32 = 76;
 pub const VIS_HEIGHT: u32 = 16;
 
+/// Maps Main window logical `x` to Winamp Volume slider value (`0.0..=1.0`).
+///
+/// The track spans `107..175` (`68 px`) with a `14 px` thumb rendered at
+/// `107 + vol * 54`, so the thumb center travels `114.0..=168.0` (`54 px`).
+/// Mapping by thumb center ensures dragging the thumb flush to the right wall
+/// (`x = 168`) or clicking the right end of the bar reliably reaches `100%`.
+pub fn volume_slider_from_x(x: f32) -> f32 {
+    ((x - 114.0) / 54.0).clamp(0.0, 1.0)
+}
+
+/// Maps Main window logical `x` to Winamp Balance slider value (`-1.0..=1.0`).
+///
+/// The track spans `177..215` (`38 px`) with a `14 px` thumb rendered at
+/// `177 + ((bal + 1) * 0.5) * 24`, so the thumb center travels `184.0..=208.0`
+/// (`24 px`), with a Winamp-style center detent snapping near-center clicks to `0.0`.
+pub fn balance_slider_from_x(x: f32) -> f32 {
+    let raw = (((x - 184.0) / 24.0).clamp(0.0, 1.0) * 2.0) - 1.0;
+    if raw.abs() < 0.08 {
+        0.0
+    } else {
+        raw
+    }
+}
+
+/// Maps Main window logical `x` to Winamp Position seekbar fraction (`0.0..=1.0`).
+///
+/// The track spans `16..264` (`248 px`) with a `29 px` thumb rendered at
+/// `16 + frac * 219`, so the thumb center travels `30.5..=249.5` (`219 px`).
+pub fn seek_slider_from_x(x: f32) -> f32 {
+    ((x - 30.5) / 219.0).clamp(0.0, 1.0)
+}
+
+/// Maps EQ window local `y` to Winamp EQ Preamp / Band gain in dB (`-12.0..=12.0`).
+///
+/// Each vertical slider spans `38..101` (`63 px`) with an `11 px` thumb rendered at
+/// `38 + (1 - norm) * 51`, so the thumb center travels `43.5..=94.5` (`51 px`),
+/// with a classic `0.0 dB` center detent.
+pub fn eq_slider_db_from_y(y: f32) -> f32 {
+    let raw = (1.0 - ((y - 43.5) / 51.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+    if raw.abs() < 0.6 {
+        0.0
+    } else {
+        raw
+    }
+}
+
 /// Snaps a Playlist / Lyrics logical width to authentic Winamp 25px tile increments (`275..=800`).
 pub fn snap_pl_width(w: u32) -> u32 {
     let clamped = w.clamp(PL_MIN_WIDTH, PL_MAX_WIDTH);
@@ -3236,12 +3282,12 @@ impl WszSkin {
         }
         // Volume (107..175, 57..70)
         if xi >= 107 && xi <= 175 && yi >= 56 && yi <= 70 {
-            let frac = ((x - 107.0) / 68.0).clamp(0.0, 1.0);
+            let frac = volume_slider_from_x(x);
             return Some((ClassicHit::Volume(frac), (107.0, 56.0, 68.0, 14.0)));
         }
         // Balance (177..215, 57..70)
         if xi >= 177 && xi <= 215 && yi >= 56 && yi <= 70 {
-            let frac = (((x - 177.0) / 38.0).clamp(0.0, 1.0) * 2.0) - 1.0;
+            let frac = balance_slider_from_x(x);
             return Some((ClassicHit::Balance(frac), (177.0, 56.0, 38.0, 14.0)));
         }
         // EQ / PL buttons
@@ -3253,7 +3299,7 @@ impl WszSkin {
         }
         // Seekbar (16..264, 72..82)
         if xi >= 16 && xi <= 264 && yi >= 71 && yi <= 83 {
-            let frac = ((x - 16.0) / 248.0).clamp(0.0, 1.0);
+            let frac = seek_slider_from_x(x);
             return Some((ClassicHit::Seek(frac), (16.0, 71.0, 248.0, 12.0)));
         }
         // Bottom-right uniform resize grip when Main is the bottom-most visible window
@@ -3352,7 +3398,7 @@ impl WszSkin {
             return Some((ClassicHit::EqPresets, (217.0, 18.0, 44.0, 12.0)));
         }
         if ey >= 38 && ey <= 101 {
-            let db = (1.0 - ((ey - 38) as f32 / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+            let db = eq_slider_db_from_y(y);
             if xi >= 20 && xi <= 36 {
                 return Some((ClassicHit::EqPreamp(db), (21.0, 38.0, 14.0, 63.0)));
             }

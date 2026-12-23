@@ -2495,3 +2495,52 @@ fn virtualized_million_row_playlist_and_radio_steering_chips_render_and_hit_test
         Some(ClassicHit::PlaylistRow(1))
     );
 }
+
+#[test]
+fn winamp_sliders_reach_exact_endpoints_at_thumb_center_stops() {
+    use astoria_wsz::{
+        balance_slider_from_x, eq_slider_db_from_y, seek_slider_from_x, volume_slider_from_x,
+    };
+
+    // Volume: 68px track (107..175), 14px thumb travels 107..=161 -> center 114..=168.
+    assert_eq!(volume_slider_from_x(107.0), 0.0);
+    assert_eq!(volume_slider_from_x(114.0), 0.0);
+    assert!((volume_slider_from_x(141.0) - 0.5).abs() < 1e-6);
+    assert_eq!(volume_slider_from_x(168.0), 1.0);
+    assert_eq!(volume_slider_from_x(175.0), 1.0);
+
+    // Balance: 38px track (177..215), 14px thumb travels 177..=201 -> center 184..=208.
+    assert_eq!(balance_slider_from_x(177.0), -1.0);
+    assert_eq!(balance_slider_from_x(184.0), -1.0);
+    assert_eq!(balance_slider_from_x(195.5), 0.0);
+    assert_eq!(balance_slider_from_x(196.0), 0.0);
+    assert_eq!(balance_slider_from_x(196.5), 0.0);
+    assert_eq!(balance_slider_from_x(208.0), 1.0);
+    assert_eq!(balance_slider_from_x(215.0), 1.0);
+
+    // Seekbar: 248px track (16..264), 29px thumb travels 16..=235 -> center 30.5..=249.5.
+    assert_eq!(seek_slider_from_x(16.0), 0.0);
+    assert_eq!(seek_slider_from_x(30.5), 0.0);
+    assert!((seek_slider_from_x(140.0) - 0.5).abs() < 1e-6);
+    assert_eq!(seek_slider_from_x(249.5), 1.0);
+    assert_eq!(seek_slider_from_x(264.0), 1.0);
+
+    // EQ sliders: 63px track (38..101), 11px thumb travels 38..=89 -> center 43.5..=94.5.
+    assert_eq!(eq_slider_db_from_y(38.0), 12.0);
+    assert_eq!(eq_slider_db_from_y(43.5), 12.0);
+    assert_eq!(eq_slider_db_from_y(69.0), 0.0);
+    assert_eq!(eq_slider_db_from_y(94.5), -12.0);
+    assert_eq!(eq_slider_db_from_y(101.0), -12.0);
+
+    // Clicking the right thumb stop on the Main window Volume bar must yield 1.0 (100%).
+    let skin = WszSkin::default_clean_room();
+    let st = ClassicRenderState::default();
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Main, &st, 168.0, 62.0),
+        Some(ClassicHit::Volume(1.0))
+    );
+    assert_eq!(
+        skin.hit_test_window(WinampWindowKind::Main, &st, 114.0, 62.0),
+        Some(ClassicHit::Volume(0.0))
+    );
+}

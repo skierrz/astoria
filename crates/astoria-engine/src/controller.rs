@@ -9,13 +9,14 @@
 use std::path::PathBuf;
 
 use astoria_wsz::{
-    playlist_visible_rows_for, snap_options_height, snap_options_width, snap_pl_height,
-    snap_pl_width, ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState,
-    ClassicRepeatMode, ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, SkinUiPalette,
-    WinampWindowKind, WszSkin, EQ_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, MAIN_HEIGHT,
-    MARQUEE_HEIGHT, MARQUEE_WIDTH, MARQUEE_X, MARQUEE_Y, OPTIONS_MAX_HEIGHT, OPTIONS_MAX_WIDTH,
-    OPTIONS_MIN_HEIGHT, OPTIONS_MIN_WIDTH, PL_MAX_HEIGHT, PL_MAX_WIDTH, PL_MIN_HEIGHT,
-    PL_MIN_WIDTH, PL_TILE_H, SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
+    balance_slider_from_x, eq_slider_db_from_y, playlist_visible_rows_for, seek_slider_from_x,
+    snap_options_height, snap_options_width, snap_pl_height, snap_pl_width, volume_slider_from_x,
+    ClassicHit, ClassicPlTab, ClassicPlayState, ClassicRenderState, ClassicRepeatMode,
+    ClassicShuffleMode, ClassicTrackRow, ClassicVisMode, SkinUiPalette, WinampWindowKind, WszSkin,
+    EQ_HEIGHT, LYRICS_MAX_HEIGHT, LYRICS_MIN_HEIGHT, MAIN_HEIGHT, MARQUEE_HEIGHT, MARQUEE_WIDTH,
+    MARQUEE_X, MARQUEE_Y, OPTIONS_MAX_HEIGHT, OPTIONS_MAX_WIDTH, OPTIONS_MIN_HEIGHT,
+    OPTIONS_MIN_WIDTH, PL_MAX_HEIGHT, PL_MAX_WIDTH, PL_MIN_HEIGHT, PL_MIN_WIDTH, PL_TILE_H,
+    SHADE_HEIGHT, VIS_HEIGHT, VIS_WIDTH, VIS_X, VIS_Y, WINAMP_WIDTH,
 };
 
 use crate::bitmap_ui::{
@@ -2591,27 +2592,27 @@ impl<C: NativeAppController> NativeAppDriver<C> {
                     let (lx, ly) = self.client_to_logical(s_win, x, y);
                     let action = match target {
                         SliderTarget::Volume => {
-                            let v = ((lx - 107.0) / 68.0).clamp(0.0, 1.0);
+                            let v = volume_slider_from_x(lx);
                             self.render_state.pressed = Some(ClassicHit::Volume(v));
                             EngineAction::Volume(v)
                         }
                         SliderTarget::Balance => {
-                            let b = (((lx - 177.0) / 38.0).clamp(0.0, 1.0) * 2.0) - 1.0;
+                            let b = balance_slider_from_x(lx);
                             self.render_state.pressed = Some(ClassicHit::Balance(b));
                             EngineAction::Balance(b)
                         }
                         SliderTarget::Seek => {
-                            let frac = ((lx - 16.0) / 248.0).clamp(0.0, 1.0);
+                            let frac = seek_slider_from_x(lx);
                             self.render_state.pressed = Some(ClassicHit::Seek(frac));
                             EngineAction::Seek(frac)
                         }
                         SliderTarget::EqPreamp => {
-                            let db = (1.0 - ((ly - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+                            let db = eq_slider_db_from_y(ly);
                             self.render_state.pressed = Some(ClassicHit::EqPreamp(db));
                             EngineAction::EqPreamp(db)
                         }
                         SliderTarget::EqBand(band) => {
-                            let db = (1.0 - ((ly - 38.0) / 63.0).clamp(0.0, 1.0)) * 24.0 - 12.0;
+                            let db = eq_slider_db_from_y(ly);
                             self.render_state.pressed = Some(ClassicHit::EqBand(band, db));
                             EngineAction::EqBand { band, db }
                         }

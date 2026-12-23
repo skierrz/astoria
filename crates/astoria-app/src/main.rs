@@ -214,6 +214,8 @@ struct AstoriaController {
     last_local_finished_seq: u64,
     last_sp_finished_seq: u64,
     last_sp_feedback_seq: u64,
+    last_sp_volume_seq: u64,
+    last_local_volume_set_at: Option<Instant>,
 
     // Playback position tracking for smooth Pause/Stop parity and synced lyrics
     paused_position_secs: Option<f64>,
@@ -261,6 +263,7 @@ struct AstoriaController {
     eq_preset_idx: usize,
     vis_mode: ClassicVisMode,
     status_flash: Option<(String, Instant)>,
+    marquee_flash: Option<(String, Instant)>,
 
     // Active real .wsz context menu or utility dialog
     active_popup: Option<ActivePopup>,
@@ -366,6 +369,8 @@ impl AstoriaController {
             last_local_finished_seq: 0,
             last_sp_finished_seq: 0,
             last_sp_feedback_seq: 0,
+            last_sp_volume_seq: 0,
+            last_local_volume_set_at: None,
             paused_position_secs: None,
             stopped_by_user: false,
             last_spotify_pos_secs: 0.0,
@@ -403,6 +408,7 @@ impl AstoriaController {
             eq_preset_idx,
             vis_mode: ClassicVisMode::Spectrum,
             status_flash: None,
+            marquee_flash: None,
             active_popup: None,
             popup_anchor: None,
             sp_snap,
@@ -489,6 +495,25 @@ impl AstoriaController {
 
     fn flash(&mut self, msg: impl Into<String>) {
         self.status_flash = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn flash_marquee(&mut self, msg: impl Into<String>) {
+        self.marquee_flash = Some((msg.into(), Instant::now() + Duration::from_millis(1500)));
+    }
+
+    fn active_main_marquee(&self, fallback: impl FnOnce(&Self) -> String) -> String {
+        let now = Instant::now();
+        if let Some((ref msg, until)) = self.marquee_flash {
+            if now < until {
+                return msg.clone();
+            }
+        }
+        if let Some((ref msg, until)) = self.status_flash {
+            if now < until {
+                return msg.clone();
+            }
+        }
+        fallback(self)
     }
 
     fn open_popup(
@@ -1123,9 +1148,11 @@ impl AstoriaController {
     fn cmd_set_volume(&mut self, vol: f32) {
         let v = vol.clamp(0.0, 1.0);
         self.settings.volume = v;
+        self.last_local_volume_set_at = Some(Instant::now());
         self.audio.set_volume(v);
         self.audio.set_external_vis_volume(v);
         self.spotify.set_volume(v);
+        self.flash_marquee(format!("VOLUME: {}%", (v * 100.0).round() as u8));
         self.mark_settings_dirty();
     }
 
@@ -2193,15 +2220,7 @@ impl AstoriaController {
                     .now_playing
                     .as_ref()
                     .map_or(0, |n| n.duration_secs.round() as u32);
-                let marquee = if let Some((ref msg, until)) = self.status_flash {
-                    if Instant::now() < until {
-                        msg.clone()
-                    } else {
-                        self.default_spotify_marquee()
-                    }
-                } else {
-                    self.default_spotify_marquee()
-                };
+                let marquee = self.active_main_marquee(Self::default_spotify_marquee);
                 let title = if let Some(ref np) = self.sp_snap.now_playing {
                     format!("{} - {} - Astoria", np.artist, np.title)
                 } else {
@@ -2228,15 +2247,7 @@ impl AstoriaController {
                     PlayState::Paused => ClassicPlayState::Paused,
                     PlayState::Stopped => ClassicPlayState::Stopped,
                 };
-                let marquee = if let Some((ref msg, until)) = self.status_flash {
-                    if Instant::now() < until {
-                        msg.clone()
-                    } else {
-                        self.default_local_marquee()
-                    }
-                } else {
-                    self.default_local_marquee()
-                };
+                let marquee = self.active_main_marquee(Self::default_local_marquee);
                 let title = self
                     .local_index
                     .and_then(|i| self.local_tracks.get(i))
@@ -4010,6 +4021,14 @@ impl NativeAppController for AstoriaController {
                 let b = bal.clamp(-1.0, 1.0);
                 self.settings.balance = b;
                 self.audio.set_balance(b);
+                let label = if b.abs() < 0.005 {
+                    "BALANCE: CENTER".to_string()
+                } else if b < 0.0 {
+                    format!("BALANCE: {}% LEFT", ((-b) * 100.0).round() as u8)
+                } else {
+                    format!("BALANCE: {}% RIGHT", (b * 100.0).round() as u8)
+                };
+                self.flash_marquee(label);
                 self.mark_settings_dirty();
             }
             EngineAction::EqToggleOn => {
@@ -4777,6 +4796,25 @@ impl NativeAppController for AstoriaController {
                     self.settings.repeat = self.sp_snap.repeat_context;
                     self.settings.repeat_track = self.sp_snap.repeat_track;
 
+                    // Keep local volume slider honest with remote Connect or hot-swap Soloist volume
+                    if self.sp_snap.volume_seq != self.last_sp_volume_seq {
+                        self.last_sp_volume_seq = self.sp_snap.volume_seq;
+                        let recent_local_drag = self
+                            .last_local_volume_set_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                        if !recent_local_drag {
+                            if let Some(vp) = self.sp_snap.volume_pct {
+                                let next_vol = (vp.min(100) as f32) / 100.0;
+                                if (next_vol - self.settings.volume).abs() >= 0.005 {
+                                    self.settings.volume = next_vol;
+                                    self.audio.set_volume(next_vol);
+                                    self.audio.set_external_vis_volume(next_vol);
+                                    self.mark_settings_dirty();
+                                }
+                            }
+                        }
+                    }
+
                     // Surface verified server-confirmed Spotify mutation feedback (Likes/Playlists/Jam)
                     if self.sp_snap.action_feedback_seq != self.last_sp_feedback_seq {
                         self.last_sp_feedback_seq = self.sp_snap.action_feedback_seq;
@@ -4991,6 +5029,10 @@ impl NativeAppController for AstoriaController {
         let now = Instant::now();
         if self.status_flash.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.status_flash = None;
+            need_rebuild = true;
+        }
+        if self.marquee_flash.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.marquee_flash = None;
             need_rebuild = true;
         }
         if self
